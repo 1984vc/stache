@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+.stache/
+.dev.vars
+.env
+.env.*
+!.env.example
+dist/
+stashes/*/dist/
+stashes/*/node_modules/
+*.log
+.DS_Store

@@ -1,0 +1,86 @@
+import type { CompiledAccess, MaybeIdentity } from "./types";
+
+/**
+ * Email glob matching. `*` matches any run of characters, everything else is
+ * literal and the whole address must match. Matching is case-insensitive.
+ *
+ *   *@1984.vc        -> anyone at the apex domain
+ *   *@*.1984.vc      -> anyone on any subdomain
+ *   mdp@1984.vc      -> exactly one person
+ *   *                -> anyone with an identity
+ */
+export function globMatch(pattern: string, value: string): boolean {
+  const source = pattern
+    .trim()
+    .toLowerCase()
+    .split("*")
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${source}$`, "i").test(value.trim().toLowerCase());
+}
+
+export function hasRole(identity: MaybeIdentity, role: string): boolean {
+  if (!identity) return false;
+  if (role === "*") return true;
+  return identity.roles?.[role] === true;
+}
+
+/** Can this caller view the stash (and therefore read its state)? */
+export function accessAllows(access: CompiledAccess, identity: MaybeIdentity): boolean {
+  if (access.public) return true;
+  if (!identity) return false;
+  if (access.members) return true;
+  if (access.emails.some((pattern) => globMatch(pattern, identity.email))) return true;
+  if (access.roles.some((role) => hasRole(identity, role))) return true;
+  return false;
+}
+
+export interface AdminRules {
+  /** Email globs; same syntax as access rules. */
+  emails: string[];
+  /** Role claims that grant admin. */
+  roles: string[];
+}
+
+/** Split a comma-separated config value. */
+export function splitList(value: string | undefined | null): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Stash admins may create, update and delete stashes. This is deliberately a
+ * different axis from viewing a stash or writing its state: it is configured
+ * in `wrangler.jsonc` (`ADMIN_EMAILS` / `ADMIN_ROLES`), not in each stash.
+ */
+export function adminAllows(identity: MaybeIdentity, rules: AdminRules): boolean {
+  if (!identity) return false;
+  if (rules.emails.some((pattern) => globMatch(pattern, identity.email))) return true;
+  if (rules.roles.some((role) => hasRole(identity, role))) return true;
+  return false;
+}
+
+/**
+ * Can this caller write state? Anonymous callers can never write, even on a
+ * public stash: every write needs an identity so there is an audit trail.
+ */
+export function writeAllows(write: CompiledAccess | null, identity: MaybeIdentity): boolean {
+  if (!identity) return false;
+  if (!write) return false;
+  if (write.members) return true;
+  if (write.emails.some((pattern) => globMatch(pattern, identity.email))) return true;
+  if (write.roles.some((role) => hasRole(identity, role))) return true;
+  return false;
+}
+
+/** Short human label for a rule, used in the UI and logs. */
+export function describeAccess(access: CompiledAccess): string {
+  if (access.public) return "public";
+  const parts: string[] = [];
+  if (access.members) parts.push("members");
+  if (access.emails.length) parts.push(access.emails.join(", "));
+  if (access.roles.length) parts.push(access.roles.map((role) => `role:${role}`).join(", "));
+  return parts.length ? parts.join(", ") : "nobody";
+}

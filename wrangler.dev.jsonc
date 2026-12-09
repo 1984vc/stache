@@ -1,0 +1,62 @@
+{
+  // Dev-account preview. The `1984.vc` zone lives in the production account, so
+  // a Worker in `1984 Dev` cannot attach `stache.1984.vc`; this config publishes
+  // to the account's workers.dev subdomain instead. Production uses
+  // `wrangler.jsonc`.
+  //
+  //   npm run deploy:dev
+  //
+  // Sign-in for private stashes needs a callback host under 1984.vc, so this
+  // preview exercises public stashes, R2 publishing, the registry and state
+  // reads. The custom domain is a production-only concern.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stache",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "r2_buckets": [
+    {
+      "binding": "STACHE_BUCKET",
+      "bucket_name": "1984-stache"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "STASH_STATE",
+        "class_name": "StashState"
+      },
+      {
+        "name": "TOKENS",
+        "class_name": "TokenStore"
+      },
+      {
+        "name": "REGISTRY",
+        "class_name": "StashRegistry"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["StashState", "TokenStore"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["StashRegistry"]
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "production",
+    "AUTH_URL": "https://auth.1984.vc",
+    "AUTH_ISSUER": "https://auth.1984.vc",
+    "PUBLIC_ORIGIN": "https://stache.1984-dev.workers.dev",
+    "STACHE_BUCKET_NAME": "1984-stache",
+    "ADMIN_EMAILS": "*@1984.vc",
+    "ADMIN_ROLES": ""
+  }
+}

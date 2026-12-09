@@ -1,0 +1,242 @@
+import { isDevelopment, type Env } from "../env";
+import { redirect, requestOrigin } from "../http";
+import { errorPage } from "../pages/error";
+import { b64urlDecode, b64urlEncode, sha256Bytes, verifyToken } from "./jwt";
+import type { Identity } from "../../shared/types";
+
+const FLOW_MAX_AGE = 600;
+const SESSION_MAX_AGE = 60 * 60;
+
+export function sessionCookieName(env: Env): string {
+  return isDevelopment(env) ? "stache-session" : "__Host-stache-session";
+}
+
+export function flowCookieName(env: Env): string {
+  return isDevelopment(env) ? "stache-flow" : "__Host-stache-flow";
+}
+
+export function parseCookies(header: string | null): Map<string, string> {
+  const cookies = new Map<string, string>();
+  if (!header) return cookies;
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    const name = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (name) cookies.set(name, value);
+  }
+  return cookies;
+}
+
+export function serializeCookie(
+  env: Env,
+  name: string,
+  value: string,
+  options: { maxAge?: number; httpOnly?: boolean } = {},
+): string {
+  const secure = !isDevelopment(env);
+  const parts = [
+    `${name}=${value}`,
+    "Path=/",
+    `Max-Age=${options.maxAge ?? SESSION_MAX_AGE}`,
+    "SameSite=Lax",
+  ];
+  if (options.httpOnly !== false) parts.push("HttpOnly");
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+export function clearCookie(env: Env, name: string): string {
+  return serializeCookie(env, name, "", { maxAge: 0 });
+}
+
+interface DevSession {
+  kind: "dev";
+  exp: number;
+  identity: Identity;
+}
+
+function readDevSession(token: string): Identity | null {
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(b64urlDecode(token))) as DevSession;
+    if (parsed.kind !== "dev" || typeof parsed.exp !== "number") return null;
+    if (parsed.exp * 1000 <= Date.now()) return null;
+    return parsed.identity;
+  } catch {
+    return null;
+  }
+}
+
+export async function getSession(request: Request, env: Env): Promise<Identity | null> {
+  const token = parseCookies(request.headers.get("cookie")).get(sessionCookieName(env));
+  if (!token) return null;
+
+  if (isDevelopment(env) && env.DEV_AUTH === "1") {
+    const dev = readDevSession(token);
+    if (dev) return dev;
+  }
+
+  const claims = await verifyToken(token, env, requestOrigin(request, env));
+  if (!claims) return null;
+  return {
+    sub: claims.sub,
+    email: claims.email,
+    name: claims.name,
+    picture: claims.picture,
+    roles: claims.roles ?? {},
+  };
+}
+
+/** Only ever redirect to a path on this origin. */
+export function sanitizeNext(value: string | null | undefined): string | null {
+  if (!value) return null;
+  if (value.length > 512) return null;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  if (value.startsWith("/auth/") || value.startsWith("/dev/")) return null;
+  if (/[\u0000-\u001f\\]/.test(value)) return null;
+  return value;
+}
+
+function challengeFor(verifier: string): Promise<string> {
+  return sha256Bytes(verifier).then(b64urlEncode);
+}
+
+function randomToken(): string {
+  return b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export function handleLogin(request: Request, env: Env): Response | Promise<Response> {
+  const url = new URL(request.url);
+  const next = sanitizeNext(url.searchParams.get("next")) ?? "/";
+
+  if (isDevelopment(env)) {
+    return redirect(`/dev/login?next=${encodeURIComponent(next)}`);
+  }
+
+  return startBrokerFlow(env, request, next);
+}
+
+async function startBrokerFlow(env: Env, request: Request, next: string): Promise<Response> {
+  const verifier = randomToken();
+  const state = randomToken();
+  const challenge = await challengeFor(verifier);
+  const redirectUri = `${requestOrigin(request, env)}/auth/callback`;
+
+  const authorize = new URL("/oauth/authorize", env.AUTH_URL);
+  authorize.searchParams.set("redirect_uri", redirectUri);
+  authorize.searchParams.set("response_type", "code");
+  authorize.searchParams.set("state", state);
+  authorize.searchParams.set("code_challenge", challenge);
+  authorize.searchParams.set("code_challenge_method", "S256");
+
+  const flow = b64urlEncode(
+    new TextEncoder().encode(JSON.stringify({ verifier, state, next })),
+  );
+  const cookie = serializeCookie(env, flowCookieName(env), flow, { maxAge: FLOW_MAX_AGE });
+  return redirect(authorize.toString(), { headers: { "set-cookie": cookie } });
+}
+
+export async function handleCallback(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.searchParams.get("error")) {
+    return errorPage(
+      401,
+      "Sign-in failed",
+      url.searchParams.get("error_description") || url.searchParams.get("error") || "The broker returned an error.",
+      null,
+    );
+  }
+
+  const cookie = parseCookies(request.headers.get("cookie")).get(flowCookieName(env));
+  if (!cookie) {
+    return errorPage(400, "Sign-in expired", "The sign-in flow cookie is missing. Start again from the page you wanted.", null);
+  }
+
+  let flow: { verifier: string; state: string; next?: string };
+  try {
+    flow = JSON.parse(new TextDecoder().decode(b64urlDecode(cookie))) as typeof flow;
+  } catch {
+    return errorPage(400, "Sign-in failed", "The sign-in flow cookie is malformed.", null);
+  }
+
+  const state = url.searchParams.get("state");
+  const code = url.searchParams.get("code");
+  if (!state || state !== flow.state) {
+    return errorPage(400, "Sign-in failed", "The OAuth state did not match.", null);
+  }
+  if (!code) {
+    return errorPage(400, "Sign-in failed", "The broker did not return a code.", null);
+  }
+
+  const redirectUri = `${requestOrigin(request, env)}/auth/callback`;
+  let tokenResponse: Response;
+  try {
+    tokenResponse = await fetch(new URL("/oauth/token", env.AUTH_URL), {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: flow.verifier,
+      }),
+    });
+  } catch {
+    return errorPage(502, "Sign-in failed", "Could not reach the auth broker.", null);
+  }
+  if (!tokenResponse.ok) {
+    return errorPage(401, "Sign-in failed", "The broker rejected the code exchange.", null);
+  }
+
+  const body = (await tokenResponse.json()) as { access_token?: string; expires_in?: number };
+  if (!body.access_token) {
+    return errorPage(401, "Sign-in failed", "The broker returned no access token.", null);
+  }
+
+  const claims = await verifyToken(body.access_token, env, requestOrigin(request, env));
+  if (!claims) {
+    return errorPage(401, "Sign-in failed", "The token from the broker did not verify.", null);
+  }
+
+  const maxAge = Math.max(
+    60,
+    Math.min(body.expires_in ?? SESSION_MAX_AGE, claims.exp - Math.floor(Date.now() / 1000)),
+  );
+  const next = sanitizeNext(flow.next) ?? "/";
+  const headers = new Headers({ location: next, "cache-control": "no-store" });
+  headers.append("set-cookie", serializeCookie(env, sessionCookieName(env), body.access_token, { maxAge }));
+  headers.append("set-cookie", clearCookie(env, flowCookieName(env)));
+  return new Response(null, { status: 302, headers });
+}
+
+export function handleLogout(request: Request, env: Env): Response {
+  const next = sanitizeNext(new URL(request.url).searchParams.get("next")) ?? "/";
+  const headers = new Headers({ location: next, "cache-control": "no-store" });
+  headers.append("set-cookie", clearCookie(env, sessionCookieName(env)));
+  return new Response(null, { status: 302, headers });
+}
+
+/**
+ * Development-only sign-in. Requires ENVIRONMENT=development *and* DEV_AUTH=1,
+ * so a production deploy cannot be talked into minting a session from a query
+ * string even if it is misconfigured.
+ */
+export function handleDevLogin(request: Request, env: Env): Response {
+  if (!isDevelopment(env) || env.DEV_AUTH !== "1") {
+    return errorPage(404, "Not found", "Development sign-in is not enabled.", null);
+  }
+  const url = new URL(request.url);
+  const email = (url.searchParams.get("email") || "dev@1984.vc").trim().toLowerCase();
+  const next = sanitizeNext(url.searchParams.get("next")) ?? "/";
+  const identity: Identity = {
+    sub: `dev:${email}`,
+    email,
+    name: "Dev User",
+    roles: { isAdmin: true, isFounder: true, isLp: false, hasDataroomAccess: true },
+  };
+  const session: DevSession = { kind: "dev", exp: Math.floor(Date.now() / 1000) + 86400, identity };
+  const token = b64urlEncode(new TextEncoder().encode(JSON.stringify(session)));
+  const headers = new Headers({ location: next, "cache-control": "no-store" });
+  headers.append("set-cookie", serializeCookie(env, sessionCookieName(env), token, { maxAge: 86400 }));
+  return new Response(null, { status: 302, headers });
+}

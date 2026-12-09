@@ -1,0 +1,221 @@
+import type { Env } from "./env";
+import { json, redirect, wantsHtml } from "./http";
+import { cspFor } from "./csp";
+import { loadManifest } from "./manifests";
+import { accessAllows } from "../shared/permissions";
+import type { Identity, StashFile, StashManifest } from "../shared/types";
+import { manifestBase } from "../shared/manifest";
+import { errorPage } from "./pages/error";
+import { renderStashListing } from "./pages/listing";
+
+function loginUrl(request: Request): string {
+  const url = new URL(request.url);
+  return `/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`;
+}
+
+/**
+ * Turn the URL remainder after `/s/<name>/` into decoded segments. Rejects
+ * traversal, encoded separators, null bytes and backslashes. The URL parser
+ * already normalises `.`/`..`, but this is the belt-and-braces check.
+ */
+function parseSegments(raw: string): string[] | null {
+  const trimmed = raw.replace(/^\/+/, "");
+  if (trimmed === "") return [];
+  const segments: string[] = [];
+  for (const part of trimmed.split("/")) {
+    if (part === "") continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(part);
+    } catch {
+      return null;
+    }
+    if (decoded === "" || decoded === "." || decoded === "..") return null;
+    if (/[/\\\u0000]/.test(decoded)) return null;
+    segments.push(decoded);
+  }
+  return segments;
+}
+
+function candidatePaths(manifest: StashManifest, segments: string[]): string[] {
+  if (segments.length === 0) return [manifest.entry, "index.html"];
+  const joined = segments.join("/");
+  const candidates = [joined, `${joined}/index.html`];
+  if (manifest.kind === "markdown") candidates.push(`${joined}.html`);
+  return candidates;
+}
+
+function contentTypeFor(file: StashFile): string {
+  const type = file.contentType || "application/octet-stream";
+  if (
+    (type.startsWith("text/") || type === "application/javascript" || type === "application/json") &&
+    !type.includes("charset")
+  ) {
+    return `${type}; charset=utf-8`;
+  }
+  return type;
+}
+
+function isHtmlDocument(contentType: string): boolean {
+  return contentType.startsWith("text/html");
+}
+
+function isDocument(contentType: string): boolean {
+  return (
+    contentType.startsWith("text/html") ||
+    contentType === "image/svg+xml" ||
+    contentType === "application/xhtml+xml"
+  );
+}
+
+export async function serveStash(
+  request: Request,
+  env: Env,
+  name: string,
+  session: Identity | null,
+): Promise<Response> {
+  const manifest = await loadManifest(env, name);
+  if (!manifest) {
+    return errorPage(404, "No such stash", `There is no stash named “${name}”.`, session);
+  }
+
+  if (!accessAllows(manifest.access, session)) {
+    if (!session) {
+      if (wantsHtml(request)) {
+        return redirect(loginUrl(request), { status: 302 });
+      }
+      return json(
+        { error: "unauthorized", message: "Sign in to view this stash.", login: loginUrl(request) },
+        { status: 401 },
+      );
+    }
+    return errorPage(
+      403,
+      "Not allowed",
+      `You are signed in as ${session.email}, but this stash does not grant you access.`,
+      session,
+    );
+  }
+
+  const url = new URL(request.url);
+  const raw = url.pathname.startsWith(`/s/${name}`) ? url.pathname.slice(`/s/${name}`.length) : "";
+  const segments = parseSegments(raw);
+  if (!segments) {
+    return errorPage(400, "Bad path", "That path is not valid.", session);
+  }
+
+  const fileMap = new Map(manifest.files.map((file) => [file.path, file]));
+  let file: StashFile | undefined;
+  for (const candidate of candidatePaths(manifest, segments)) {
+    const found = fileMap.get(candidate);
+    if (found) {
+      file = found;
+      break;
+    }
+  }
+
+  // Single-page apps: let the client router handle unknown, extension-less paths.
+  if (!file && manifest.kind === "app" && wantsHtml(request)) {
+    const last = segments.at(-1) ?? "";
+    if (!last.includes(".")) file = fileMap.get(manifest.entry);
+  }
+
+  if (!file) {
+    const fallback = fileMap.get("404.html");
+    if (fallback) {
+      return objectResponse(request, env, manifest, fallback, session, 404);
+    }
+    // An upload stash with no entry page (several loose files, or not yet
+    // filled) gets a generated listing instead of a 404.
+    if ((manifest.source ?? "git") === "upload" && segments.length === 0) {
+      return renderStashListing(manifest, session);
+    }
+    const label = raw === "/" || raw === "" ? name : `${name}/${segments.join("/")}`;
+    return errorPage(404, "Not found", `No file “${label}” in this stash.`, session);
+  }
+
+  return objectResponse(request, env, manifest, file, session, 200);
+}
+
+async function objectResponse(
+  request: Request,
+  env: Env,
+  manifest: StashManifest,
+  file: StashFile,
+  session: Identity | null,
+  status: number,
+): Promise<Response> {
+  const key = `${manifestBase(manifest)}/${file.path}`;
+  const contentType = contentTypeFor(file);
+  const html = isHtmlDocument(contentType);
+  const document = isDocument(contentType);
+  const etag = `"${file.sha256.slice(0, 32)}"`;
+
+  const headers = new Headers({
+    "content-type": contentType,
+    etag,
+    "accept-ranges": "bytes",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-robots-tag": "noindex, nofollow",
+    "x-stache-build": manifest.buildId,
+    "cache-control": html
+      ? manifest.access.public
+        ? "public, max-age=60, must-revalidate"
+        : "private, max-age=0, must-revalidate"
+      : manifest.access.public
+        ? "public, max-age=3600"
+        : "private, max-age=60",
+  });
+
+  if (document) {
+    const csp = cspFor(manifest);
+    if (csp) headers.set("content-security-policy", csp);
+  }
+
+  if (request.headers.get("if-none-match") === etag) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  if (request.method === "HEAD") {
+    const object = await env.STACHE_BUCKET.head(key);
+    if (!object) {
+      return errorPage(404, "Not found", "This file is missing from the build.", session);
+    }
+    headers.set("content-length", String(file.size));
+    return new Response(null, { status, headers });
+  }
+
+  const rangeHeader = request.headers.get("range");
+  let object: R2ObjectBody | null;
+  try {
+    object = await env.STACHE_BUCKET.get(
+      key,
+      rangeHeader ? { range: request.headers } : undefined,
+    );
+  } catch {
+    return new Response("Range not satisfiable", {
+      status: 416,
+      headers: { "content-range": `bytes */${file.size}` },
+    });
+  }
+
+  if (!object) {
+    return errorPage(404, "Not found", "This file is missing from the build.", session);
+  }
+
+  headers.set("content-length", String(file.size));
+
+  let responseStatus = status;
+  if (rangeHeader && object.range) {
+    const offset = "offset" in object.range ? object.range.offset : undefined;
+    const length = "length" in object.range ? object.range.length : undefined;
+    if (typeof offset === "number" && typeof length === "number" && length > 0) {
+      responseStatus = 206;
+      headers.set("content-length", String(length));
+      headers.set("content-range", `bytes ${offset}-${offset + length - 1}/${object.size}`);
+    }
+  }
+
+  return new Response(object.body, { status: responseStatus, headers });
+}

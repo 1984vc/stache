@@ -1,0 +1,43 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-stache
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      # Deploys the Worker to the production account and reconciles the
+      # `stache.1984.vc` custom domain. The token is an account-owned token
+      # scoped to this Worker (Workers Editor) plus Workers Routes Write on
+      # `1984.vc`; it cannot touch other Workers or read R2.
+      #
+      # Stash content (git stashes) is not published here: that needs R2 write.
+      # Use `npm run stache -- publish` with an R2 credential, or `stache push`
+      # for upload stashes.
+      - name: Deploy to stache.1984.vc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 0055bf5e666e5528c3cc3041b98a203e
+        run: npm run deploy

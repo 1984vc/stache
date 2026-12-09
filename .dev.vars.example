@@ -1,0 +1,13 @@
+# Copy to .dev.vars. `npm run dev` then uses local R2 and a dev sign-in.
+ENVIRONMENT=development
+DEV_AUTH=1
+AUTH_URL=https://auth.1984.vc
+AUTH_ISSUER=https://auth.1984.vc
+PUBLIC_ORIGIN=http://localhost:8787
+STACHE_BUCKET_NAME=1984-stache
+
+# Stash admins come from `ADMIN_EMAILS` in wrangler.jsonc, not from this file.
+
+# Optional: publish without --local from your machine.
+# CLOUDFLARE_ACCOUNT_ID=
+# CLOUDFLARE_API_TOKEN=

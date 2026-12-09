@@ -1,0 +1,71 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stache",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "stache.1984.vc",
+      "custom_domain": true
+    }
+  ],
+  // Built stash content lives here, not in the Worker bundle. The manifest at
+  // stashes/<name>/latest.json is the pointer the Worker serves from.
+  "r2_buckets": [
+    {
+      "binding": "STACHE_BUCKET",
+      "bucket_name": "1984-stache"
+    }
+  ],
+  // One SQLite Durable Object per stash for state, a singleton token store,
+  // and a singleton registry that materialises the stash index from R2. State
+  // is keyed by stash name and survives rebuilds; changing the shape of a
+  // stash's state is the author's migration to make.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "STASH_STATE",
+        "class_name": "StashState"
+      },
+      {
+        "name": "TOKENS",
+        "class_name": "TokenStore"
+      },
+      {
+        "name": "REGISTRY",
+        "class_name": "StashRegistry"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["StashState", "TokenStore"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["StashRegistry"]
+    }
+  ],
+  // Non-secret configuration. `stache.1984.vc` must also be added to the auth
+  // Worker's AUTH_CALLBACK_HOSTS, or /oauth/authorize will refuse the callback.
+  //
+  // Admins may create, update and delete stashes. Email globs work like stash
+  // access rules (`*@1984.vc`, `*@*.1984.vc`, a literal address, or `*`).
+  // Empty means nobody: managing stashes fails closed. Viewing a stash and
+  // writing its state are separate grants on the stash itself.
+  "vars": {
+    "ENVIRONMENT": "production",
+    "AUTH_URL": "https://auth.1984.vc",
+    "AUTH_ISSUER": "https://auth.1984.vc",
+    "PUBLIC_ORIGIN": "https://stache.1984.vc",
+    "STACHE_BUCKET_NAME": "1984-stache",
+    "ADMIN_EMAILS": "*@1984.vc",
+    "ADMIN_ROLES": ""
+  }
+}

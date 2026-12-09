@@ -1,0 +1,111 @@
+import { escapeHtml } from "../http";
+import type { Identity } from "../../shared/types";
+
+export const PAGE_STYLE = `
+:root{
+  color-scheme: dark;
+  --bg:#08080b; --panel:#101015; --panel-2:#15151c; --line:#26262f;
+  --text:#ececf1; --muted:#9a9aa8; --accent:#7c7bf7; --accent-soft:rgba(124,123,247,.14);
+  --ok:#4ade80; --warn:#fbbf24;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);-webkit-font-smoothing:antialiased}
+body{min-height:100vh;display:flex;flex-direction:column}
+a{color:inherit}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 28px;border-bottom:1px solid var(--line);background:rgba(8,8,11,.9);position:sticky;top:0;backdrop-filter:blur(8px);z-index:10}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;letter-spacing:-.02em;text-decoration:none;font-size:15px}
+.brand .dot{width:9px;height:9px;border-radius:3px;background:var(--accent);box-shadow:0 0 18px var(--accent)}
+nav{display:flex;align-items:center;gap:18px;font-size:13px;color:var(--muted)}
+nav a{text-decoration:none;color:var(--muted)}
+nav a:hover{color:var(--text)}
+.who{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+main{width:100%;max-width:1080px;margin:0 auto;padding:44px 28px 96px;flex:1}
+h1{font-size:30px;letter-spacing:-.03em;margin:0 0 10px}
+.lede{color:var(--muted);margin:0 0 28px;max-width:64ch;line-height:1.55}
+.agent-hint{margin:-14px 0 28px;color:#71717f;font-size:12.5px}
+.agent-hint a{color:var(--muted)}
+.toolbar{display:flex;gap:12px;align-items:center;margin-bottom:24px}
+input[type=search],input[type=text]{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:10px 13px;font:inherit;font-size:14px;min-width:260px;outline:none}
+input[type=search]:focus,input[type=text]:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.btn{display:inline-flex;align-items:center;gap:8px;background:var(--accent);color:#fff;border:0;border-radius:9px;padding:9px 14px;font:inherit;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer}
+.btn:hover{filter:brightness(1.08)}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+.btn.danger{background:transparent;border:1px solid #4a2226;color:#f08a8a}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.card{display:flex;flex-direction:column;gap:10px;padding:18px;border:1px solid var(--line);border-radius:13px;background:linear-gradient(180deg,var(--panel),#0d0d12);text-decoration:none;transition:border-color .15s,transform .15s}
+.card:hover{border-color:#3a3a49;transform:translateY(-1px)}
+.card[hidden]{display:none}
+.card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.card h2{font-size:16px;margin:0;letter-spacing:-.01em;line-height:1.3}
+.card p{margin:0;color:var(--muted);font-size:13px;line-height:1.5;flex:1}
+.badges{display:flex;gap:6px;flex-wrap:wrap}
+.badge{font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 8px;white-space:nowrap}
+.badge.public{color:var(--ok);border-color:#1d3b2a}
+.badge.private{color:var(--warn);border-color:#3d3320}
+.meta{display:flex;gap:8px;align-items:center;color:#71717f;font-size:11.5px}
+.sep{width:3px;height:3px;border-radius:50%;background:#3a3a45}
+.empty{border:1px dashed var(--line);border-radius:13px;padding:36px;text-align:center;color:var(--muted)}
+.empty code{font-family:var(--mono);font-size:12.5px;color:var(--text);background:var(--panel-2);padding:2px 6px;border-radius:5px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:20px;margin-bottom:18px}
+.panel h2{font-size:14px;margin:0 0 8px}
+.panel p{margin:0;color:var(--muted);font-size:13px;line-height:1.55}
+.notice{border:1px solid #2f2a55;background:#141226;border-radius:12px;padding:16px 18px;margin-bottom:22px}
+.notice h2{margin:0 0 6px;font-size:14px}
+.notice p{margin:0 0 12px;color:var(--muted);font-size:13px}
+code,pre{font-family:var(--mono)}
+.token{display:flex;gap:8px;align-items:center;background:#0b0b10;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:12.5px;word-break:break-all}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{color:var(--muted);font-weight:500;font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+td.mono{font-family:var(--mono);font-size:12px;color:var(--muted)}
+.row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+footer{border-top:1px solid var(--line);padding:18px 28px;color:#5f5f6c;font-size:12px;display:flex;justify-content:space-between;gap:16px;max-width:1080px;margin:0 auto;width:100%}
+.err-status{font-family:var(--mono);font-size:13px;color:var(--accent);letter-spacing:.12em;text-transform:uppercase;margin-bottom:10px}
+@media (max-width:640px){main{padding:28px 18px 64px}.bar{padding:14px 18px}nav{gap:12px}.who{display:none}}
+`;
+
+export interface PageOptions {
+  title: string;
+  body: string;
+  session: Identity | null;
+  wide?: boolean;
+}
+
+export function page({ title, body, session, wide = false }: PageOptions): string {
+  const nav = session
+    ? `<a href="/api/stashes">api</a>
+       <a href="/settings/tokens">tokens</a>
+       <span class="who" title="${escapeHtml(session.email)}">${escapeHtml(session.email)}</span>
+       <a href="/auth/logout">sign out</a>`
+    : `<a href="/api/stashes">api</a>
+       <a class="btn" href="/auth/login">Sign in</a>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>${escapeHtml(title)}</title>
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="stache agent guide">
+<style>${PAGE_STYLE}</style>
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/"><span class="dot"></span>stache</a>
+  <nav>${nav}</nav>
+</header>
+<main${wide ? ' style="max-width:1320px"' : ""}>${body}</main>
+<footer><span>1984 · stache</span><span>artifacts, docs and decks</span></footer>
+</body>
+</html>`;
+}
+
+export const PAGE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; " +
+  "script-src 'self'; connect-src 'self'; form-action 'self'; " +
+  "base-uri 'none'; frame-ancestors 'none'";
