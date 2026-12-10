@@ -381,7 +381,8 @@ async function handleCollab(
 
   const manifest = await loadManifest(env, name);
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
-  if (manifest.kind !== "markdown") {
+  const markdownFiles = manifest.files.filter((file) => /\.(md|markdown)$/i.test(file.path));
+  if (manifest.kind !== "markdown" && !(manifest.kind === "collection" && markdownFiles.length === 1)) {
     return json(
       { error: "unsupported", message: "Only markdown staches have an editor." },
       { status: 400 },

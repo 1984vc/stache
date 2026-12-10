@@ -55,6 +55,7 @@ A manifest is compiled at upload time:
   "title": "Q4 review",
   "kind": "markdown",
   "entry": "index.html",
+  "entryMode": "auto",
   "buildId": "abc123def456",
   "builtAt": "2026-12-10T00:00:00.000Z",
   "files": [
@@ -69,6 +70,13 @@ A manifest is compiled at upload time:
 The manifest is a **compiled snapshot** of the rules, not a pointer to a
 database row. A permission change rewrites it and applies immediately (with a
 30-second Worker cache).
+
+`entry` is the path served at `/s/<name>/`; `entryMode` is `auto` or `pinned`.
+In `auto` mode the landing page is a pure function of the file set: root
+`index.html`, else the only file, else the only document, else `""` for a
+folder view (`kind: "collection"`). A pin is stored so later uploads cannot
+silently move a shared link. Manifests written before `entryMode` existed are
+read as `auto`.
 
 ## Durable Objects
 
@@ -120,7 +128,7 @@ session cookie (that cookie is host-only on the shell). The shell:
    `stache-view` cookie scoped to `Path=/s/<name>/`, and redirects to the file.
 
 The grant and cookie are signed with the same secret, so a content-origin
-request never needs to call back to the shell. Public stashes skip the handoff.
+request never needs to call back to the shell. Public staches skip the handoff.
 
 Uploaded HTML can never read the shell's session cookie: it is a different
 origin. It can still call the `Stache.*` bridge, because the shell posts state
@@ -133,13 +141,24 @@ results back to the iframe origin explicitly.
 - Front matter `title` / `description` set the manifest title and description.
 - `shared/doc.ts` provides the typography and TOC grid used by both uploads and
   editor saves.
-- Uploading a `.md` writes `files/doc.md`, renders `files/index.html`, and
-  updates the manifest in one publish step (`src/markdown-publish.ts`).
+- Uploading a `.md` writes the source and renders **next to it**:
+  `notes/plan.md` → `notes/plan.html`, `index.md` → `index.html`. Relative `.md`
+  links are rewritten to `.html`, matching a static site's pretty URLs.
+- The upload and the editor share one publish step
+  (`src/markdown-publish.ts`), so `stache push` and the browser produce the same
+  bytes.
 - Re-uploading the same path keeps the rest of the stache. The title follows the
   markdown heading/front matter; `PATCH` afterwards if you want a different one.
+- Old manifests rendered `doc.md` to `index.html`. The first push of that source
+  removes the stale generated page (only when its HTML carries the doc
+  template's markers), so an uploaded HTML file is never deleted.
 
 The rendered HTML is stored, not generated on every request. A template change
 only reaches a markdown stache when it is re-saved or re-uploaded.
+
+The folder view is generated per request from the manifest; it is not a file in
+R2. It lists folders and direct files, hides generated `.html` pages behind
+their `.md` source, and links each markdown row to its rendered page.
 
 ## Collaborative editor
 
@@ -157,8 +176,8 @@ inside the content iframe.
   wait for `seeded` instead of double-seeding. If R2 has no source object, the
   server sends an `error` and never seeds an empty document.
 - **Persistence** — every Yjs update is appended to SQLite. A local edit queues a
-  debounced markdown snapshot; the DO alarm writes it, re-renders `index.html`
-  and refreshes the manifest. **Done** flushes immediately.
+  debounced markdown snapshot; the DO alarm writes it, re-renders the page next
+  to the source and refreshes the manifest. **Done** flushes immediately.
 - **Front matter** — stripped before the editor sees the body and re-attached on
   save, so metadata survives a round trip.
 - **External writes** — a `PUT …/files/doc.md` bumps `source_sha256`, resets the
@@ -195,11 +214,11 @@ identity shape, so the rest of the Worker does not care which one is active.
   writes do not, because a bearer token is not ambient.
 - CSP: `default-src 'none'`, inline styles allowed, scripts only by hash or
   same-origin, `frame-ancestors 'none'`, `base-uri 'none'`. `connect-src` is
-  `'self'` plus a per-stash allowlist.
+  `'self'` plus a per-stache allowlist.
 - Cache: gated content is `private`; public content may be cached.
 - Upload rejection: `.env`, `.dev.vars`, `.npmrc` and similar files never reach
   R2.
-- Views grants: HMAC-SHA256 over a compact payload, typed by `kind` and stash,
+- Views grants: HMAC-SHA256 over a compact payload, typed by `kind` and stache,
   so an `open` grant cannot be replayed as a `view` cookie.
 
 ## Deliberate trade-offs
@@ -212,8 +231,8 @@ identity shape, so the rest of the Worker does not care which one is active.
 - **Stash state is not versioned with files.** Re-uploads leave it alone.
 - **Roles are snapshotted on tokens.** Email rules are always live.
 - **One device code at a time per terminal.** The first successful poll wins.
-- **The markdown title owns the stache title.** Re-uploading a `.md` can rename
-  the display title; patch it afterwards if that is wrong.
+- **A title is set once and then owned by the admin.** An upload fills an empty
+  title from the document, but a later push never overwrites a rename.
 
 ## Source map
 

@@ -3,7 +3,7 @@ import anchor from "markdown-it-anchor";
 import footnote from "markdown-it-footnote";
 import taskLists from "markdown-it-task-lists";
 import { renderDocHtml, type DocPageLink, type TocEntry } from "./doc";
-import { titleFromFilename } from "./upload";
+import { htmlPathForMarkdown, titleFromFilename } from "./upload";
 
 export type Highlight = (code: string, lang: string) => string;
 /** The instance type of the `markdown-it` factory. */
@@ -68,7 +68,7 @@ export function createMarkdown(options: MarkdownOptions): MarkdownItInstance {
             child.attrSet("target", "_blank");
             child.attrSet("rel", "noopener noreferrer");
           } else if (!href.startsWith("/") && !href.startsWith("#") && !/^[a-z]+:/i.test(href)) {
-            child.attrSet("href", href.replace(/\.md(?=#|$)/, ".html"));
+            child.attrSet("href", href.replace(/\.(md|markdown)(?=[#?]|$)/i, ".html"));
           }
         }
         if (child.type === "image") {
@@ -199,6 +199,7 @@ export function renderMarkdownSource(input: {
   description: string;
   builtAt: string;
 }): RenderedMarkdown {
+  const htmlPath = htmlPathForMarkdown(input.path);
   const { data, content } = splitSimpleFrontMatter(input.source);
   // Front matter, then the first heading, then a useful filename. A generic
   // `index.md` leaves the title empty so the UI shows the stache slug instead
@@ -217,7 +218,7 @@ export function renderMarkdownSource(input: {
     description,
     pageTitle: title || input.stash,
     pages: [],
-    currentPath: "index.html",
+    currentPath: htmlPath,
     builtAt: input.builtAt,
   });
 
@@ -233,7 +234,7 @@ export function renderMarkdownSource(input: {
         contentType: "text/markdown; charset=utf-8",
       },
       {
-        path: "index.html",
+        path: htmlPath,
         bytes: new TextEncoder().encode(rendered.html),
         contentType: "text/html; charset=utf-8",
       },

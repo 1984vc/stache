@@ -23,6 +23,10 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
 - **One URL per artifact.** Upload a PDF, a markdown doc or a single-file HTML
   artifact and share the link immediately. Name it when you create it; admins
   can rename it later from the title in the shell, and the URL stays put.
+- **Packets with a folder view.** `stache push ./packet` keeps subdirectories
+  and serves a browsable file list when a stache has more than one document.
+  Markdown is published next to its source (`notes/plan.md` → `notes/plan.html`)
+  and relative `.md` links keep working.
 - **Private by default.** Public, members-only, email globs (`*@example.com`),
   roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
@@ -137,8 +141,9 @@ The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
 ### Browser
 
 - `/` — your staches, with a **New doc** button for admins.
-- `/s/<slug>/` — one stache in the shell toolbar: **Share**, **Edit** (markdown,
-  admins), **Delete** (admins), **Open ↗**.
+- `/s/<slug>/` — one stache in the shell toolbar: **Share**, **Files**, **Edit**
+  (markdown, admins), **Delete** (admins), **Open ↗**. **Files** opens the
+  folder view; `?view=files` does the same from a link.
 - `/settings/tokens` — personal access tokens for terminals and agents.
 
 ![The multiplayer editor](docs/editor.png)
@@ -154,12 +159,23 @@ stache whoami                 # account and admin status
 stache ls                     # visible staches
 stache get <slug|url> [file]  # fetch to stdout
 stache push deck.pdf          # create + upload, prints the URL
+stache push ./packet --to q4-review-a3f9   # folders, subdirectories, nested .md
+stache files q4-review-a3f9   # list files and the current landing page
+stache entry q4-review-a3f9 --entry report.pdf  # pin the landing page
+stache entry q4-review-a3f9 --files             # pin the folder view
+stache entry q4-review-a3f9 --auto              # derive it from the file set
 stache push notes.md --to q4-review-a3f9
 stache push deck.pdf --name q3-deck --exact
 stache push deck.pdf --public
 stache rm q4-review-a3f9
 stache state <slug> patch '{"votes":1}'
 ```
+
+A bare `/s/<slug>/` serves the landing page derived from the **file set**: a
+pinned entry, else root `index.html`, else the only file, else the only
+document (`.md`, `.html`, `.pdf`), else the folder view. Assets do not count as
+documents, and adding a second document turns the landing page into the list.
+Pin an entry when a shared link must keep showing the same cover.
 
 A supplied name is a **seed**, not a lease on the URL: `"LP docs"` becomes
 `lp-docs-a3f9`. Use `--exact` (or `"exact":true`) only when a URL must be
@@ -231,7 +247,7 @@ on a public stache. Anonymous writes are never allowed.
 
 ### State for apps and agents
 
-Each stache has one JSON document, global to the stash and preserved across
+Each stache has one JSON document, global to the stache and preserved across
 re-uploads.
 
 | Method | Path | Needs |
@@ -280,7 +296,7 @@ secrets.
 | `ADMIN_EMAILS` | var | Email globs that may manage staches (empty = nobody) |
 | `ADMIN_ROLES` | var | Role claims that also grant admin (broker mode) |
 | `PUBLIC_ORIGIN` | var | Canonical origin for redirect URIs and links |
-| `CONTENT_ORIGIN` | var | Second origin for framed stash content (optional) |
+| `CONTENT_ORIGIN` | var | Second origin for framed stache content (optional) |
 | `STACHE_BUCKET_NAME` | var | Human-readable bucket name for `/health` and docs |
 | `AUTH_URL`, `AUTH_ISSUER` | var | Broker mode only |
 | `EMBED_SECRET` | secret | Optional fixed HMAC key for view grants |
@@ -305,8 +321,8 @@ should use Google.
   audience, expiry, verified-email, nonce and optional hosted-domain checks.
 - Strict CSP on HTML: no external scripts or fonts, inline scripts allowed only
   by upload-time hash, `frame-ancestors 'none'`, `base-uri 'none'`.
-- `connect-src 'self'` plus a per-stash allowlist, so a stash cannot post another
-  stash's state to an outside host.
+- `connect-src 'self'` plus a per-stache allowlist, so a stache cannot post another
+  stache's state to an outside host.
 - Cookie writes require `X-Stache-CSRF: 1` and a matching `Origin`. Bearer tokens
   are not ambient credentials and do not need it.
 - API tokens are stored as SHA-256 hashes, can be revoked, and expire (30 days

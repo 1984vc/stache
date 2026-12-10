@@ -8,7 +8,7 @@
  */
 const CLI_TEMPLATE = String.raw`#!/usr/bin/env node
 'use strict';
-const { chmod, mkdir, readFile, rm, writeFile } = require('node:fs/promises');
+const { chmod, mkdir, readFile, readdir, rm, stat, writeFile } = require('node:fs/promises');
 const { homedir } = require('node:os');
 const path = require('node:path');
 
@@ -56,7 +56,9 @@ const USAGE = [
   '  whoami                   Show the signed-in account and admin status.',
   '  ls                       List staches visible to your account.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
-  '  push <file...>           Create a stache (or --to one) and upload files.',
+  '  push <path...>           Create a stache (or --to one) and upload files or folders.',
+  '  files <slug>             List a stache\'s files and its landing page.',
+  '  entry <slug> [flag]      Pin the landing page: --entry <path> | --files | --auto.',
   '  title <slug> <title...>  Rename a stache; the URL stays the same.',
   '  rm <slug>                Delete a stache and all its files.',
   '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
@@ -69,6 +71,9 @@ const USAGE = [
   '  --title <text>           Title shown in the UI (defaults to the file or HTML title).',
   '  --public                 Make the new stache public instead of members-only.',
   '  --as <path>              Store a single upload under this relative path.',
+  '  --entry <path>           Pin this file as the landing page (entry command).',
+  '  --files                  Pin the folder view as the landing page (entry command).',
+  '  --auto                   Derive the landing page from the files (entry command).',
   '  --url <origin>           Server origin (default ' + DEFAULT_URL + ').',
   '  --ttl <duration>         Token lifetime for login: 24h, 7d, 30d (default 30d).',
   '  --label <name>           Token label for login (default "cli").',
@@ -149,6 +154,36 @@ function seedFromFile(filePath, uploadPath) {
   return '';
 }
 
+function prettyName(value) {
+  const words = String(value || '').replace(/[-_]+/g, ' ').trim();
+  if (!words) return '';
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// Depth-first, sorted and dotfile-free, so two pushes of the same folder send
+// the same paths in the same order. Hidden files are refused by the API anyway.
+async function collectUploads(input, base, out) {
+  const info = await stat(input);
+  if (info.isDirectory()) {
+    const entries = await readdir(input, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) {
+        console.error('skipped hidden ' + path.join(input, entry.name));
+        continue;
+      }
+      await collectUploads(path.join(input, entry.name), base, out);
+    }
+    return;
+  }
+  if (!info.isFile()) {
+    console.error('skipped ' + input);
+    return;
+  }
+  const uploadPath = path.relative(base, input).split(path.sep).join('/');
+  out.push({ file: input, uploadPath: uploadPath });
+}
+
 function formatBytes(n) {
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
@@ -163,14 +198,16 @@ function parseTtl(value) {
 }
 
 function parseArgs(argv) {
-  const flags = { public: false, exact: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const flags = { public: false, exact: false, files: false, auto: false, ttl: DEFAULT_TTL, label: 'cli' };
   const pos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--public') flags.public = true;
     else if (a === '--exact') flags.exact = true;
+    else if (a === '--files') flags.files = true;
+    else if (a === '--auto') flags.auto = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
-    else if (['--url', '--to', '--name', '--title', '--as', '--label'].includes(a)) {
+    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry'].includes(a)) {
       const v = argv[++i];
       if (!v) throw new Error(a + ' needs a value');
       flags[a.slice(2)] = v;
@@ -280,7 +317,8 @@ async function cmdLs(flags) {
   const token = await readToken();
   const data = await apiJson(base + '/api/stashes', { token });
   for (const s of data.stashes) {
-    console.log(s.name.padEnd(28) + ' ' + s.kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' + base + s.url);
+    const kind = s.kind === 'collection' ? 'files' : s.kind;
+    console.log(s.name.padEnd(28) + ' ' + kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' + base + s.url);
   }
   return 0;
 }
@@ -318,55 +356,92 @@ async function cmdGet(args, flags) {
   return 0;
 }
 
-async function cmdPush(files, flags) {
-  if (files.length === 0) throw new Error('push needs at least one file');
-  if (flags.as && files.length > 1) throw new Error('--as only works with a single file');
+async function cmdPush(inputs, flags) {
+  if (inputs.length === 0) throw new Error('push needs at least one file or folder');
+  if (flags.as && inputs.length > 1) throw new Error('--as only works with a single file');
   const base = baseUrl(flags.url);
   const token = await requireToken();
 
+  const uploads = [];
+  let folderSeed = '';
+  for (const input of inputs) {
+    const info = await stat(input);
+    if (info.isDirectory()) {
+      if (flags.as) throw new Error('--as only works with a single file');
+      if (!folderSeed) folderSeed = path.basename(path.resolve(input));
+      await collectUploads(input, input, uploads);
+    } else if (info.isFile()) {
+      uploads.push({ file: input, uploadPath: flags.as || path.basename(input) });
+    } else {
+      console.error('skipped ' + input);
+    }
+  }
+  if (uploads.length === 0) throw new Error('nothing to upload');
+  uploads.sort((a, b) => a.uploadPath.localeCompare(b.uploadPath));
+
   let slug = flags.to || null;
-  for (const file of files) {
-    const bytes = new Uint8Array(await readFile(file));
-    if (bytes.byteLength === 0) throw new Error(file + ' is empty');
+  for (const upload of uploads) {
+    const bytes = new Uint8Array(await readFile(upload.file));
+    if (bytes.byteLength === 0) throw new Error(upload.file + ' is empty');
     if (bytes.byteLength > MAX_UPLOAD_BYTES) {
-      throw new Error(file + ' is ' + formatBytes(bytes.byteLength) + '; limit is ' + formatBytes(MAX_UPLOAD_BYTES));
+      throw new Error(upload.file + ' is ' + formatBytes(bytes.byteLength) + '; limit is ' + formatBytes(MAX_UPLOAD_BYTES));
     }
-    const uploadPath = flags.as || path.basename(file);
-    if (!slug) {
-      let nextTitle = flags.title;
-      if (!nextTitle && /\.html?$/i.test(uploadPath)) {
-        nextTitle = htmlTitle(new TextDecoder().decode(bytes.subarray(0, 262144)));
-      }
-      const created = await apiJson(base + '/api/stashes', {
-        token,
-        body: {
-          name: flags.name,
-          seed: flags.name ? undefined : (seedFromFile(file, uploadPath) || undefined),
-          exact: flags.exact,
-          title: nextTitle || undefined,
-          public: flags.public,
-        },
-      });
-      slug = created.name;
-      console.log('created  ' + slug + '  ' + base + created.url);
-      if (!nextTitle && !flags.name && !seedFromFile(file, uploadPath)) {
-        console.error('tip: pass --title "Robot sim report" (or --name robot-sim) so the stache is not named after the file.');
+    upload.bytes = bytes;
+  }
+
+  if (!slug) {
+    let nextTitle = flags.title;
+    if (!nextTitle) {
+      for (const upload of uploads) {
+        if (!/\.html?$/i.test(upload.uploadPath)) continue;
+        nextTitle = htmlTitle(new TextDecoder().decode(upload.bytes.subarray(0, 262144)));
+        if (nextTitle) break;
       }
     }
-    const encoded = uploadPath.split('/').map(encodeURIComponent).join('/');
+    // A folder is more than the sum of its first file; title it after the
+    // folder unless an HTML page already carries a better name.
+    if (!nextTitle && folderSeed) nextTitle = prettyName(folderSeed);
+    const first = uploads[0];
+    const seed = flags.name
+      ? undefined
+      : (folderSeed || seedFromFile(first.file, first.uploadPath) || undefined);
+    const created = await apiJson(base + '/api/stashes', {
+      token,
+      body: {
+        name: flags.name,
+        seed: seed,
+        exact: flags.exact,
+        title: nextTitle || undefined,
+        public: flags.public,
+      },
+    });
+    slug = created.name;
+    console.log('created  ' + slug + '  ' + base + created.url);
+    if (!nextTitle && !flags.name && !seed) {
+      console.error('tip: pass --title "Robot sim report" (or --name robot-sim) so the stache is not named after the file.');
+    }
+  }
+
+  let landing = '';
+  for (const upload of uploads) {
+    const encoded = upload.uploadPath.split('/').map(encodeURIComponent).join('/');
     const res = await fetch(base + '/api/stashes/' + encodeURIComponent(slug) + '/files/' + encoded, {
       method: 'PUT',
       headers: {
         authorization: 'Bearer ' + token,
-        'content-type': contentTypeFor(uploadPath),
+        'content-type': contentTypeFor(upload.uploadPath),
       },
-      body: bytes,
+      body: upload.bytes,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
-    console.log('uploaded ' + uploadPath + '  ' + formatBytes(bytes.byteLength));
+    if (data.entry !== undefined) landing = data.entry;
+    console.log('uploaded ' + upload.uploadPath + '  ' + formatBytes(upload.bytes.byteLength));
   }
-  console.log('\nlive at ' + base + '/s/' + slug + '/');
+  console.log('');
+  if (landing) console.log('landing  ' + base + '/s/' + slug + '/' + landing);
+  else console.log('landing  ' + base + '/s/' + slug + '/?view=files');
+  console.log('live at ' + base + '/s/' + slug + '/');
   return 0;
 }
 
@@ -392,6 +467,48 @@ async function cmdTitle(args, flags) {
     body: { title },
   });
   console.log('renamed ' + data.name + ' -> ' + data.title);
+  return 0;
+}
+
+async function cmdFiles(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('files needs a stache slug');
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), { token });
+  const entry = data.entry || '';
+  const mode = data.entryMode || 'auto';
+  console.log('kind     ' + (data.kind === 'collection' ? 'files' : data.kind));
+  console.log('landing  ' + (entry ? base + '/s/' + slug + '/' + entry : base + '/s/' + slug + '/?view=files'));
+  console.log('mode     ' + mode);
+  console.log('');
+  for (const file of data.files || []) {
+    const marker = file.path === entry ? '*' : ' ';
+    console.log(marker + ' ' + file.path.padEnd(46) + ' ' + formatBytes(file.size).padStart(9) + '  ' + file.contentType);
+  }
+  return 0;
+}
+
+async function cmdEntry(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('entry needs a stache slug');
+  const chosen = [flags.entry !== undefined, flags.files, flags.auto].filter(Boolean).length;
+  if (chosen === 0) throw new Error('entry needs --entry <path>, --files or --auto');
+  if (chosen > 1) throw new Error('use only one of --entry, --files or --auto');
+  const body = flags.entry !== undefined
+    ? { entryMode: 'pinned', entry: flags.entry }
+    : flags.files
+      ? { entryMode: 'pinned', entry: '' }
+      : { entryMode: 'auto' };
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), {
+    method: 'PATCH',
+    token,
+    body: body,
+  });
+  if (data.entry) console.log('landing  ' + base + '/s/' + slug + '/' + data.entry);
+  else console.log('landing  ' + base + '/s/' + slug + '/?view=files');
   return 0;
 }
 
@@ -440,6 +557,8 @@ async function main() {
   else if (command === 'ls') code = await cmdLs(flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);
+  else if (command === 'files') code = await cmdFiles(args, flags);
+  else if (command === 'entry') code = await cmdEntry(args, flags);
   else if (command === 'title') code = await cmdTitle(args, flags);
   else if (command === 'rm') code = await cmdRm(args, flags);
   else if (command === 'state') code = await cmdState(args, flags);

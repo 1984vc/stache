@@ -199,7 +199,7 @@ describe("front matter", () => {
     expect(rendered.frontmatter).toBe("---\ntitle: Launch plan\ndescription: Q4\n---\n");
     expect(rendered.body).toBe("# Launch\n\nBody.\n");
     expect(rendered.title).toBe("Launch plan");
-    expect(rendered.files.map((file) => file.path).sort()).toEqual(["doc.md", "index.html"]);
+    expect(rendered.files.map((file) => file.path).sort()).toEqual(["doc.html", "doc.md"]);
   });
 
   it("returns an empty block when there is no front matter", () => {
@@ -241,7 +241,7 @@ describe("front matter", () => {
       builtAt: "2026-12-10T00:00:00.000Z",
     });
     const html = new TextDecoder().decode(
-      rendered.files.find((file) => file.path === "index.html")?.bytes,
+      rendered.files.find((file) => file.path === "notes.html")?.bytes,
     );
     expect(html).toContain("<h1");
     expect(html).toContain("Launch");

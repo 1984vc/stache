@@ -50,7 +50,7 @@ export class StashError extends Error {
   }
 }
 
-export const STASH_KINDS: StashKind[] = ["app", "markdown", "static", "file"];
+export const STASH_KINDS: StashKind[] = ["app", "markdown", "static", "file", "collection"];
 export const CSP_MODES: CspMode[] = ["strict", "relaxed", "off"];
 
 export const MEMBERS_ONLY: CompiledAccess = { public: false, members: true, emails: [], roles: [] };

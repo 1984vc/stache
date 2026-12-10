@@ -3,14 +3,22 @@ import {
   decodeUploadPath,
   deriveEntry,
   deriveKind,
+  htmlPathForMarkdown,
   isMarkdownPath,
+  looksLikeGeneratedDoc,
   sanitizeUploadPath,
   slugifyName,
   suffixedName,
   titleFromFilename,
   titleFromHtml,
 } from "../shared/upload";
-import { createMarkdown, firstHeading, renderMarkdownPage, splitSimpleFrontMatter } from "../shared/markdown";
+import {
+  createMarkdown,
+  firstHeading,
+  renderMarkdownPage,
+  renderMarkdownSource,
+  splitSimpleFrontMatter,
+} from "../shared/markdown";
 import { inlineScriptBodies } from "../shared/inline-scripts";
 import { isStashManifest } from "../shared/manifest";
 import type { StashFile } from "../shared/types";
@@ -53,22 +61,49 @@ describe("upload paths", () => {
 });
 
 describe("entry and kind", () => {
-  it("serves the first file, then keeps it", () => {
-    const first = deriveEntry([file("deck.pdf")], "");
-    expect(first).toBe("deck.pdf");
-    expect(deriveEntry([file("deck.pdf"), file("logo.png")], first)).toBe("deck.pdf");
+  it("lands on the only file", () => {
+    expect(deriveEntry([file("deck.pdf")], "")).toBe("deck.pdf");
+    expect(deriveEntry([file("notes.md")], "")).toBe("notes.html");
   });
 
-  it("prefers index.html", () => {
+  it("prefers root index.html", () => {
     expect(deriveEntry([file("deck.pdf"), file("index.html")], "")).toBe("index.html");
   });
 
-  it("follows the primary content", () => {
-    expect(deriveKind("notes.md", "file")).toBe("markdown");
+  it("lands on a single document and ignores assets", () => {
+    expect(deriveEntry([file("deck.pdf"), file("logo.png")], "")).toBe("deck.pdf");
+    expect(deriveEntry([file("notes.md"), file("logo.png")], "")).toBe("notes.html");
+    // The generated page is not a second document.
+    expect(deriveEntry([file("notes.md"), file("notes.html")], "")).toBe("notes.html");
+  });
+
+  it("shows the folder view for two documents", () => {
+    expect(deriveEntry([file("report.pdf"), file("notes.md"), file("notes.html")], "")).toBe("");
+    expect(deriveEntry([file("report.pdf"), file("notes.md")], "")).toBe("");
+  });
+
+  it("honours a pinned entry and a pinned folder view", () => {
+    const files = [file("report.pdf"), file("notes.md"), file("notes.html")];
+    expect(deriveEntry(files, "report.pdf", "pinned")).toBe("report.pdf");
+    expect(deriveEntry(files, "", "pinned")).toBe("");
+    // A deleted pin falls back to the derived landing page rather than a 404.
+    expect(deriveEntry(files, "gone.pdf", "pinned")).toBe("");
+  });
+
+  it("publishes markdown next to its source", () => {
+    expect(htmlPathForMarkdown("index.md")).toBe("index.html");
+    expect(htmlPathForMarkdown("notes.md")).toBe("notes.html");
+    expect(htmlPathForMarkdown("notes/index.md")).toBe("notes/index.html");
+    expect(htmlPathForMarkdown("notes/plan.markdown")).toBe("notes/plan.html");
+  });
+
+  it("labels the landing page", () => {
     expect(isMarkdownPath("notes.markdown")).toBe(true);
-    expect(deriveKind("index.html", "markdown")).toBe("static");
-    expect(deriveKind("deck.pdf", "markdown")).toBe("markdown");
-    expect(deriveKind("deck.pdf", "file")).toBe("file");
+    expect(deriveKind([file("notes.md"), file("notes.html")], "notes.html")).toBe("markdown");
+    expect(deriveKind([file("deck.pdf"), file("notes.md"), file("notes.html")], "")).toBe("collection");
+    expect(deriveKind([file("index.html")], "index.html")).toBe("static");
+    expect(deriveKind([file("deck.pdf")], "deck.pdf")).toBe("file");
+    expect(deriveKind([file("deck.pdf"), file("index.html")], "index.html", "app")).toBe("app");
   });
 
   it("titles from a filename", () => {
@@ -149,6 +184,26 @@ describe("worker markdown rendering", () => {
     });
     expect(plain.html).toContain('<div class="shell">');
     expect(plain.html).not.toContain('<div class="shell with-toc">');
+  });
+
+  it("publishes a nested page next to its markdown source", () => {
+    const rendered = renderMarkdownSource({
+      stash: "notes",
+      path: "notes/plan.md",
+      source: "# Plan\n\nBody.\n",
+      description: "",
+      builtAt: "2026-12-10T00:00:00.000Z",
+    });
+    expect(rendered.files.map((file) => file.path)).toEqual(["notes/plan.md", "notes/plan.html"]);
+    const html = new TextDecoder().decode(
+      rendered.files.find((file) => file.path === "notes/plan.html")?.bytes,
+    );
+    expect(html).toContain("<h1");
+    expect(looksLikeGeneratedDoc(html)).toBe(true);
+  });
+
+  it("only treats pages with the doc template markers as generated", () => {
+    expect(looksLikeGeneratedDoc("<!doctype html><html><body>a report</body></html>")).toBe(false);
   });
 
   it("escapes HTML unless it is enabled", () => {

@@ -95,4 +95,130 @@ describe("standalone /cli script", () => {
       );
     }
   });
+
+  it("uploads a folder tree in sorted order, skips dotfiles and titles the packet", async () => {
+    const created: Record<string, unknown>[] = [];
+    const uploads: string[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/api/stashes") {
+          created.push(JSON.parse(body));
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(JSON.stringify({ name: "packet-a3f9", title: "Packet", url: "/s/packet-a3f9/" }));
+          return;
+        }
+        if (req.method === "PUT" && req.url) {
+          uploads.push(req.url);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ name: "packet-a3f9", kind: "collection", entry: "" }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+
+    try {
+      const dir = await mkdtemp(path.join(tmpdir(), "stache-cli-"));
+      const bin = path.join(dir, "stache");
+      await writeFile(bin, renderCliScript(`http://127.0.0.1:${port}`), "utf8");
+      await chmod(bin, 0o755);
+      const packet = path.join(dir, "packet");
+      await mkdir(path.join(packet, "notes"), { recursive: true });
+      await mkdir(path.join(packet, "assets"), { recursive: true });
+      await writeFile(path.join(packet, "report.pdf"), "%PDF-1.4");
+      await writeFile(path.join(packet, "notes", "a.md"), "# Notes\n");
+      await writeFile(path.join(packet, "assets", "logo.svg"), "<svg/>");
+      await writeFile(path.join(packet, ".DS_Store"), "junk");
+
+      const { stdout } = await exec(bin, ["push", packet], {
+        env: { ...process.env, STACHE_TOKEN: "test-token", STACHE_URL: `http://127.0.0.1:${port}` },
+      });
+
+      expect(created).toHaveLength(1);
+      expect(created[0]?.seed).toBe("packet");
+      expect(created[0]?.title).toBe("Packet");
+      expect(uploads.map((url) => decodeURIComponent(url.split("/files/")[1] ?? ""))).toEqual([
+        "assets/logo.svg",
+        "notes/a.md",
+        "report.pdf",
+      ]);
+      expect(uploads.join("\n")).not.toContain(".DS_Store");
+      expect(stdout).toContain("?view=files");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it("pins and unpins the landing page, and lists files", async () => {
+    const patches: Record<string, unknown>[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.method === "GET" && req.url === "/api/stashes/packet-a3f9") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              name: "packet-a3f9",
+              kind: "collection",
+              entry: "",
+              entryMode: "auto",
+              files: [
+                { path: "notes.md", size: 10, contentType: "text/markdown" },
+                { path: "report.pdf", size: 2048, contentType: "application/pdf" },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.method === "PATCH" && req.url === "/api/stashes/packet-a3f9") {
+          const value = JSON.parse(body);
+          patches.push(value);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ name: "packet-a3f9", entry: value.entry || "", entryMode: value.entryMode }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+
+    try {
+      const dir = await mkdtemp(path.join(tmpdir(), "stache-cli-"));
+      const bin = path.join(dir, "stache");
+      await writeFile(bin, renderCliScript(`http://127.0.0.1:${port}`), "utf8");
+      await chmod(bin, 0o755);
+      const env = { ...process.env, STACHE_TOKEN: "test-token", STACHE_URL: `http://127.0.0.1:${port}` };
+
+      const listed = await exec(bin, ["files", "packet-a3f9"], { env });
+      expect(listed.stdout).toContain("kind     files");
+      expect(listed.stdout).toContain("?view=files");
+      expect(listed.stdout).toContain("report.pdf");
+
+      const pinned = await exec(bin, ["entry", "packet-a3f9", "--entry", "report.pdf"], { env });
+      expect(pinned.stdout).toContain("/s/packet-a3f9/report.pdf");
+      const folder = await exec(bin, ["entry", "packet-a3f9", "--files"], { env });
+      expect(folder.stdout).toContain("?view=files");
+      await exec(bin, ["entry", "packet-a3f9", "--auto"], { env });
+
+      expect(patches).toEqual([
+        { entryMode: "pinned", entry: "report.pdf" },
+        { entryMode: "pinned", entry: "" },
+        { entryMode: "auto" },
+      ]);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
 });
