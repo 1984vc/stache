@@ -8,7 +8,8 @@ who can see it. Markdown docs, single-file HTML, PDFs, decks, images — plus a
 little JSON state that a bot with a token can read.
 
 No repository, no build step, no checkout. Content lives in Cloudflare R2; the
-Worker and its Durable Objects are stateless application code.
+Worker and its Durable Objects are stateless application code. The project is
+used in production at **https://stache.1984.vc**.
 
 ```text
 client ──token──> Worker ──authz──> R2 (files + manifest)

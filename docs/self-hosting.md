@@ -1,6 +1,6 @@
 # Self-hosting stache
 
-This is the long version of the README's five steps. It assumes you are
+This is the long version of the README's quickstart steps. It assumes you are
 comfortable with a terminal and have (or can create) a Cloudflare account.
 
 ## What you need
