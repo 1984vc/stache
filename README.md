@@ -138,6 +138,33 @@ Upload under a nested path by including it in the URL
 replaces that one object; every other file stays. Zip files are stored, not
 unpacked.
 
+### Editing markdown in the browser
+
+Admins get an **Edit** button in the frame toolbar of any markdown stache. It
+opens a TipTap editor in the shell, synced through the stache's Durable Object:
+
+- **Multiplayer** — a Yjs document in `StashState` (the per-stache SQLite DO),
+  synced over `/api/staches/<slug>/collab`. Two people editing at once see each
+  other's carets and edits within a few hundred milliseconds.
+- **Persistence** — every keystroke is a Yjs update in SQLite; markdown
+  snapshots are debounced and flushed to R2 by a DO alarm (and immediately on
+  **Done**), which re-renders `index.html` and refreshes the listing.
+- **Seeding** — the first editor parses the `.md` into the Yjs document and
+  uploads that as the initial state. Concurrent openers wait for it, so the
+  document is never seeded twice.
+- **Front matter** — `---` blocks are stripped before the editor sees the body
+  and re-attached on save, so metadata survives a round trip.
+- **External writes** — `stache push` / `PUT …/files/<doc>.md` resets the Yjs
+  document and reloads anyone who has the editor open on it.
+
+The editor bundle (`editor/`) is built by `scripts/build-editor.mjs` into
+`src/generated/editor-assets.ts` and served as an immutable, content-hashed
+asset. `pretypecheck`, `pretest`, `predev` and `predeploy` rebuild it, so the
+generated file is not committed.
+
+Editing is admin-only in v1 (`ADMIN_EMAILS` / `ADMIN_ROLES`). Per-stache edit
+grants would be a `manifest.access` change, not a protocol change.
+
 ### Over the API
 
 The same thing with curl. Creating, uploading, patching and deleting need an

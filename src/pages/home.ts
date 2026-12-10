@@ -20,6 +20,7 @@ function relativeTime(iso: string): string {
 export function renderHome(
   index: IndexEntry[] | null,
   session: Identity | null,
+  admin = false,
 ): Response {
   const all = index ?? [];
   const visible = all
@@ -70,14 +71,23 @@ export function renderHome(
 
   const filter =
     visible.length > 3
-      ? `<div class="toolbar"><input type="search" placeholder="Filter staches…" data-filter aria-label="Filter staches"></div>`
+      ? `<input type="search" placeholder="Filter staches…" data-filter aria-label="Filter staches">`
+      : "";
+
+  const newDoc = admin
+    ? `<button class="btn" type="button" data-new-doc>New doc</button>`
+    : "";
+
+  const toolbar =
+    newDoc || filter
+      ? `<div class="toolbar">${newDoc}${filter}</div>`
       : "";
 
   const body = `<h1>Staches</h1>
 <p class="lede">Small artifacts, decks, PDFs and docs. Upload a file, get a URL. Every stache keeps a little state that a bot with a token can read.</p>
 <p class="agent-hint">Agents: fetch <a href="/llms.txt">/llms.txt</a> for the create, upload and auth commands.</p>
 ${hint}
-${filter}
+${toolbar}
 <div class="grid">${cards}</div>
 ${empty}`;
 

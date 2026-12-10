@@ -1,5 +1,5 @@
 import { contentOrigin, isContentHost, type Env } from "./env";
-import { json, redirect, requestOrigin, wantsHtml, wantsMarkdown } from "./http";
+import { isSameOrigin, json, redirect, requestOrigin, wantsHtml, wantsMarkdown } from "./http";
 import { AGENT_GUIDE_PATHS, renderAgentGuide } from "./agent-guide";
 import { renderCliScript } from "./cli-script";
 import { APP_JS } from "./pages/app-js";
@@ -43,6 +43,9 @@ import { isAdmin } from "./admin";
 import { accessAllows } from "../shared/permissions";
 import type { TokenSummary } from "./durable/tokens";
 import type { Identity } from "../shared/types";
+import { EDITOR_CSS, EDITOR_HASH, EDITOR_JS } from "./generated/editor-assets";
+import { markdownSourceFile } from "./markdown-publish";
+import { stateStub } from "./clients";
 
 export { StashState } from "./durable/state";
 export { TokenStore } from "./durable/tokens";
@@ -52,6 +55,21 @@ const SCRIPT_HEADERS = {
   "content-type": "application/javascript; charset=utf-8",
   "cache-control": "public, max-age=300",
   "x-content-type-options": "nosniff",
+};
+
+/** The editor bundle is content-hashed, so it is immutable for a year. */
+const MODULE_HEADERS = {
+  "content-type": "application/javascript; charset=utf-8",
+  "cache-control": "public, max-age=31536000, immutable",
+  "x-content-type-options": "nosniff",
+  "access-control-allow-origin": "*",
+};
+
+const STYLE_HEADERS = {
+  "content-type": "text/css; charset=utf-8",
+  "cache-control": "public, max-age=31536000, immutable",
+  "x-content-type-options": "nosniff",
+  "access-control-allow-origin": "*",
 };
 
 export default {
@@ -86,6 +104,12 @@ export default {
       if (url.pathname === "/assets/app.js") return new Response(APP_JS, { headers: SCRIPT_HEADERS });
       if (url.pathname === "/assets/frame.js") return new Response(FRAME_JS, { headers: SCRIPT_HEADERS });
       if (url.pathname === "/sdk/v1.js") return new Response(SDK_SOURCE, { headers: SCRIPT_HEADERS });
+      if (url.pathname === `/assets/editor.${EDITOR_HASH}.js`) {
+        return new Response(EDITOR_JS, { headers: MODULE_HEADERS });
+      }
+      if (url.pathname === `/assets/editor.${EDITOR_HASH}.css`) {
+        return new Response(EDITOR_CSS, { headers: STYLE_HEADERS });
+      }
 
       if (url.pathname === "/auth/login" && method === "GET") return handleLogin(request, env);
       if (url.pathname === "/auth/callback" && method === "GET") return handleCallback(request, env);
@@ -135,7 +159,7 @@ export default {
         if (wantsMarkdown(request, url)) return agentGuideResponse(request, env, method, true);
         const session = await getSession(request, env);
         const index = await loadIndex(env);
-        const response = renderHome(index, session);
+        const response = renderHome(index, session, isAdmin(env, session));
         response.headers.set("vary", "Accept");
         response.headers.set("link", `<${requestOrigin(request, env)}/llms.txt>; rel="llms"`);
         return response;
@@ -274,6 +298,14 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     return json({ error: "bad_request", message: "That stache name is not valid." }, { status: 400 });
   }
 
+  if (parts[3] === "collab") {
+    if (parts.length === 4 && method === "GET") return handleCollab(request, env, name, auth);
+    if (parts.length === 5 && parts[4] === "flush" && method === "POST") {
+      return handleCollabFlush(request, env, name, auth);
+    }
+    return methodNotAllowed("GET, POST");
+  }
+
   if (parts[3] === "files") {
     const pathname = parts.slice(4).join("/");
     if (method === "PUT") return handleUpload(request, env, name, pathname, auth);
@@ -312,6 +344,104 @@ function shouldServeFrame(request: Request, url: URL, method: string): boolean {
   if (request.headers.has("authorization")) return false;
   if (request.headers.get("sec-fetch-dest") === "iframe") return false;
   return wantsHtml(request);
+}
+
+/**
+ * GET /api/staches/<name>/collab — the collaborative editing socket.
+ *
+ * Admin-only in v1. The Worker authenticates, checks the origin (a cookie-backed
+ * socket must not be openable cross-site), then hands the upgrade to the
+ * stache's Durable Object with the markdown source it should seed from.
+ */
+async function handleCollab(
+  request: Request,
+  env: Env,
+  name: string,
+  auth: Awaited<ReturnType<typeof authenticate>>,
+): Promise<Response> {
+  if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+    return json(
+      { error: "upgrade_required", message: "This endpoint only speaks WebSocket." },
+      { status: 426, headers: { upgrade: "websocket" } },
+    );
+  }
+  if (!auth.identity) {
+    return json({ error: "unauthorized", message: "Sign in to edit this stache." }, { status: 401 });
+  }
+  if (!isAdmin(env, auth.identity)) {
+    return json(
+      { error: "forbidden", message: "Only stache admins can edit markdown right now." },
+      { status: 403 },
+    );
+  }
+  if (auth.via !== "bearer" && !isSameOrigin(request, env)) {
+    return json({ error: "forbidden", message: "Cross-origin edit socket." }, { status: 403 });
+  }
+
+  const manifest = await loadManifest(env, name);
+  if (!manifest) return json({ error: "not_found" }, { status: 404 });
+  if (manifest.kind !== "markdown") {
+    return json(
+      { error: "unsupported", message: "Only markdown staches have an editor." },
+      { status: 400 },
+    );
+  }
+  const source = markdownSourceFile(manifest);
+  if (!source) {
+    return json(
+      { error: "unsupported", message: "This stache has no markdown source file." },
+      { status: 400 },
+    );
+  }
+
+  const forwarded = new Request(request);
+  forwarded.headers.delete("cookie");
+  forwarded.headers.delete("authorization");
+  forwarded.headers.set("x-stache-name", name);
+  forwarded.headers.set("x-stache-source-path", source.path);
+  forwarded.headers.set("x-stache-source-sha", source.sha256);
+  forwarded.headers.set("x-stache-actor-email", auth.identity.email);
+  forwarded.headers.set("x-stache-actor-name", auth.identity.name ?? auth.identity.email);
+
+  return env.STASH_STATE.get(env.STASH_STATE.idFromName(name)).fetch(forwarded);
+}
+
+/**
+ * POST /api/staches/<name>/collab/flush — write the pending draft to R2 now.
+ *
+ * The editor calls this when "Done" is clicked so the iframe reload shows the
+ * saved document instead of racing the alarm.
+ */
+async function handleCollabFlush(
+  request: Request,
+  env: Env,
+  name: string,
+  auth: Awaited<ReturnType<typeof authenticate>>,
+): Promise<Response> {
+  if (!auth.identity) return json({ error: "unauthorized" }, { status: 401 });
+  if (!isAdmin(env, auth.identity)) {
+    return json({ error: "forbidden", message: "Only stache admins can edit." }, { status: 403 });
+  }
+  if (auth.via !== "bearer") {
+    if (!isSameOrigin(request, env) || request.headers.get("x-stache-csrf") !== "1") {
+      return json(
+        { error: "forbidden", message: "Cross-origin or missing CSRF header." },
+        { status: 403 },
+      );
+    }
+  }
+  try {
+    const result = await stateStub(env, name).flushCollab();
+    return json(result);
+  } catch (error) {
+    return json(
+      {
+        ok: false,
+        message: error instanceof Error ? error.message : "flush failed",
+      },
+      { status: 502 },
+    );
+  }
 }
 
 async function handleStashFrame(

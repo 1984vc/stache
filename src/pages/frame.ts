@@ -1,6 +1,7 @@
 import { escapeHtml, html } from "../http";
 import { describeAccess } from "../../shared/permissions";
 import type { Identity, StashManifest } from "../../shared/types";
+import { EDITOR_HASH } from "../generated/editor-assets";
 
 export interface FrameOptions {
   manifest: StashManifest;
@@ -51,6 +52,11 @@ body{display:flex;flex-direction:column}
 .menu-item small{color:var(--muted);font-size:11px}
 .menu-sep{height:1px;background:var(--line);margin:4px 6px}
 iframe.stage{flex:1 1 auto;width:100%;height:100%;border:0;background:#fff}
+iframe.stage[hidden],.stache-editor-stage[hidden]{display:none}
+.stache-editor-stage{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+.edit-status{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:26vw}
+.edit-status.err{color:var(--err)}
+.edit-status.ok{color:var(--ok)}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:0;width:min(460px,calc(100vw - 32px));box-shadow:0 24px 64px rgba(0,0,0,.6)}
 dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
 .modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--line)}
@@ -75,6 +81,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   const summary = describeAccess(manifest.access);
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
+  const mdFile = manifest.files.find((f) => /\.(md|markdown)$/i.test(f.path));
 
   const manageShareItem = admin
     ? `<div class="menu-sep"></div>
@@ -83,6 +90,20 @@ export function renderStashFrame(options: FrameOptions): Response {
 
   const deleteButton = admin
     ? `<button class="btn danger" type="button" data-open-delete>Delete</button>`
+    : "";
+
+  const editable = Boolean(admin && manifest.kind === "markdown" && mdFile);
+
+  const editButton = editable
+    ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle>Edit</button>`
+    : "";
+
+  const editorStage = editable
+    ? `<section class="stache-editor-stage" id="editor-stage" hidden>
+  <div class="ed-toolbar" id="ed-toolbar"></div>
+  <div class="ed-scroll"><div class="ed-canvas"><div id="editor-root"></div></div></div>
+  <div class="ed-raw" id="ed-raw" hidden><textarea readonly spellcheck="false" aria-label="Markdown source"></textarea></div>
+</section>`
     : "";
 
   const deleteDialog = admin
@@ -142,8 +163,10 @@ export function renderStashFrame(options: FrameOptions): Response {
 
   const csp = [
     "default-src 'none'",
-    "style-src 'unsafe-inline'",
-    "img-src 'self' data:",
+    "style-src 'self' 'unsafe-inline'",
+    // Markdown docs routinely embed remote images; the editor previews them.
+    "img-src 'self' data: https:",
+    "font-src 'self' data:",
     "script-src 'self'",
     "connect-src 'self'",
     `frame-src 'self' ${frameOrigin}`,
@@ -153,7 +176,6 @@ export function renderStashFrame(options: FrameOptions): Response {
   ].join("; ");
 
   const accessJson = JSON.stringify(manifest.access);
-  const mdFile = manifest.files.find((f) => /\.(md|markdown)$/i.test(f.path));
   const origin = new URL(canonicalUrl).origin;
   const rawMdUrl = mdFile
     ? `${origin}/s/${encodeURIComponent(manifest.name)}/${mdFile.path
@@ -181,6 +203,11 @@ export function renderStashFrame(options: FrameOptions): Response {
   data-frame-origin="${escapeHtml(frameOrigin)}"
   data-access="${escapeHtml(accessJson)}"
   data-access-summary="${escapeHtml(summary)}"
+  data-editor-hash="${escapeHtml(editable ? EDITOR_HASH : "")}"
+  data-editor-path="${escapeHtml(editable && mdFile ? mdFile.path : "")}"
+  data-editor-email="${escapeHtml(options.session?.email ?? "")}"
+  data-editor-user="${escapeHtml(options.session?.name || options.session?.email || "")}"
+  data-iframe-src="${escapeHtml(iframeSrc)}"
 >
 <header class="bar">
   <div class="left">
@@ -188,8 +215,10 @@ export function renderStashFrame(options: FrameOptions): Response {
     <span class="sep">/</span>
     <span class="title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
     <span class="badge ${visibilityClass}" id="access-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
+    <span class="edit-status" id="edit-status" role="status" aria-live="polite"></span>
   </div>
   <div class="right">
+    ${editButton}
     <details class="menu" id="share-menu">
       <summary class="btn" id="share-summary">Share ▾</summary>
       <div class="menu-list">
@@ -203,6 +232,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   </div>
 </header>
 <iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
+${editorStage}
 ${sharingDialog}
 ${deleteDialog}
 </body>
@@ -404,7 +434,141 @@ export const FRAME_JS = String.raw`(() => {
     });
   }
 
-  // 4. Admin sharing modal
+  // 4. Markdown editor (admins, markdown staches)
+  const editBtn = document.querySelector("[data-edit-toggle]");
+  const editorStage = document.getElementById("editor-stage");
+  const editorRoot = document.getElementById("editor-root");
+  const editorToolbar = document.getElementById("ed-toolbar");
+  const editStatus = document.getElementById("edit-status");
+  const editorHash = root.dataset.editorHash || "";
+  const editorPath = root.dataset.editorPath || "";
+  const editorEmail = root.dataset.editorEmail || "";
+  const editorUser = root.dataset.editorUser || editorEmail;
+  const originalSrc = root.dataset.iframeSrc || (iframe ? iframe.src : "");
+
+  const STATUS_TEXT = {
+    connecting: "Connecting…",
+    synced: "Synced",
+    offline: "Reconnecting…",
+    saved: "Saved",
+    dirty: "Saving…",
+  };
+
+  function setEditStatus(text, kind) {
+    if (!editStatus) return;
+    editStatus.textContent = text || "";
+    editStatus.className = "edit-status" + (kind ? " " + kind : "");
+  }
+
+  let editing = false;
+  let editorHandle = null;
+
+  async function loadEditorModule() {
+    if (!window.__stacheEditor) {
+      if (!document.getElementById("editor-css")) {
+        const link = document.createElement("link");
+        link.id = "editor-css";
+        link.rel = "stylesheet";
+        link.href = "/assets/editor." + editorHash + ".css";
+        document.head.appendChild(link);
+      }
+      window.__stacheEditor = await import("/assets/editor." + editorHash + ".js");
+    }
+    return window.__stacheEditor;
+  }
+
+  async function enterEdit() {
+    if (editing || !editBtn) return;
+    editBtn.disabled = true;
+    setEditStatus("Starting editor…");
+    try {
+      const mod = await loadEditorModule();
+      if (iframe) iframe.hidden = true;
+      editorStage.hidden = false;
+      editorHandle = await mod.startEditor({
+        mount: editorRoot,
+        toolbar: editorToolbar,
+        stash: stashName,
+        path: editorPath,
+        user: { email: editorEmail, name: editorUser },
+        onStatus: (status, detail) => {
+          const kind = status === "error" ? "err" : status === "synced" || status === "saved" ? "ok" : "";
+          setEditStatus(STATUS_TEXT[status] || detail || "", kind);
+        },
+      });
+      editing = true;
+      editBtn.textContent = "Done";
+      editBtn.title = "Save and close the editor";
+    } catch (err) {
+      if (iframe) iframe.hidden = false;
+      editorStage.hidden = true;
+      setEditStatus(
+        "Could not start the editor: " + (err && err.message ? err.message : String(err)),
+        "err",
+      );
+    } finally {
+      editBtn.disabled = false;
+    }
+  }
+
+  async function leaveEdit() {
+    if (!editing || !editorHandle) return;
+    editBtn.disabled = true;
+    editBtn.textContent = "Saving…";
+    setEditStatus("Saving…");
+    try {
+      await editorHandle.flush();
+      await fetch("/api/stashes/" + encodeURIComponent(stashName) + "/collab/flush", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "x-stache-csrf": "1" },
+      });
+    } catch (_) {}
+    try { editorHandle.destroy(); } catch (_) {}
+    editorHandle = null;
+    editing = false;
+    editorStage.hidden = true;
+    if (iframe) {
+      iframe.hidden = false;
+      try {
+        const next = new URL(originalSrc, window.location.href);
+        next.searchParams.set("_", String(Date.now()));
+        iframe.src = next.toString();
+      } catch (_) {
+        iframe.src = iframe.src;
+      }
+    }
+    editBtn.textContent = "Edit";
+    editBtn.title = "Edit this markdown stache";
+    editBtn.disabled = false;
+    setEditStatus("Saved", "ok");
+    setTimeout(() => setEditStatus(""), 2500);
+  }
+
+  if (editBtn && editorStage && editorRoot && editorHash) {
+    editBtn.addEventListener("click", () => {
+      if (editing) leaveEdit();
+      else enterEdit();
+    });
+    // "New doc" lands here with ?edit=1 so the editor opens by itself.
+    try {
+      if (new URLSearchParams(window.location.search).get("edit") === "1") {
+        setTimeout(enterEdit, 250);
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener("stache:external-update", () => {
+    if (!editing) return;
+    setEditStatus("This document changed outside the editor — reloading…", "err");
+    try { if (editorHandle) editorHandle.destroy(); } catch (_) {}
+    editorHandle = null;
+    editing = false;
+    if (editorStage) editorStage.hidden = true;
+    setTimeout(() => window.location.reload(), 900);
+  });
+
+  // 5. Admin sharing modal
   const dialog = document.getElementById("share-dialog");
   const openBtn = document.querySelector("[data-open-share]");
   const form = document.getElementById("share-form");

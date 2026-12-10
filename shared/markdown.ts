@@ -164,3 +164,75 @@ export function firstHeading(content: string): string | null {
   const match = content.match(/^#\s+(.+)$/m);
   return match ? (match[1] as string).replace(/[*_`]/g, "").trim() : null;
 }
+
+/** Extract the literal front matter block so it survives a round trip. */
+export function frontMatterBlock(source: string): string {
+  const normalized = source.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return "";
+  const end = normalized.indexOf("\n---", 4);
+  if (end === -1) return "";
+  return normalized.slice(0, end + 4) + "\n";
+}
+
+export interface RenderedMarkdown {
+  /** Raw `---` block including the trailing newline, or "" when absent. */
+  frontmatter: string;
+  /** Markdown body with the front matter stripped. */
+  body: string;
+  title: string;
+  description: string;
+  files: { path: string; bytes: Uint8Array; contentType: string }[];
+}
+
+/**
+ * Render a markdown source into the two R2 objects a stache is made of: the
+ * source `.md` itself and the generated `index.html` doc page.
+ *
+ * Pure (no R2, no DOM), so uploads, the collaborative editor's flusher and unit
+ * tests all share exactly one rendering path.
+ */
+export function renderMarkdownSource(input: {
+  stash: string;
+  path: string;
+  source: string;
+  description: string;
+  builtAt: string;
+}): RenderedMarkdown {
+  const { data, content } = splitSimpleFrontMatter(input.source);
+  const title =
+    (data.title ?? "").trim() ||
+    firstHeading(content) ||
+    input.path.replace(/\.[^.]+$/, "");
+  const description = (data.description ?? "").trim() || input.description;
+
+  const rendered = renderMarkdownPage({
+    md: createMarkdown({ stash: input.stash }),
+    source: content,
+    stash: input.stash,
+    siteTitle: title,
+    description,
+    pageTitle: title,
+    pages: [],
+    currentPath: "index.html",
+    builtAt: input.builtAt,
+  });
+
+  return {
+    frontmatter: frontMatterBlock(input.source),
+    body: content,
+    title,
+    description,
+    files: [
+      {
+        path: input.path,
+        bytes: new TextEncoder().encode(input.source),
+        contentType: "text/markdown; charset=utf-8",
+      },
+      {
+        path: "index.html",
+        bytes: new TextEncoder().encode(rendered.html),
+        contentType: "text/html; charset=utf-8",
+      },
+    ],
+  };
+}

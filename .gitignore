@@ -10,3 +10,5 @@ stashes/*/dist/
 stashes/*/node_modules/
 *.log
 .DS_Store
+src/generated/
+editor-dist/

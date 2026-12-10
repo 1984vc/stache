@@ -1,6 +1,6 @@
 import type { Env } from "./env";
 import type { IndexEntry, StateDocument } from "../shared/types";
-import type { AuditEntry, WriteInput, WriteOutcome } from "./durable/state";
+import type { AuditEntry, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
 import type { DeviceApproval, DeviceInfo, DevicePoll, TokenIdentity, TokenSummary } from "./durable/tokens";
 
 /**
@@ -15,6 +15,10 @@ export interface StateStub {
   patch(input: WriteInput): Promise<WriteOutcome>;
   reset(actor: string): Promise<StateDocument>;
   audit(limit?: number): Promise<AuditEntry[]>;
+  /** Write the pending collaborative markdown draft back to R2. */
+  flushCollab(): Promise<FlushResult>;
+  /** Reset the Yjs document after a `.md` was replaced outside the editor. */
+  onExternalMarkdownUpdate(sha256: string): Promise<void>;
 }
 
 export interface TokenStub {

@@ -3,9 +3,8 @@ import type { AuthContext } from "../auth/identity";
 import { isSameOrigin, json } from "../http";
 import { describeAccess } from "../../shared/permissions";
 import { invalidateManifest, loadManifest } from "../manifests";
-import { registryStub } from "../clients";
+import { registryStub, stateStub } from "../clients";
 import { isAdmin } from "../admin";
-import { indexEntryFor } from "../../shared/manifest";
 import { contentTypeFor } from "../../shared/content-types";
 import { inlineScriptBodies } from "../../shared/inline-scripts";
 import {
@@ -25,12 +24,6 @@ import {
   compileAccessInput,
 } from "../../shared/config";
 import {
-  createMarkdown,
-  firstHeading,
-  renderMarkdownPage,
-  splitSimpleFrontMatter,
-} from "../../shared/markdown";
-import {
   DEFAULT_MAX_STATE_BYTES,
   MANIFEST_SCHEMA_VERSION,
   STASH_NAME_RE,
@@ -38,6 +31,12 @@ import {
   type StashFile,
   type StashManifest,
 } from "../../shared/types";
+import {
+  makeStashFile,
+  renderMarkdownSource,
+  withStashFile,
+  writeStashManifest,
+} from "../markdown-publish";
 
 const MAX_FILES = 500;
 const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
@@ -88,12 +87,6 @@ function stringField(value: unknown, field: string, max = 300): string | undefin
   return trimmed;
 }
 
-async function sha256Hex(data: ArrayBuffer | Uint8Array | string): Promise<string> {
-  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 async function sha256Base64(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   let binary = "";
@@ -123,53 +116,6 @@ function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Res
     return forbidden("Only stache admins can create, update or delete staches.");
   }
   return null;
-}
-
-function manifestIdentity(manifest: StashManifest): string {
-  return JSON.stringify({
-    name: manifest.name,
-    title: manifest.title,
-    description: manifest.description,
-    kind: manifest.kind,
-    entry: manifest.entry,
-    access: manifest.access,
-    state: manifest.state,
-    files: manifest.files
-      .map((file) => `${file.path}\u0000${file.sha256}\u0000${file.contentType}`)
-      .sort(),
-  });
-}
-
-async function writeManifest(env: Env, manifest: StashManifest): Promise<void> {
-  manifest.buildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
-  manifest.builtAt = new Date().toISOString();
-  await env.STACHE_BUCKET.put(
-    `stashes/${manifest.name}/latest.json`,
-    JSON.stringify(manifest, null, 2) + "\n",
-    { httpMetadata: { contentType: "application/json" } },
-  );
-  invalidateManifest(manifest.name);
-  try {
-    await registryStub(env).upsert(indexEntryFor(manifest));
-  } catch (error) {
-    // The listing is a cache over R2; the scan will pick this up.
-    console.error("registry upsert failed", error instanceof Error ? error.message : error);
-  }
-}
-
-function withFile(files: StashFile[], file: StashFile): StashFile[] {
-  return [...files.filter((existing) => existing.path !== file.path), file].sort((a, b) =>
-    a.path.localeCompare(b.path),
-  );
-}
-
-async function makeFile(path: string, bytes: Uint8Array, contentType: string): Promise<StashFile> {
-  return {
-    path,
-    size: bytes.byteLength,
-    sha256: await sha256Hex(bytes),
-    contentType,
-  };
 }
 
 async function allocateName(env: Env, seed: string, exact: boolean): Promise<string> {
@@ -258,7 +204,7 @@ export async function handleCreateStash(
       csp: { mode: "strict", scriptHashes: [], connect: [], images: [] },
     };
 
-    await writeManifest(env, manifest);
+    await writeStashManifest(env, manifest);
 
     return json(
       {
@@ -331,33 +277,24 @@ export async function handleUpload(
 
   if (isMarkdownPath(path)) {
     const source = new TextDecoder().decode(bytes);
-    const { data, content } = splitSimpleFrontMatter(source);
-    const docTitle = (data.title ?? "").trim() || firstHeading(content) || titleFromFilename(path);
-    const docDescription = (data.description ?? "").trim();
-    const rendered = renderMarkdownPage({
-      md: createMarkdown({ stash: name }),
-      source: content,
+    const rendered = renderMarkdownSource({
       stash: name,
-      siteTitle: docTitle,
-      description: docDescription || description,
-      pageTitle: docTitle,
-      pages: [],
-      currentPath: "index.html",
-      builtAt: manifest.builtAt,
+      path,
+      source,
+      description,
+      builtAt: new Date().toISOString(),
     });
-    const htmlBytes = new TextEncoder().encode(rendered.html);
-
-    const sourceFile = await makeFile(path, bytes, "text/markdown; charset=utf-8");
-    const pageFile = await makeFile("index.html", htmlBytes, "text/html; charset=utf-8");
-    writes.push({ path, bytes, contentType: sourceFile.contentType });
-    writes.push({ path: "index.html", bytes: htmlBytes, contentType: pageFile.contentType });
-    files = withFile(withFile(files, sourceFile), pageFile);
+    for (const write of rendered.files) {
+      const file = await makeStashFile(write.path, write.bytes, write.contentType);
+      writes.push(write);
+      files = withStashFile(files, file);
+    }
     kind = "markdown";
     entry = "index.html";
     // A markdown document is now the primary content, so its title wins.
     // PATCH the stash afterwards if you want a different one.
-    title = docTitle;
-    if (docDescription) description = docDescription;
+    title = rendered.title;
+    if (rendered.description) description = rendered.description;
   } else {
     const contentType = normalizeContentType(request.headers.get("content-type"), path);
     if (contentType.startsWith("text/html")) {
@@ -366,9 +303,9 @@ export async function handleUpload(
         scriptHashes.add(`sha256-${await sha256Base64(body)}`);
       }
     }
-    const file = await makeFile(path, bytes, contentType);
+    const file = await makeStashFile(path, bytes, contentType);
     writes.push({ path, bytes, contentType });
-    files = withFile(files, file);
+    files = withStashFile(files, file);
     kind = deriveKind(path, kind);
     entry = deriveEntry(files, path === "index.html" ? "index.html" : manifest.entry);
     if (!title) title = titleFromFilename(path);
@@ -391,7 +328,21 @@ export async function handleUpload(
   manifest.title = title;
   manifest.description = description;
   manifest.csp = { ...manifest.csp, scriptHashes: [...scriptHashes] };
-  await writeManifest(env, manifest);
+  await writeStashManifest(env, manifest);
+
+  if (isMarkdownPath(path)) {
+    // A CLI/API push replaced the source under a live editor. Drop the Yjs
+    // document so the next open re-seeds from the new markdown.
+    try {
+      const sha256 = manifest.files.find((file) => file.path === path)?.sha256 ?? "";
+      await stateStub(env, manifest.name).onExternalMarkdownUpdate(sha256);
+    } catch (error) {
+      console.error(
+        "collab reset failed",
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
 
   return json(
     {
@@ -435,7 +386,7 @@ export async function handleDeleteFile(
   manifest.files = manifest.files.filter((file) => file.path !== path);
   manifest.entry = deriveEntry(manifest.files, manifest.entry);
   if (manifest.files.length === 0) manifest.kind = "file";
-  await writeManifest(env, manifest);
+  await writeStashManifest(env, manifest);
 
   return json({
     name: manifest.name,
@@ -506,7 +457,7 @@ export async function handleUpdateStash(
       manifest.state = { ...manifest.state, enabled, write: enabled ? write : null };
     }
 
-    await writeManifest(env, manifest);
+    await writeStashManifest(env, manifest);
   } catch (error) {
     if (error instanceof StashError) return badRequest(error.message);
     throw error;

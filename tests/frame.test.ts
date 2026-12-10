@@ -17,7 +17,14 @@ const SAMPLE_MANIFEST: StashManifest = {
   buildId: "abc123def456",
   builtAt: "2026-12-10T00:00:00.000Z",
   tags: [],
-  files: [],
+  files: [
+    {
+      path: "doc.md",
+      size: 12,
+      sha256: "0".repeat(64),
+      contentType: "text/markdown; charset=utf-8",
+    },
+  ],
   access: { public: false, members: false, emails: ["*@1984.vc"], roles: [] },
   state: { enabled: true, maxBytes: 262144, write: null },
   csp: { mode: "strict", scriptHashes: [], connect: [], images: [] },
@@ -88,6 +95,36 @@ describe("renderStashFrame", () => {
     expect(html).toContain("data-open-delete");
     expect(html).toContain('id="delete-dialog"');
     expect(html).toContain("*@1984.vc");
+    expect(html).toContain('id="edit-toggle"');
+    expect(html).toContain('id="editor-stage"');
+    expect(html).toContain('id="editor-root"');
+    expect(html).toContain("data-editor-hash=");
+    expect(html).toContain("data-editor-path=");
+  });
+
+  it("hides the editor from non-admins and from non-markdown staches", async () => {
+    const nonAdmin = await renderStashFrame({
+      manifest: SAMPLE_MANIFEST,
+      session: { sub: "u2", email: "guest@1984.vc", roles: {} },
+      admin: false,
+      iframeSrc: "/s/q4-deck/",
+      frameOrigin: "https://stache.1984.vc",
+      directUrl: "/s/q4-deck/?raw=1",
+      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+    }).text();
+    expect(nonAdmin).not.toContain('id="edit-toggle"');
+    expect(nonAdmin).not.toContain('id="editor-stage"');
+
+    const staticStash = await renderStashFrame({
+      manifest: { ...SAMPLE_MANIFEST, kind: "static" },
+      session: { sub: "u1", email: "mdp@1984.vc", roles: {} },
+      admin: true,
+      iframeSrc: "/s/q4-deck/",
+      frameOrigin: "https://stache.1984.vc",
+      directUrl: "/s/q4-deck/?raw=1",
+      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+    }).text();
+    expect(staticStash).not.toContain('id="edit-toggle"');
   });
 
   it("hides the sharing controls from non-admins", async () => {

@@ -1,6 +1,28 @@
 import { DurableObject } from "cloudflare:workers";
+import * as decoding from "lib0/decoding";
+import * as encoding from "lib0/encoding";
+import * as awarenessProtocol from "y-protocols/awareness";
+import * as syncProtocol from "y-protocols/sync";
+import * as Y from "yjs";
 import type { Env } from "../env";
 import type { StateDocument } from "../../shared/types";
+import {
+  MESSAGE_AWARENESS,
+  MESSAGE_SYNC,
+  decodeAwareness,
+  encodeUpdate,
+  fromBase64,
+  type ClientControl,
+  type ServerControl,
+  type SnapshotMessage,
+} from "../../editor/protocol";
+import { loadManifest } from "../manifests";
+import {
+  frontMatterBlock,
+  markdownSourceFile,
+  publishMarkdownBody,
+} from "../markdown-publish";
+import { splitSimpleFrontMatter } from "../../shared/markdown";
 
 interface DocRow {
   version: number;
@@ -37,6 +59,40 @@ export interface AuditEntry {
 const WRITE_LIMIT_PER_MINUTE = 120;
 const AUDIT_ROWS = 500;
 
+/** Compact the append-only Yjs log once it carries this many rows. */
+const COMPACT_THRESHOLD = 120;
+const MAX_PENDING_UPDATES = 5000;
+/** A markdown body larger than this is refused rather than written to R2. */
+const MAX_COLLAB_MARKDOWN = 512 * 1024;
+const FLUSH_DELAY_MS = 2500;
+const PERSIST_ORIGIN = "stash-persist";
+
+interface CollabRow {
+  stash: string;
+  state: ArrayBuffer | null;
+  source_path: string;
+  source_sha256: string;
+  frontmatter: string;
+  updated_at: number;
+  [key: string]: SqlStorageValue;
+}
+
+interface SocketAttachment {
+  email: string;
+  name: string;
+  color: string;
+  seeder?: boolean;
+  /** clientID -> last awareness clock seen from this socket. */
+  clients: Record<string, number>;
+}
+
+export interface FlushResult {
+  ok: boolean;
+  buildId?: string | null;
+  at?: string | null;
+  message?: string | null;
+}
+
 function toDocument(row: DocRow | undefined): StateDocument {
   if (!row) return { value: null, version: 0, updatedAt: null, updatedBy: null };
   let value: unknown = null;
@@ -70,7 +126,48 @@ function mergePatch(target: unknown, patch: unknown): unknown {
   return base;
 }
 
+function toBytes(value: ArrayBuffer | ArrayBufferView | Uint8Array): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return new Uint8Array(value);
+}
+
+const USER_COLORS = [
+  "#7c7bf7",
+  "#f59e0b",
+  "#22d3ee",
+  "#f472b6",
+  "#4ade80",
+  "#a78bfa",
+  "#fb7185",
+  "#38bdf8",
+];
+
+function colorFor(email: string): string {
+  let hash = 0;
+  for (let index = 0; index < email.length; index += 1) {
+    hash = (hash * 31 + email.charCodeAt(index)) >>> 0;
+  }
+  return USER_COLORS[hash % USER_COLORS.length] as string;
+}
+
+/** A framed awareness message carrying only a raw awareness payload. */
+function frameAwareness(payload: Uint8Array): Uint8Array {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
+  encoding.writeVarUint8Array(encoder, payload);
+  return encoding.toUint8Array(encoder);
+}
+
 export class StashState extends DurableObject<Env> {
+  /**
+   * In-memory mirror of the collaborative document. Hibernation drops it; it is
+   * rebuilt from SQLite on the next message.
+   */
+  private collabDoc: Y.Doc | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -101,6 +198,38 @@ export class StashState extends DurableObject<Env> {
         );
       `);
       sql.exec(`CREATE INDEX IF NOT EXISTS rate_actor_ts ON rate(actor, ts);`);
+
+      // Collaborative markdown editing. `state` is a compacted Yjs update;
+      // `collab_updates` is the append-only log between compactions, so the DO
+      // never has to understand the CRDT payloads beyond opaque byte strings.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS collab (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          stash TEXT NOT NULL,
+          state BLOB,
+          source_path TEXT NOT NULL,
+          source_sha256 TEXT NOT NULL,
+          frontmatter TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS collab_updates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          data BLOB NOT NULL,
+          actor TEXT NOT NULL,
+          ts INTEGER NOT NULL
+        );
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS collab_draft (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          markdown TEXT NOT NULL,
+          dirty INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          updated_by TEXT NOT NULL
+        );
+      `);
     });
   }
 
@@ -230,5 +359,509 @@ export class StashState extends DurableObject<Env> {
       action: row.action,
       bytes: row.bytes,
     }));
+  }
+
+  // ---------------------------------------------------------------------
+  // Collaborative markdown editing
+  // ---------------------------------------------------------------------
+
+  private collabRow(): CollabRow | undefined {
+    return this.ctx.storage.sql
+      .exec<CollabRow>(
+        "SELECT stash, state, source_path, source_sha256, frontmatter, updated_at FROM collab WHERE id = 1",
+      )
+      .toArray()[0];
+  }
+
+  private resetCollab(stash: string, path: string, sha256: string): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM collab_updates");
+    sql.exec("DELETE FROM collab_draft");
+    const row = this.collabRow();
+    if (row) {
+      sql.exec(
+        "UPDATE collab SET stash = ?, state = NULL, source_path = ?, source_sha256 = ?, frontmatter = '', updated_at = ? WHERE id = 1",
+        stash,
+        path,
+        sha256,
+        Date.now(),
+      );
+    } else {
+      sql.exec(
+        "INSERT INTO collab (id, stash, state, source_path, source_sha256, frontmatter, updated_at) VALUES (1, ?, NULL, ?, ?, '', ?)",
+        stash,
+        path,
+        sha256,
+        Date.now(),
+      );
+    }
+    this.collabDoc = null;
+  }
+
+  /**
+   * Make the stored document match the `.md` that is live in R2. A mismatch
+   * means a CLI/API push replaced the source, so the Yjs document is dropped and
+   * the next editor re-seeds from the new markdown.
+   */
+  private ensureCollab(stash: string, path: string, sha256: string): CollabRow {
+    const row = this.collabRow();
+    if (!row || row.stash !== stash || row.source_path !== path || row.source_sha256 !== sha256) {
+      this.resetCollab(stash, path, sha256);
+      return this.collabRow() as CollabRow;
+    }
+    return row;
+  }
+
+  private getCollabDoc(): Y.Doc {
+    if (this.collabDoc) return this.collabDoc;
+    const doc = new Y.Doc();
+    const row = this.collabRow();
+    if (row?.state) Y.applyUpdate(doc, toBytes(row.state), PERSIST_ORIGIN);
+    for (const update of this.ctx.storage.sql
+      .exec<{ data: ArrayBuffer }>("SELECT data FROM collab_updates ORDER BY id")
+      .toArray()) {
+      Y.applyUpdate(doc, toBytes(update.data), PERSIST_ORIGIN);
+    }
+    this.collabDoc = doc;
+    return doc;
+  }
+
+  private appendUpdates(updates: Uint8Array[], actor: string): void {
+    if (updates.length === 0) return;
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    for (const update of updates) {
+      sql.exec("INSERT INTO collab_updates (data, actor, ts) VALUES (?, ?, ?)", update, actor, now);
+    }
+  }
+
+  private maybeCompact(force = false): void {
+    const count =
+      this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM collab_updates")
+        .toArray()[0]?.n ?? 0;
+    if (count === 0) return;
+    if (!force && count < COMPACT_THRESHOLD) return;
+    const doc = this.getCollabDoc();
+    const snapshot = Y.encodeStateAsUpdate(doc);
+    this.ctx.storage.sql.exec(
+      "UPDATE collab SET state = ?, updated_at = ? WHERE id = 1",
+      snapshot,
+      Date.now(),
+    );
+    this.ctx.storage.sql.exec("DELETE FROM collab_updates");
+  }
+
+  private broadcast(payload: string | Uint8Array, except?: WebSocket): void {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === except) continue;
+      try {
+        socket.send(payload);
+      } catch {
+        /* the socket is already gone */
+      }
+    }
+  }
+
+  private attachmentOf(socket: WebSocket): SocketAttachment | null {
+    try {
+      return (socket.deserializeAttachment() as SocketAttachment | null) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private seeder(): WebSocket | null {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (this.attachmentOf(socket)?.seeder) return socket;
+    }
+    return null;
+  }
+
+  /** Read the `.md` currently live in R2, split into front matter + body. */
+  private async readSource(
+    stash: string,
+    path: string,
+  ): Promise<{ body: string; frontmatter: string }> {
+    const object = await this.env.STACHE_BUCKET.get(`stashes/${stash}/files/${path}`);
+    if (!object) return { body: "", frontmatter: "" };
+    const source = await object.text();
+    return { body: splitSimpleFrontMatter(source).content, frontmatter: frontMatterBlock(source) };
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+      return new Response("Expected a WebSocket upgrade.", { status: 426 });
+    }
+
+    const stash = request.headers.get("x-stache-name") ?? "";
+    const path = request.headers.get("x-stache-source-path") ?? "";
+    const sha256 = request.headers.get("x-stache-source-sha") ?? "";
+    const email = request.headers.get("x-stache-actor-email") ?? "unknown@1984.vc";
+    const name = request.headers.get("x-stache-actor-name") || email;
+    if (!stash || !path) {
+      return new Response("Missing stache metadata.", { status: 400 });
+    }
+
+    const row = this.ensureCollab(stash, path, sha256);
+    const seeded = row.state !== null;
+    const canSeed = !seeded && this.seeder() === null;
+
+    const pair = new WebSocketPair();
+    const client = pair[0] as WebSocket;
+    const server = pair[1] as WebSocket;
+    this.ctx.acceptWebSocket(server);
+
+    const attachment: SocketAttachment = {
+      email,
+      name,
+      color: colorFor(email),
+      seeder: canSeed,
+      clients: {},
+    };
+    server.serializeAttachment(attachment);
+
+    let markdown: string | null = null;
+    let frontmatter = row.frontmatter;
+    if (canSeed) {
+      const source = await this.readSource(stash, path);
+      markdown = source.body;
+      frontmatter = source.frontmatter;
+    }
+
+    const hello: ServerControl = {
+      type: "hello",
+      stash,
+      path,
+      sourceSha: sha256,
+      seeded,
+      canSeed,
+      markdown,
+      frontmatter,
+      user: { email, name, color: attachment.color },
+    };
+    server.send(JSON.stringify(hello));
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message === "string") {
+      await this.handleControl(socket, message);
+      return;
+    }
+    this.handleBinary(socket, toBytes(message));
+  }
+
+  private handleBinary(socket: WebSocket, bytes: Uint8Array): void {
+    const decoder = decoding.createDecoder(bytes);
+    const messageType = decoding.readVarUint(decoder);
+
+    if (messageType === MESSAGE_SYNC) {
+      const doc = this.getCollabDoc();
+      const collected: Uint8Array[] = [];
+      const listener = (update: Uint8Array, origin: unknown): void => {
+        if (origin !== PERSIST_ORIGIN) collected.push(update);
+      };
+      doc.on("update", listener);
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MESSAGE_SYNC);
+      try {
+        syncProtocol.readSyncMessage(decoder, encoder, doc, socket);
+      } finally {
+        doc.off("update", listener);
+      }
+
+      if (collected.length > 0) {
+        if (this.collabRow()?.state === null) {
+          // The document has not been seeded yet; never persist edits that
+          // belong to a document nobody agreed on.
+          collected.length = 0;
+        } else {
+          this.appendUpdates(collected, this.attachmentOf(socket)?.email ?? "unknown");
+          for (const update of collected) {
+            this.broadcast(encodeUpdate(update), socket);
+          }
+          this.maybeCompact();
+        }
+      }
+
+      if (encoding.length(encoder) > 1) {
+        try {
+          socket.send(encoding.toUint8Array(encoder));
+        } catch {
+          /* closed */
+        }
+      }
+      return;
+    }
+
+    if (messageType === MESSAGE_AWARENESS) {
+      const payload = decoding.readVarUint8Array(decoder);
+      this.trackAwareness(socket, payload);
+      // Re-frame once and relay to every other editor.
+      this.broadcast(frameAwareness(payload), socket);
+    }
+  }
+
+  private trackAwareness(socket: WebSocket, payload: Uint8Array): void {
+    const attachment = this.attachmentOf(socket);
+    if (!attachment) return;
+    let changed = false;
+    for (const entry of decodeAwareness(payload)) {
+      if (entry.clock >= (attachment.clients[entry.clientId] ?? -1)) {
+        attachment.clients[entry.clientId] = entry.clock;
+        changed = true;
+      }
+    }
+    if (changed) socket.serializeAttachment(attachment);
+  }
+
+  private async handleControl(socket: WebSocket, raw: string): Promise<void> {
+    let message: ClientControl;
+    try {
+      message = JSON.parse(raw) as ClientControl;
+    } catch {
+      return;
+    }
+
+    if (message.type === "seed") {
+      await this.handleSeed(socket, message.update, message.sourceSha);
+      return;
+    }
+    if (message.type === "snapshot") {
+      await this.handleSnapshot(socket, message);
+      return;
+    }
+    if (message.type === "flush") {
+      await this.flushCollab();
+    }
+  }
+
+  private async handleSeed(socket: WebSocket, updateBase64: string, sourceSha: string): Promise<void> {
+    const row = this.collabRow();
+    if (!row) return;
+    if (row.state !== null) {
+      socket.send(JSON.stringify({ type: "error", message: "seed_taken" } satisfies ServerControl));
+      return;
+    }
+    if (sourceSha !== row.source_sha256) {
+      socket.send(JSON.stringify({ type: "error", message: "seed_stale" } satisfies ServerControl));
+      return;
+    }
+
+    let update: Uint8Array;
+    try {
+      update = fromBase64(updateBase64);
+    } catch {
+      socket.send(JSON.stringify({ type: "error", message: "seed_invalid" } satisfies ServerControl));
+      return;
+    }
+    if (update.byteLength === 0) return;
+
+    const source = await this.readSource(row.stash, row.source_path);
+    this.ctx.storage.sql.exec(
+      "UPDATE collab SET state = ?, frontmatter = ?, updated_at = ? WHERE id = 1",
+      update,
+      source.frontmatter,
+      Date.now(),
+    );
+    this.collabDoc = null;
+
+    const attachment = this.attachmentOf(socket);
+    if (attachment) {
+      attachment.seeder = false;
+      socket.serializeAttachment(attachment);
+    }
+
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === socket) continue;
+      try {
+        other.send(encodeUpdate(update));
+      } catch {
+        /* closed */
+      }
+    }
+    this.broadcast(JSON.stringify({ type: "seeded" } satisfies ServerControl));
+  }
+
+  private async handleSnapshot(socket: WebSocket, message: SnapshotMessage): Promise<void> {
+    const row = this.collabRow();
+    if (!row || row.state === null) return;
+    const markdown = typeof message.markdown === "string" ? message.markdown : "";
+    if (new TextEncoder().encode(markdown).byteLength > MAX_COLLAB_MARKDOWN) {
+      socket.send(
+        JSON.stringify({ type: "error", message: "too_large" } satisfies ServerControl),
+      );
+      return;
+    }
+
+    const existing = this.ctx.storage.sql
+      .exec<{ markdown: string }>("SELECT markdown FROM collab_draft WHERE id = 1")
+      .toArray()[0];
+    if (existing?.markdown === markdown) return;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO collab_draft (id, markdown, dirty, updated_at, updated_by) VALUES (1, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         markdown = excluded.markdown,
+         dirty = 1,
+         updated_at = excluded.updated_at,
+         updated_by = excluded.updated_by`,
+      markdown,
+      Date.now(),
+      this.attachmentOf(socket)?.email ?? "unknown",
+    );
+
+    await this.scheduleFlush();
+  }
+
+  private async scheduleFlush(): Promise<void> {
+    const pending = await this.ctx.storage.getAlarm();
+    if (pending === null) {
+      await this.ctx.storage.setAlarm(Date.now() + FLUSH_DELAY_MS);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const result = await this.flushCollab();
+    if (!result.ok) await this.scheduleFlush();
+  }
+
+  /** Write the pending markdown draft back to R2 and re-render the doc page. */
+  async flushCollab(): Promise<FlushResult> {
+    const draft = this.ctx.storage.sql
+      .exec<{ markdown: string; dirty: number; updated_by: string }>(
+        "SELECT markdown, dirty, updated_by FROM collab_draft WHERE id = 1",
+      )
+      .toArray()[0];
+    const row = this.collabRow();
+    if (!row) return { ok: true, buildId: null, at: null };
+    if (!draft || !draft.dirty) {
+      return { ok: true, buildId: null, at: new Date(row.updated_at).toISOString() };
+    }
+
+    // Fold any updates that arrived since the last snapshot into the stored
+    // document before it is written out.
+    this.maybeCompact(false);
+
+    const manifest = await loadManifest(this.env, row.stash);
+    if (!manifest) return { ok: false, message: "missing_manifest" };
+    const source = manifest.files.find((file) => file.path === row.source_path)
+      ?? markdownSourceFile(manifest);
+    if (!source) return { ok: false, message: "missing_source" };
+
+    try {
+      const published = await publishMarkdownBody(
+        this.env,
+        manifest,
+        source.path,
+        draft.markdown,
+        row.frontmatter,
+      );
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        "UPDATE collab SET source_path = ?, source_sha256 = ?, updated_at = ? WHERE id = 1",
+        source.path,
+        published.sha256,
+        now,
+      );
+      this.ctx.storage.sql.exec(
+        "UPDATE collab_draft SET dirty = 0, updated_at = ? WHERE id = 1",
+        now,
+      );
+      const at = new Date(now).toISOString();
+      this.broadcast(
+        JSON.stringify({ type: "saved", buildId: published.buildId, at } satisfies ServerControl),
+      );
+      return { ok: true, buildId: published.buildId, at };
+    } catch (error) {
+      console.error(
+        "collab flush failed",
+        error instanceof Error ? error.message : error,
+      );
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : "flush_failed",
+      };
+    }
+  }
+
+  /**
+   * Called by the upload API when a `.md` file is overwritten outside the
+   * editor. Drops the Yjs document so the next open re-seeds from R2.
+   */
+  async onExternalMarkdownUpdate(sha256: string): Promise<void> {
+    const row = this.collabRow();
+    if (!row) return;
+    this.ctx.storage.sql.exec("DELETE FROM collab_updates");
+    this.ctx.storage.sql.exec("DELETE FROM collab_draft");
+    this.ctx.storage.sql.exec(
+      "UPDATE collab SET state = NULL, source_sha256 = ?, frontmatter = '', updated_at = ? WHERE id = 1",
+      sha256,
+      Date.now(),
+    );
+    this.collabDoc = null;
+    this.broadcast(
+      JSON.stringify({ type: "external_update", sourceSha: sha256 } satisfies ServerControl),
+    );
+  }
+
+  async webSocketClose(socket: WebSocket): Promise<void> {
+    this.retireSocket(socket);
+    if (this.ctx.getWebSockets().length === 0) {
+      await this.flushCollab();
+    }
+  }
+
+  async webSocketError(socket: WebSocket): Promise<void> {
+    this.retireSocket(socket);
+  }
+
+  private retireSocket(socket: WebSocket): void {
+    const attachment = this.attachmentOf(socket);
+    const ids = Object.keys(attachment?.clients ?? {}).map(Number);
+    if (ids.length > 0) {
+      // Publish a removal so peers drop this user's carets immediately.
+      const scratch = new Y.Doc();
+      const awareness = new awarenessProtocol.Awareness(scratch);
+      for (const id of ids) {
+        awareness.meta.set(id, {
+          clock: (attachment?.clients[String(id)] ?? 0) + 1,
+          lastUpdated: Date.now(),
+        });
+      }
+      this.broadcast(frameAwareness(awarenessProtocol.encodeAwarenessUpdate(awareness, ids)));
+      awareness.destroy();
+      scratch.destroy();
+    }
+
+    const row = this.collabRow();
+    if (!row || row.state !== null) return;
+
+    // The seeder left before producing the document: hand the job to the next
+    // connection so the room does not stay empty forever.
+    if (attachment?.seeder) {
+      const next = this.ctx.getWebSockets().find((other) => other !== socket);
+      if (next) {
+        const nextAttachment = this.attachmentOf(next) ?? { email: "", name: "", color: "", clients: {} };
+        nextAttachment.seeder = true;
+        next.serializeAttachment(nextAttachment);
+        void this.readSource(row.stash, row.source_path).then((source) => {
+          try {
+            next.send(
+              JSON.stringify({
+                type: "can_seed",
+                markdown: source.body,
+                frontmatter: source.frontmatter,
+                sourceSha: row.source_sha256,
+              } satisfies ServerControl),
+            );
+          } catch {
+            /* closed */
+          }
+        });
+      }
+    }
   }
 }
