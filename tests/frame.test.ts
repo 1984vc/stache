@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { signViewGrant, verifyViewGrant, type ViewGrant } from "../shared/view-grant";
 import { cspFor } from "../src/csp";
 import { renderStashFrame } from "../src/pages/frame";
+import { unauthorizedStashResponse } from "../src/pages/gate";
 import { MANIFEST_SCHEMA_VERSION, type StashManifest } from "../shared/types";
 
 const SECRET = "test-signing-secret-32-bytes-long-0123456789";
@@ -78,7 +79,9 @@ describe("renderStashFrame", () => {
 
     const html = await res.text();
     expect(html).toContain('id="stash-frame"');
+    expect(html).toContain('id="share-menu"');
     expect(html).toContain('data-copy-link="https://stache.1984.vc/s/q4-deck/"');
+    expect(html).toContain("data-copy-prompt");
     expect(html).toContain('href="https://staches.1984.vc/s/q4-deck/"');
     expect(html).toContain("data-open-share");
     expect(html).toContain('id="share-dialog"');
@@ -98,10 +101,68 @@ describe("renderStashFrame", () => {
       canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
     });
     const html = await res.text();
+    expect(html).toContain('id="share-menu"');
+    expect(html).toContain("data-copy-prompt");
     expect(html).not.toContain("data-open-share");
     expect(html).not.toContain('id="share-dialog"');
     expect(html).not.toContain("data-open-delete");
     expect(html).not.toContain('id="delete-dialog"');
     expect(html).toContain('href="/s/q4-deck/?raw=1"');
+  });
+});
+
+describe("unauthorizedStashResponse", () => {
+  it("returns a 401 HTML gate page with who can access and agent instructions instead of 302", async () => {
+    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+      headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
+    });
+    const res = unauthorizedStashResponse({
+      request: req,
+      manifest: SAMPLE_MANIFEST,
+      origin: "https://stache.1984.vc",
+      targetPath: "/s/q4-deck/",
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const body = await res.text();
+    expect(body).toContain("*@1984.vc");
+    expect(body).toContain("/auth/login?next=%2Fs%2Fq4-deck%2F");
+    expect(body).toContain("/api/auth/device");
+    expect(body).toContain("/llms.txt");
+  });
+
+  it("returns 401 markdown instructions for bare agent/curl requests", async () => {
+    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+      headers: { accept: "*/*" },
+    });
+    const res = unauthorizedStashResponse({
+      request: req,
+      manifest: SAMPLE_MANIFEST,
+      origin: "https://stache.1984.vc",
+      targetPath: "/s/q4-deck/",
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("content-type")).toContain("text/markdown");
+    const body = await res.text();
+    expect(body).toContain("*@1984.vc");
+    expect(body).toContain("https://stache.1984.vc/api/auth/device");
+    expect(body).toContain("https://stache.1984.vc/llms.txt");
+  });
+
+  it("returns 401 JSON with access and guide for JSON clients", async () => {
+    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+      headers: { accept: "application/json" },
+    });
+    const res = unauthorizedStashResponse({
+      request: req,
+      manifest: SAMPLE_MANIFEST,
+      origin: "https://stache.1984.vc",
+      targetPath: "/s/q4-deck/",
+    });
+    expect(res.status).toBe(401);
+    const data = (await res.json()) as Record<string, string>;
+    expect(data.access).toBe("*@1984.vc");
+    expect(data.guide).toBe("https://stache.1984.vc/llms.txt");
+    expect(data.device_auth).toBe("https://stache.1984.vc/api/auth/device");
   });
 });

@@ -42,6 +42,14 @@ body{display:flex;flex-direction:column}
 .btn.danger:hover{background:#241114;border-color:#743139}
 .btn.danger.solid{background:#b91c1c;border-color:#b91c1c;color:#fff}
 .btn.danger.solid:hover{filter:brightness(1.1);background:#b91c1c}
+.menu{position:relative}
+.menu>summary{list-style:none}
+.menu>summary::-webkit-details-marker{display:none}
+.menu-list{position:absolute;right:0;top:calc(100% + 6px);min-width:210px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:5px;box-shadow:0 16px 40px rgba(0,0,0,.55);z-index:30;display:flex;flex-direction:column;gap:2px}
+.menu-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;background:transparent;border:0;color:var(--text);border-radius:7px;padding:7px 10px;font:inherit;font-size:12.5px;cursor:pointer;text-decoration:none}
+.menu-item:hover{background:var(--panel-2)}
+.menu-item small{color:var(--muted);font-size:11px}
+.menu-sep{height:1px;background:var(--line);margin:4px 6px}
 iframe.stage{flex:1 1 auto;width:100%;height:100%;border:0;background:#fff}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:0;width:min(460px,calc(100vw - 32px));box-shadow:0 24px 64px rgba(0,0,0,.6)}
 dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
@@ -68,9 +76,13 @@ export function renderStashFrame(options: FrameOptions): Response {
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
 
-  const sharingButton = admin
-    ? `<button class="btn" type="button" data-open-share>Sharing</button>
-    <button class="btn danger" type="button" data-open-delete>Delete</button>`
+  const manageShareItem = admin
+    ? `<div class="menu-sep"></div>
+      <button class="btn-reset menu-item" type="button" data-open-share><span>Manage sharing…</span></button>`
+    : "";
+
+  const deleteButton = admin
+    ? `<button class="btn danger" type="button" data-open-delete>Delete</button>`
     : "";
 
   const deleteDialog = admin
@@ -141,6 +153,15 @@ export function renderStashFrame(options: FrameOptions): Response {
   ].join("; ");
 
   const accessJson = JSON.stringify(manifest.access);
+  const mdFile = manifest.files.find((f) => /\.(md|markdown)$/i.test(f.path));
+  const origin = new URL(canonicalUrl).origin;
+  const rawMdUrl = mdFile
+    ? `${origin}/s/${encodeURIComponent(manifest.name)}/${mdFile.path
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`
+    : "";
+
   const body = `<!doctype html>
 <html lang="en">
 <head>
@@ -153,8 +174,13 @@ export function renderStashFrame(options: FrameOptions): Response {
 </head>
 <body
   data-stash="${escapeHtml(manifest.name)}"
+  data-title="${escapeHtml(title)}"
+  data-origin="${escapeHtml(origin)}"
+  data-canonical-url="${escapeHtml(canonicalUrl)}"
+  data-raw-md-url="${escapeHtml(rawMdUrl)}"
   data-frame-origin="${escapeHtml(frameOrigin)}"
   data-access="${escapeHtml(accessJson)}"
+  data-access-summary="${escapeHtml(summary)}"
 >
 <header class="bar">
   <div class="left">
@@ -164,8 +190,15 @@ export function renderStashFrame(options: FrameOptions): Response {
     <span class="badge ${visibilityClass}" id="access-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
   </div>
   <div class="right">
-    <button class="btn" type="button" data-copy-link="${escapeHtml(canonicalUrl)}">Copy link</button>
-    ${sharingButton}
+    <details class="menu" id="share-menu">
+      <summary class="btn" id="share-summary">Share ▾</summary>
+      <div class="menu-list">
+        <button class="menu-item" type="button" data-copy-link="${escapeHtml(canonicalUrl)}"><span>Copy link</span><small>URL</small></button>
+        <button class="menu-item" type="button" data-copy-prompt><span>Copy agent prompt</span><small>for AI</small></button>
+        ${manageShareItem}
+      </div>
+    </details>
+    ${deleteButton}
     <a class="btn" href="${escapeHtml(directUrl)}" target="_blank" rel="noopener">Open ↗</a>
   </div>
 </header>
@@ -188,19 +221,74 @@ ${deleteDialog}
 export const FRAME_JS = String.raw`(() => {
   const root = document.body;
   const stashName = root.dataset.stash || "";
+  const stashTitle = root.dataset.title || stashName;
+  const siteOrigin = root.dataset.origin || window.location.origin;
+  const canonicalUrl = root.dataset.canonicalUrl || window.location.href;
+  const rawMdUrl = root.dataset.rawMdUrl || "";
   const frameOrigin = root.dataset.frameOrigin || window.location.origin;
   const iframe = document.getElementById("stash-frame");
+  const shareMenu = document.getElementById("share-menu");
+  const shareSummary = document.getElementById("share-summary");
 
-  // 1. Copy link
+  function flashShareLabel(label) {
+    if (!shareSummary) return;
+    const prev = shareSummary.textContent;
+    shareSummary.textContent = label;
+    setTimeout(() => { shareSummary.textContent = prev; }, 1600);
+  }
+
+  function closeShareMenu() {
+    if (shareMenu && shareMenu.open) shareMenu.open = false;
+  }
+
+  document.addEventListener("click", (event) => {
+    if (shareMenu && shareMenu.open && !shareMenu.contains(event.target)) {
+      shareMenu.open = false;
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeShareMenu();
+  });
+
+  function buildAgentPrompt() {
+    let access = { public: false };
+    try { access = JSON.parse(root.dataset.access || "{}"); } catch (_) {}
+    const summary = root.dataset.accessSummary || (access.public ? "public" : "members");
+    const target = rawMdUrl || canonicalUrl;
+    if (access.public) {
+      return 'Read the stache "' + stashTitle + '" at ' + target + ' (web view: ' + canonicalUrl + ').';
+    }
+    return (
+      'Read the private stache "' + stashTitle + '" at ' + target +
+      ' (access: ' + summary + '). ' +
+      'If you do not have a STACHE_TOKEN yet, fetch ' + siteOrigin + '/llms.txt ' +
+      'to mint one via the device flow, then fetch ' + target +
+      ' with Authorization: Bearer $STACHE_TOKEN.'
+    );
+  }
+
+  // 1. Copy link & Copy agent prompt
   const copyBtn = document.querySelector("[data-copy-link]");
   if (copyBtn) {
     copyBtn.addEventListener("click", () => {
-      const value = copyBtn.getAttribute("data-copy-link") || window.location.href;
+      const value = copyBtn.getAttribute("data-copy-link") || canonicalUrl;
       navigator.clipboard?.writeText(value).then(
         () => {
-          const prev = copyBtn.textContent;
-          copyBtn.textContent = "Copied";
-          setTimeout(() => { copyBtn.textContent = prev; }, 1500);
+          closeShareMenu();
+          flashShareLabel("Copied link");
+        },
+        () => {},
+      );
+    });
+  }
+
+  const promptBtn = document.querySelector("[data-copy-prompt]");
+  if (promptBtn) {
+    promptBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(buildAgentPrompt()).then(
+        () => {
+          closeShareMenu();
+          flashShareLabel("Copied prompt");
         },
         () => {},
       );
@@ -341,6 +429,7 @@ export const FRAME_JS = String.raw`(() => {
   }
 
   openBtn.addEventListener("click", () => {
+    closeShareMenu();
     populate();
     dialog.showModal();
   });
@@ -391,8 +480,9 @@ export const FRAME_JS = String.raw`(() => {
       }
       currentAccess = data.access || nextAccess;
       root.dataset.access = JSON.stringify(currentAccess);
+      const label = data.accessSummary || (currentAccess.public ? "public" : "private");
+      root.dataset.accessSummary = label;
       if (badge) {
-        const label = data.accessSummary || (currentAccess.public ? "public" : "private");
         badge.textContent = label;
         badge.title = label;
         badge.className = "badge " + (currentAccess.public ? "public" : "private");

@@ -1,17 +1,13 @@
 import type { Env } from "./env";
-import { json, redirect, wantsHtml } from "./http";
+import { redirect, requestOrigin, wantsHtml } from "./http";
 import { cspFor } from "./csp";
 import { loadManifest } from "./manifests";
 import { accessAllows } from "../shared/permissions";
 import type { Identity, StashFile, StashManifest } from "../shared/types";
 import { manifestBase } from "../shared/manifest";
 import { errorPage } from "./pages/error";
+import { unauthorizedStashResponse } from "./pages/gate";
 import { renderStashListing } from "./pages/listing";
-
-function loginUrl(request: Request): string {
-  const url = new URL(request.url);
-  return `/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`;
-}
 
 /**
  * Turn the URL remainder after `/s/<name>/` into decoded segments. Rejects
@@ -92,17 +88,16 @@ export async function serveStash(
 
   if (!accessAllows(manifest.access, session)) {
     if (!session) {
-      if (wantsHtml(request)) {
-        if (options.shellOrigin) {
-          const url = new URL(request.url);
-          return redirect(`${options.shellOrigin}${url.pathname}${url.search}`, { status: 302 });
-        }
-        return redirect(loginUrl(request), { status: 302 });
+      const url = new URL(request.url);
+      if (options.shellOrigin && wantsHtml(request)) {
+        return redirect(`${options.shellOrigin}${url.pathname}${url.search}`, { status: 302 });
       }
-      return json(
-        { error: "unauthorized", message: "Sign in to view this stache.", login: loginUrl(request) },
-        { status: 401 },
-      );
+      return unauthorizedStashResponse({
+        request,
+        manifest,
+        origin: options.shellOrigin || requestOrigin(request, env),
+        targetPath: url.pathname + url.search,
+      });
     }
     return errorPage(
       403,

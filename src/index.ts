@@ -3,6 +3,7 @@ import { json, redirect, requestOrigin, wantsHtml, wantsMarkdown } from "./http"
 import { AGENT_GUIDE_PATHS, renderAgentGuide } from "./agent-guide";
 import { APP_JS } from "./pages/app-js";
 import { FRAME_JS, renderStashFrame } from "./pages/frame";
+import { unauthorizedStashResponse } from "./pages/gate";
 import { renderHome } from "./pages/home";
 import { errorPage } from "./pages/error";
 import { renderTokens } from "./pages/tokens";
@@ -309,8 +310,11 @@ async function handleStashFrame(
 
   if (!accessAllows(manifest.access, session)) {
     if (!session) {
-      return redirect(`/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`, {
-        status: 302,
+      return unauthorizedStashResponse({
+        request,
+        manifest,
+        origin: requestOrigin(request, env),
+        targetPath: url.pathname + url.search,
       });
     }
     return errorPage(
