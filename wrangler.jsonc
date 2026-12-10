@@ -12,6 +12,10 @@
     {
       "pattern": "stache.1984.vc",
       "custom_domain": true
+    },
+    {
+      "pattern": "staches.1984.vc",
+      "custom_domain": true
     }
   ],
   // Built stash content lives here, not in the Worker bundle. The manifest at
@@ -64,6 +68,7 @@
     "AUTH_URL": "https://auth.1984.vc",
     "AUTH_ISSUER": "https://auth.1984.vc",
     "PUBLIC_ORIGIN": "https://stache.1984.vc",
+    "CONTENT_ORIGIN": "https://staches.1984.vc",
     "STACHE_BUCKET_NAME": "1984-stache",
     "ADMIN_EMAILS": "*@1984.vc",
     "ADMIN_ROLES": ""
