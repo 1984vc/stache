@@ -82,6 +82,8 @@ describe("renderStashFrame", () => {
     expect(html).toContain('href="https://staches.1984.vc/s/q4-deck/"');
     expect(html).toContain("data-open-share");
     expect(html).toContain('id="share-dialog"');
+    expect(html).toContain("data-open-delete");
+    expect(html).toContain('id="delete-dialog"');
     expect(html).toContain("*@1984.vc");
   });
 
@@ -98,6 +100,8 @@ describe("renderStashFrame", () => {
     const html = await res.text();
     expect(html).not.toContain("data-open-share");
     expect(html).not.toContain('id="share-dialog"');
+    expect(html).not.toContain("data-open-delete");
+    expect(html).not.toContain('id="delete-dialog"');
     expect(html).toContain('href="/s/q4-deck/?raw=1"');
   });
 });

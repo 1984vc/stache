@@ -526,7 +526,7 @@ export async function handleUpdateStash(
 
 /** DELETE /api/stashes/<name> — the stash and every object under it. */
 export async function handleDeleteStash(
-  _request: Request,
+  request: Request,
   env: Env,
   name: string,
   auth: AuthContext,
@@ -536,6 +536,11 @@ export async function handleDeleteStash(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  if (auth.via === "cookie" || auth.via === "dev") {
+    if (!isSameOrigin(request, env) || request.headers.get("x-stache-csrf") !== "1") {
+      return forbidden("Cross-origin or missing CSRF header on cookie delete.");
+    }
+  }
 
   let cursor: string | undefined;
   let removed = 0;

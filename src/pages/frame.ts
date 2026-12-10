@@ -38,6 +38,10 @@ body{display:flex;flex-direction:column}
 .btn:hover{border-color:#3c3c4c;background:var(--panel-2)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.primary:hover{filter:brightness(1.08);background:var(--accent)}
+.btn.danger{border-color:#4a2226;color:var(--err)}
+.btn.danger:hover{background:#241114;border-color:#743139}
+.btn.danger.solid{background:#b91c1c;border-color:#b91c1c;color:#fff}
+.btn.danger.solid:hover{filter:brightness(1.1);background:#b91c1c}
 iframe.stage{flex:1 1 auto;width:100%;height:100%;border:0;background:#fff}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:0;width:min(460px,calc(100vw - 32px));box-shadow:0 24px 64px rgba(0,0,0,.6)}
 dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
@@ -65,7 +69,27 @@ export function renderStashFrame(options: FrameOptions): Response {
   const title = manifest.title || manifest.name;
 
   const sharingButton = admin
-    ? `<button class="btn" type="button" data-open-share>Sharing</button>`
+    ? `<button class="btn" type="button" data-open-share>Sharing</button>
+    <button class="btn danger" type="button" data-open-delete>Delete</button>`
+    : "";
+
+  const deleteDialog = admin
+    ? `<dialog id="delete-dialog">
+  <div class="modal-head">
+    <h2>Delete stash</h2>
+    <button class="btn" type="button" data-close-delete>Close</button>
+  </div>
+  <div class="modal-body">
+    <p style="margin:0;font-size:13.5px;line-height:1.5;color:var(--muted)">Permanently delete <strong style="color:var(--text)">${escapeHtml(title)}</strong> (<code>${escapeHtml(manifest.name)}</code>) and all of its files? This cannot be undone.</p>
+  </div>
+  <div class="modal-foot">
+    <span class="status" id="delete-status"></span>
+    <div style="display:flex;gap:8px">
+      <button class="btn" type="button" data-close-delete>Cancel</button>
+      <button class="btn danger solid" type="button" id="confirm-delete">Delete stash</button>
+    </div>
+  </div>
+</dialog>`
     : "";
 
   const sharingDialog = admin
@@ -147,6 +171,7 @@ export function renderStashFrame(options: FrameOptions): Response {
 </header>
 <iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
 ${sharingDialog}
+${deleteDialog}
 </body>
 </html>`;
 
@@ -242,7 +267,56 @@ export const FRAME_JS = String.raw`(() => {
     }
   });
 
-  // 3. Admin sharing modal
+  // 3. Admin delete modal
+  const deleteDialog = document.getElementById("delete-dialog");
+  const openDeleteBtn = document.querySelector("[data-open-delete]");
+  const confirmDeleteBtn = document.getElementById("confirm-delete");
+  const deleteStatusEl = document.getElementById("delete-status");
+  if (deleteDialog && openDeleteBtn && confirmDeleteBtn) {
+    openDeleteBtn.addEventListener("click", () => {
+      if (deleteStatusEl) {
+        deleteStatusEl.textContent = "";
+        deleteStatusEl.className = "status";
+      }
+      confirmDeleteBtn.disabled = false;
+      deleteDialog.showModal();
+    });
+    for (const closeBtn of deleteDialog.querySelectorAll("[data-close-delete]")) {
+      closeBtn.addEventListener("click", () => deleteDialog.close());
+    }
+    confirmDeleteBtn.addEventListener("click", async () => {
+      confirmDeleteBtn.disabled = true;
+      if (deleteStatusEl) {
+        deleteStatusEl.textContent = "Deleting…";
+        deleteStatusEl.className = "status";
+      }
+      try {
+        const res = await fetch("/api/stashes/" + encodeURIComponent(stashName), {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: { "x-stache-csrf": "1" },
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (deleteStatusEl) {
+            deleteStatusEl.textContent = data.message || ("Delete failed (" + res.status + ")");
+            deleteStatusEl.className = "status err";
+          }
+          confirmDeleteBtn.disabled = false;
+          return;
+        }
+        window.location.href = "/";
+      } catch (_) {
+        if (deleteStatusEl) {
+          deleteStatusEl.textContent = "Network error while deleting.";
+          deleteStatusEl.className = "status err";
+        }
+        confirmDeleteBtn.disabled = false;
+      }
+    });
+  }
+
+  // 4. Admin sharing modal
   const dialog = document.getElementById("share-dialog");
   const openBtn = document.querySelector("[data-open-share]");
   const form = document.getElementById("share-form");
