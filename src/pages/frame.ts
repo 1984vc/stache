@@ -32,6 +32,8 @@ body{display:flex;flex-direction:column}
 .dot{width:8px;height:8px;border-radius:2.5px;background:var(--accent)}
 .sep{color:#3c3c48;user-select:none}
 .title{font-size:13.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34vw}
+.title-button{border:0;background:transparent;padding:0 2px;margin:0;font:inherit;color:var(--text);cursor:pointer;border-radius:5px}
+.title-button:hover{text-decoration:underline;text-underline-offset:2px;text-decoration-color:#4a4a5a}
 .badge{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 9px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
 .badge.public{color:var(--ok);border-color:#1d3b2a}
 .badge.private{color:var(--warn);border-color:#3d3320}
@@ -88,6 +90,16 @@ export function renderStashFrame(options: FrameOptions): Response {
       <button class="btn-reset menu-item" type="button" data-open-share><span>Manage sharing…</span></button>`
     : "";
 
+  const editDetailsItem = admin
+    ? `<button class="menu-item" type="button" data-open-details><span>Edit title &amp; description…</span></button>`
+    : "";
+
+  // For admins the title itself is the rename button; for everyone else it is
+  // plain text.
+  const titleMarkup = admin
+    ? `<button class="title title-button" type="button" id="stash-title" data-open-details title="Rename this stache">${escapeHtml(title)}</button>`
+    : `<span class="title" id="stash-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>`;
+
   const deleteButton = admin
     ? `<button class="btn danger" type="button" data-open-delete>Delete</button>`
     : "";
@@ -122,6 +134,35 @@ export function renderStashFrame(options: FrameOptions): Response {
       <button class="btn danger solid" type="button" id="confirm-delete">Delete stache</button>
     </div>
   </div>
+</dialog>`
+    : "";
+
+  const detailsDialog = admin
+    ? `<dialog id="details-dialog">
+  <form method="dialog" id="details-form">
+    <div class="modal-head">
+      <h2>Title &amp; description</h2>
+      <button class="btn" type="button" data-close-details>Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="details-title">Title</label>
+        <input id="details-title" type="text" name="title" maxlength="120" placeholder="${escapeHtml(manifest.name)}">
+      </div>
+      <div class="field">
+        <label for="details-description">Description (optional)</label>
+        <textarea id="details-description" name="description" maxlength="1000" placeholder="What is this stache?"></textarea>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted)">The URL <code>/s/${escapeHtml(manifest.name)}/</code> does not change.</p>
+    </div>
+    <div class="modal-foot">
+      <span class="status" id="details-status"></span>
+      <div style="display:flex;gap:8px">
+        <button class="btn" type="button" data-close-details>Cancel</button>
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </div>
+  </form>
 </dialog>`
     : "";
 
@@ -197,6 +238,7 @@ export function renderStashFrame(options: FrameOptions): Response {
 <body
   data-stash="${escapeHtml(manifest.name)}"
   data-title="${escapeHtml(title)}"
+  data-description="${escapeHtml(manifest.description)}"
   data-origin="${escapeHtml(origin)}"
   data-canonical-url="${escapeHtml(canonicalUrl)}"
   data-raw-md-url="${escapeHtml(rawMdUrl)}"
@@ -213,7 +255,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   <div class="left">
     <a class="brand" href="/"><span class="dot"></span>stache</a>
     <span class="sep">/</span>
-    <span class="title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+    ${titleMarkup}
     <span class="badge ${visibilityClass}" id="access-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
     <span class="edit-status" id="edit-status" role="status" aria-live="polite"></span>
   </div>
@@ -224,6 +266,7 @@ export function renderStashFrame(options: FrameOptions): Response {
       <div class="menu-list">
         <button class="menu-item" type="button" data-copy-link="${escapeHtml(canonicalUrl)}"><span>Copy link</span><small>URL</small></button>
         <button class="menu-item" type="button" data-copy-prompt><span>Copy agent prompt</span><small>for AI</small></button>
+        ${editDetailsItem}
         ${manageShareItem}
       </div>
     </details>
@@ -233,6 +276,7 @@ export function renderStashFrame(options: FrameOptions): Response {
 </header>
 <iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
 ${editorStage}
+${detailsDialog}
 ${sharingDialog}
 ${deleteDialog}
 </body>
@@ -251,7 +295,7 @@ ${deleteDialog}
 export const FRAME_JS = String.raw`(() => {
   const root = document.body;
   const stashName = root.dataset.stash || "";
-  const stashTitle = root.dataset.title || stashName;
+  let stashTitle = root.dataset.title || stashName;
   const siteOrigin = root.dataset.origin || window.location.origin;
   const canonicalUrl = root.dataset.canonicalUrl || window.location.href;
   const rawMdUrl = root.dataset.rawMdUrl || "";
@@ -568,7 +612,74 @@ export const FRAME_JS = String.raw`(() => {
     setTimeout(() => window.location.reload(), 900);
   });
 
-  // 5. Admin sharing modal
+  // 5. Admin title & description dialog
+  const detailsDialog = document.getElementById("details-dialog");
+  const detailsForm = document.getElementById("details-form");
+  const detailsStatus = document.getElementById("details-status");
+  const titleEl = document.getElementById("stash-title");
+  if (detailsDialog && detailsForm && titleEl) {
+    const openDetails = () => {
+      // An unnamed stache shows its slug; keep the field empty so the
+      // placeholder keeps the slug visible until the admin types a title.
+      detailsForm.elements.title.value = stashTitle === stashName ? "" : stashTitle;
+      detailsForm.elements.description.value = root.dataset.description || "";
+      if (detailsStatus) {
+        detailsStatus.textContent = "";
+        detailsStatus.className = "status";
+      }
+      closeShareMenu();
+      detailsDialog.showModal();
+    };
+    for (const opener of document.querySelectorAll("[data-open-details]")) {
+      opener.addEventListener("click", openDetails);
+    }
+    for (const closeBtn of detailsDialog.querySelectorAll("[data-close-details]")) {
+      closeBtn.addEventListener("click", () => detailsDialog.close());
+    }
+    detailsForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const nextTitle = detailsForm.elements.title.value.trim();
+      const nextDescription = detailsForm.elements.description.value.trim();
+      if (detailsStatus) {
+        detailsStatus.textContent = "Saving…";
+        detailsStatus.className = "status";
+      }
+      try {
+        const res = await fetch("/api/stashes/" + encodeURIComponent(stashName), {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", "x-stache-csrf": "1" },
+          body: JSON.stringify({ title: nextTitle, description: nextDescription }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (detailsStatus) {
+            detailsStatus.textContent = data.message || ("Save failed (" + res.status + ")");
+            detailsStatus.className = "status err";
+          }
+          return;
+        }
+        stashTitle = data.title || data.name || stashName;
+        root.dataset.title = stashTitle;
+        root.dataset.description = data.description || "";
+        titleEl.textContent = stashTitle;
+        if (titleEl.tagName === "SPAN") titleEl.title = stashTitle;
+        document.title = stashTitle + " · stache";
+        if (detailsStatus) {
+          detailsStatus.textContent = "Saved";
+          detailsStatus.className = "status ok";
+        }
+        setTimeout(() => detailsDialog.close(), 350);
+      } catch (_) {
+        if (detailsStatus) {
+          detailsStatus.textContent = "Network error while saving.";
+          detailsStatus.className = "status err";
+        }
+      }
+    });
+  }
+
+  // 6. Admin sharing modal
   const dialog = document.getElementById("share-dialog");
   const openBtn = document.querySelector("[data-open-share]");
   const form = document.getElementById("share-form");

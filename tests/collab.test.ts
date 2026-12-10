@@ -207,6 +207,31 @@ describe("front matter", () => {
     expect(frontMatterBlock("---\nnot closed\n")).toBe("");
   });
 
+  it("does not name a doc after a generic index file", () => {
+    const index = renderMarkdownSource({
+      stash: "robot-sim-a3f9",
+      path: "index.md",
+      source: "Just a paragraph.\n",
+      description: "",
+      builtAt: "2026-12-10T00:00:00.000Z",
+    });
+    expect(index.title).toBe("");
+    // The rendered page still gets a title, using the slug.
+    const html = new TextDecoder().decode(
+      index.files.find((file) => file.path === "index.html")?.bytes,
+    );
+    expect(html).toContain("<title>robot-sim-a3f9</title>");
+
+    const named = renderMarkdownSource({
+      stash: "notes",
+      path: "q3-notes.md",
+      source: "Just a paragraph.\n",
+      description: "",
+      builtAt: "2026-12-10T00:00:00.000Z",
+    });
+    expect(named.title).toBe("Q3 notes");
+  });
+
   it("renders the doc page from the markdown body", () => {
     const rendered = renderMarkdownSource({
       stash: "launch",

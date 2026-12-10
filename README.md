@@ -21,7 +21,8 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
 ## What you get
 
 - **One URL per artifact.** Upload a PDF, a markdown doc or a single-file HTML
-  artifact and share the link immediately.
+  artifact and share the link immediately. Name it when you create it; admins
+  can rename it later from the title in the shell, and the URL stays put.
 - **Private by default.** Public, members-only, email globs (`*@example.com`),
   roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log

@@ -26,6 +26,13 @@ describe("agent guide", () => {
     expect(guide).toContain("ADMIN_EMAILS");
   });
 
+  it("tells agents to name a stache and how to rename it", () => {
+    expect(guide).toContain("**Name it.**");
+    expect(guide).toContain('"title":"Robot sim report"');
+    expect(guide).toContain("stache title");
+    expect(guide).toContain("the URL does not change");
+  });
+
   it("stays short enough for an agent to read first", () => {
     expect(guide.length).toBeLessThan(12_000);
     expect(guide.split("\n").length).toBeLessThan(250);

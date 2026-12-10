@@ -117,12 +117,56 @@ export function deriveKind(uploadPath: string, current: StashKind): StashKind {
   return "file";
 }
 
-/** A short, readable title from a filename: "q3-notes.md" -> "q3 notes". */
+/**
+ * File stems that say nothing about the content. A stache made from
+ * `index.html` should be named after its document, not after the file, so
+ * these never become a title.
+ */
+const GENERIC_TITLE_STEMS = new Set([
+  "index",
+  "main",
+  "app",
+  "home",
+  "default",
+  "page",
+  "untitled",
+  "stache",
+  "stash",
+  "readme",
+  "doc",
+  "docs",
+]);
+
+/**
+ * A short, readable title from a filename: "q3-notes.md" -> "Q3 notes".
+ * Returns "" for generic names such as `index.html`; callers fall back to an
+ * HTML `<title>`, the stache slug, or a title supplied by the caller.
+ */
 export function titleFromFilename(path: string): string {
   const stem = (path.split("/").pop() ?? path).replace(/\.[^.]+$/, "");
-  if (!stem) return path;
+  if (!stem) return "";
   const words = stem.replace(/[-_]+/g, " ").trim();
+  if (!words || GENERIC_TITLE_STEMS.has(words.toLowerCase())) return "";
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/**
+ * The `<title>` of an HTML document, cleaned up. Single-file reports usually
+ * carry a real title here even when the file itself is `index.html`.
+ */
+export function titleFromHtml(source: string): string {
+  const match = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(source);
+  if (!match) return "";
+  const text = (match[1] ?? "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.slice(0, 120);
 }
 
 export function pathIsStashName(name: string): boolean {

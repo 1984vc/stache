@@ -3,6 +3,7 @@ import anchor from "markdown-it-anchor";
 import footnote from "markdown-it-footnote";
 import taskLists from "markdown-it-task-lists";
 import { renderDocHtml, type DocPageLink, type TocEntry } from "./doc";
+import { titleFromFilename } from "./upload";
 
 export type Highlight = (code: string, lang: string) => string;
 /** The instance type of the `markdown-it` factory. */
@@ -199,19 +200,22 @@ export function renderMarkdownSource(input: {
   builtAt: string;
 }): RenderedMarkdown {
   const { data, content } = splitSimpleFrontMatter(input.source);
+  // Front matter, then the first heading, then a useful filename. A generic
+  // `index.md` leaves the title empty so the UI shows the stache slug instead
+  // of "Index".
   const title =
     (data.title ?? "").trim() ||
     firstHeading(content) ||
-    input.path.replace(/\.[^.]+$/, "");
+    titleFromFilename(input.path);
   const description = (data.description ?? "").trim() || input.description;
 
   const rendered = renderMarkdownPage({
     md: createMarkdown({ stash: input.stash }),
     source: content,
     stash: input.stash,
-    siteTitle: title,
+    siteTitle: title || input.stash,
     description,
-    pageTitle: title,
+    pageTitle: title || input.stash,
     pages: [],
     currentPath: "index.html",
     builtAt: input.builtAt,

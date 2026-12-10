@@ -126,6 +126,12 @@ it is a valid slug and free; otherwise the request falls back to a suffixed
 slug. `exact` applies to an explicit `name`/`seed`; a title-only create always
 gets a suffix.
 
+`title` is the label people see; it is not the URL. Set it at create time, or
+change it later with `PATCH /api/stashes/:name` and
+`{"title": "Robot sim report"}`. An empty title displays the slug. An upload
+only fills a title when the stache has none, so a rename is never undone by a
+later push.
+
 A new stache is visible to members by default. The creator gets
 `state.write.emails = [their email]`; everyone else needs an explicit grant.
 Admin rights do not imply state-write rights.
@@ -142,8 +148,10 @@ Authorization: Bearer …
 - Paths may contain folders, up to 8 segments of 128 characters.
 - Re-uploading a path replaces that object; other files stay.
 - `.md` / `.markdown` is rendered to `index.html` with the doc template and the
-  raw markdown is also served. Front matter `title`/`description` are used.
-- `.html` is served as-is; inline script hashes are added to the stash CSP.
+  raw markdown is also served. Front matter `title`/`description` are used while
+  the stache has no title yet.
+- `.html` is served as-is; inline script hashes are added to the stash CSP. An
+  omitted title is taken from the document's `<title>`.
 - A single-file stache serves the file at `/s/:name/`.
 - A multi-file stache with no entry page gets a generated listing.
 - Limits: 50 MB per file, 500 files / 500 MB per stache.

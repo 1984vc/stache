@@ -17,6 +17,7 @@ import {
   slugifyName,
   suffixedName,
   titleFromFilename,
+  titleFromHtml,
 } from "../../shared/upload";
 import {
   MEMBERS_ONLY,
@@ -291,14 +292,17 @@ export async function handleUpload(
     }
     kind = "markdown";
     entry = "index.html";
-    // A markdown document is now the primary content, so its title wins.
-    // PATCH the stash afterwards if you want a different one.
-    title = rendered.title;
+    // The document names the stache when it has no title yet. A title given at
+    // create time, with PATCH, or in the browser is never overwritten by a
+    // later upload; rename with `PATCH /api/stashes/<slug>`.
+    if (!title) title = rendered.title;
     if (rendered.description) description = rendered.description;
   } else {
     const contentType = normalizeContentType(request.headers.get("content-type"), path);
+    let documentTitle = "";
     if (contentType.startsWith("text/html")) {
       const html = new TextDecoder().decode(bytes);
+      documentTitle = titleFromHtml(html);
       for (const body of inlineScriptBodies(html)) {
         scriptHashes.add(`sha256-${await sha256Base64(body)}`);
       }
@@ -308,7 +312,9 @@ export async function handleUpload(
     files = withStashFile(files, file);
     kind = deriveKind(path, kind);
     entry = deriveEntry(files, path === "index.html" ? "index.html" : manifest.entry);
-    if (!title) title = titleFromFilename(path);
+    // A single-file report usually has a real `<title>` even when it is stored
+    // as `index.html`; only fall back to the filename when it does not.
+    if (!title) title = documentTitle || titleFromFilename(path);
   }
 
   if (files.length > MAX_FILES) {

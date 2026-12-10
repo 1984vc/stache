@@ -57,6 +57,7 @@ const USAGE = [
   '  ls                       List staches visible to your account.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
   '  push <file...>           Create a stache (or --to one) and upload files.',
+  '  title <slug> <title...>  Rename a stache; the URL stays the same.',
   '  rm <slug>                Delete a stache and all its files.',
   '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
   '  token                    Print the stored bearer token.',
@@ -65,7 +66,7 @@ const USAGE = [
   '  --to <slug>              Push into an existing stache.',
   '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
   '  --exact                  Keep --name verbatim when valid and free.',
-  '  --title <text>           Title for a new stache.',
+  '  --title <text>           Title shown in the UI (defaults to the file or HTML title).',
   '  --public                 Make the new stache public instead of members-only.',
   '  --as <path>              Store a single upload under this relative path.',
   '  --url <origin>           Server origin (default ' + DEFAULT_URL + ').',
@@ -110,9 +111,42 @@ function contentTypeFor(filePath) {
   return MIME[ext] || 'application/octet-stream';
 }
 
+const GENERIC_STEMS = new Set([
+  'index', 'main', 'app', 'home', 'default', 'page', 'untitled',
+  'stache', 'stash', 'readme', 'doc', 'docs',
+]);
+
 function titleFromFilename(filePath) {
   const base = path.basename(filePath).replace(/\.[^.]+$/, '');
-  return base.replace(/[-_]+/g, ' ').trim() || 'stache';
+  const words = base.replace(/[-_]+/g, ' ').trim();
+  if (!words || GENERIC_STEMS.has(words.toLowerCase())) return '';
+  return words;
+}
+
+function htmlTitle(source) {
+  const match = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(source);
+  if (!match) return '';
+  return match[1]
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+// "index.html" says nothing about the stache, so use the folder it lives in
+// (for example "robot-sim-report/index.html") as the slug seed instead. The
+// folder comes from the real file path, not the basename used in the URL.
+function seedFromFile(filePath, uploadPath) {
+  const fromFile = titleFromFilename(uploadPath || filePath);
+  if (fromFile) return fromFile;
+  const dir = path.basename(path.dirname(path.resolve(filePath)));
+  if (dir && !GENERIC_STEMS.has(dir.toLowerCase())) return dir;
+  return '';
 }
 
 function formatBytes(n) {
@@ -299,18 +333,25 @@ async function cmdPush(files, flags) {
     }
     const uploadPath = flags.as || path.basename(file);
     if (!slug) {
+      let nextTitle = flags.title;
+      if (!nextTitle && /\.html?$/i.test(uploadPath)) {
+        nextTitle = htmlTitle(new TextDecoder().decode(bytes.subarray(0, 262144)));
+      }
       const created = await apiJson(base + '/api/stashes', {
         token,
         body: {
           name: flags.name,
-          seed: flags.name ? undefined : titleFromFilename(uploadPath),
+          seed: flags.name ? undefined : (seedFromFile(file, uploadPath) || undefined),
           exact: flags.exact,
-          title: flags.title,
+          title: nextTitle || undefined,
           public: flags.public,
         },
       });
       slug = created.name;
       console.log('created  ' + slug + '  ' + base + created.url);
+      if (!nextTitle && !flags.name && !seedFromFile(file, uploadPath)) {
+        console.error('tip: pass --title "Robot sim report" (or --name robot-sim) so the stache is not named after the file.');
+      }
     }
     const encoded = uploadPath.split('/').map(encodeURIComponent).join('/');
     const res = await fetch(base + '/api/stashes/' + encodeURIComponent(slug) + '/files/' + encoded, {
@@ -336,6 +377,21 @@ async function cmdRm(args, flags) {
   const token = await requireToken();
   await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), { method: 'DELETE', token });
   console.log('deleted ' + slug);
+  return 0;
+}
+
+async function cmdTitle(args, flags) {
+  const slug = args[0];
+  const title = args.slice(1).join(' ').trim();
+  if (!slug || !title) throw new Error('title needs a slug and a title');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), {
+    method: 'PATCH',
+    token,
+    body: { title },
+  });
+  console.log('renamed ' + data.name + ' -> ' + data.title);
   return 0;
 }
 
@@ -384,6 +440,7 @@ async function main() {
   else if (command === 'ls') code = await cmdLs(flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);
+  else if (command === 'title') code = await cmdTitle(args, flags);
   else if (command === 'rm') code = await cmdRm(args, flags);
   else if (command === 'state') code = await cmdState(args, flags);
   else if (command === 'token') code = await cmdToken();

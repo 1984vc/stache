@@ -92,6 +92,12 @@ describe("renderStashFrame", () => {
     expect(html).toContain('href="https://staches.example.com/s/q4-deck/"');
     expect(html).toContain("data-open-share");
     expect(html).toContain('id="share-dialog"');
+    expect(html).toContain("data-open-details");
+    expect(html).toContain('id="details-dialog"');
+    expect(html).toContain('id="details-form"');
+    expect(html).toContain('id="stash-title"');
+    expect(html).toContain('data-description="Quarterly numbers"');
+    expect(html).toContain("title title-button");
     expect(html).toContain("data-open-delete");
     expect(html).toContain('id="delete-dialog"');
     expect(html).toContain("*@example.com");
@@ -142,6 +148,9 @@ describe("renderStashFrame", () => {
     expect(html).toContain("data-copy-prompt");
     expect(html).not.toContain("data-open-share");
     expect(html).not.toContain('id="share-dialog"');
+    expect(html).not.toContain("data-open-details");
+    expect(html).not.toContain('id="details-dialog"');
+    expect(html).toContain('<span class="title"');
     expect(html).not.toContain("data-open-delete");
     expect(html).not.toContain('id="delete-dialog"');
     expect(html).toContain('href="/s/q4-deck/?raw=1"');

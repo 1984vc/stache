@@ -8,6 +8,7 @@ import {
   slugifyName,
   suffixedName,
   titleFromFilename,
+  titleFromHtml,
 } from "../shared/upload";
 import { createMarkdown, firstHeading, renderMarkdownPage, splitSimpleFrontMatter } from "../shared/markdown";
 import { inlineScriptBodies } from "../shared/inline-scripts";
@@ -72,6 +73,23 @@ describe("entry and kind", () => {
 
   it("titles from a filename", () => {
     expect(titleFromFilename("q3-notes.md")).toBe("Q3 notes");
+    expect(titleFromFilename("reports/robot-sim.html")).toBe("Robot sim");
+  });
+
+  it("never titles a stache after a generic filename", () => {
+    expect(titleFromFilename("index.html")).toBe("");
+    expect(titleFromFilename("index.md")).toBe("");
+    expect(titleFromFilename("main.js")).toBe("");
+    expect(titleFromFilename("untitled.md")).toBe("");
+  });
+
+  it("reads the title from single-file HTML", () => {
+    expect(titleFromHtml("<title>Robot sim report</title>")).toBe("Robot sim report");
+    expect(
+      titleFromHtml('<html><head><TITLE class="x">\n  Robot &amp; sim\n</TITLE></head></html>'),
+    ).toBe("Robot & sim");
+    expect(titleFromHtml("<html><body>no title</body></html>")).toBe("");
+    expect(titleFromHtml("<title>   </title>")).toBe("");
   });
 });
 
