@@ -64,7 +64,7 @@ export function renderTokens(
     : `<tr><td colspan="6" style="color:var(--muted)">No tokens yet.</td></tr>`;
 
   const body = `<h1>API tokens</h1>
-<p class="lede">A token acts as you. Use it from an agent, a script or a bot to read state, or to write state where your account is allowed to. Admins can also create, update and delete stashes with one.</p>
+<p class="lede">A token acts as you. Use it from an agent, a script or a bot to read state, or to write state where your account is allowed to. Admins can also create, update and delete staches with one.</p>
 ${errorBlock}
 ${createdBlock}
 <div class="panel">
@@ -74,10 +74,10 @@ ${createdBlock}
 # open the URL it prints, sign in with Google, then approve</pre>
 </div>
 <div class="panel">
-  <h2>Read a stash's state</h2>
+  <h2>Read a stache's state</h2>
   <pre class="token" style="margin:10px 0 0">curl -s \\
   -H "Authorization: Bearer $STACHE_TOKEN" \\
-  ${escapeHtml(origin)}/api/stashes/&lt;stash&gt;/state</pre>
+  ${escapeHtml(origin)}/api/stashes/&lt;stache&gt;/state</pre>
 </div>
 <div class="panel">
   <h2>Create a token</h2>

@@ -30,7 +30,7 @@ export function renderStashListing(
     .join("\n");
 
   const body = `<h1>${escapeHtml(manifest.title || manifest.name)}</h1>
-${manifest.description ? `<p class="lede">${escapeHtml(manifest.description)}</p>` : '<p class="lede">Files in this stash.</p>'}
+${manifest.description ? `<p class="lede">${escapeHtml(manifest.description)}</p>` : '<p class="lede">Files in this stache.</p>'}
 <div class="panel">
   <table>
     <thead><tr><th>File</th><th>Type</th><th style="text-align:right">Size</th></tr></thead>

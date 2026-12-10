@@ -114,7 +114,7 @@ export default {
         try {
           name = decodeURIComponent(rawName);
         } catch {
-          return errorPage(400, "Bad path", "That stash name is not valid.", null);
+          return errorPage(400, "Bad path", "That stache name is not valid.", null);
         }
         const auth = await authenticate(request, env);
         if (shouldServeFrame(request, url, method)) {
@@ -237,7 +237,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     return json({ error: "not_found" }, { status: 404 });
   }
 
-  if (parts[1] !== "stashes") return json({ error: "not_found" }, { status: 404 });
+  if (parts[1] !== "stashes" && parts[1] !== "staches") return json({ error: "not_found" }, { status: 404 });
 
   const auth = await authenticate(request, env);
 
@@ -252,7 +252,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   try {
     name = decodeURIComponent(rawName);
   } catch {
-    return json({ error: "bad_request", message: "That stash name is not valid." }, { status: 400 });
+    return json({ error: "bad_request", message: "That stache name is not valid." }, { status: 400 });
   }
 
   if (parts[3] === "files") {
@@ -304,7 +304,7 @@ async function handleStashFrame(
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
   if (!manifest) {
-    return errorPage(404, "No such stash", `There is no stash named “${name}”.`, session);
+    return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
   }
 
   if (!accessAllows(manifest.access, session)) {
@@ -316,7 +316,7 @@ async function handleStashFrame(
     return errorPage(
       403,
       "Not allowed",
-      `You are signed in as ${session.email}, but this stash does not grant you access.`,
+      `You are signed in as ${session.email}, but this stache does not grant you access.`,
       session,
     );
   }
@@ -432,7 +432,7 @@ async function handleContentHost(
     try {
       name = decodeURIComponent(rawName);
     } catch {
-      return errorPage(400, "Bad path", "That stash name is not valid.", null);
+      return errorPage(400, "Bad path", "That stache name is not valid.", null);
     }
     const viewIdentity = await readViewCookie(request, env, name);
     const identity = viewIdentity ?? (request.headers.has("authorization") ? (await authenticate(request, env)).identity : null);

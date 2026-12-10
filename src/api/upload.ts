@@ -120,7 +120,7 @@ function normalizeContentType(header: string | null, path: string): string {
 function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Response | null {
   if (!auth.identity) return unauthorized();
   if (!isAdmin(env, auth.identity)) {
-    return forbidden("Only stache admins can create, update or delete stashes.");
+    return forbidden("Only stache admins can create, update or delete staches.");
   }
   return null;
 }
@@ -179,7 +179,7 @@ async function allocateName(env: Env, seed: string, exact: boolean): Promise<str
     const candidate = suffixedName(base, randomSuffix());
     if (STASH_NAME_RE.test(candidate) && !(await loadManifest(env, candidate))) return candidate;
   }
-  throw new StashError("could not find a free stash name; try a different one");
+  throw new StashError("could not find a free stache name; try a different one");
 }
 
 function stashUrl(name: string): string {
@@ -201,7 +201,7 @@ export async function handleCreateStash(
   const identity = auth.identity;
   if (!identity) return unauthorized();
   if (!isAdmin(env, identity)) {
-    return forbidden("Only stache admins can create stashes.");
+    return forbidden("Only stache admins can create staches.");
   }
 
   let body: Record<string, unknown>;
@@ -234,7 +234,7 @@ export async function handleCreateStash(
     // A name is a seed, not a lease on a URL: even a supplied name gets the
     // four-character suffix unless the caller asks for it verbatim with
     // `exact: true`. That stops the fifth "LP docs" from squatting the slug.
-    const seed = requestedName || requestedSeed || title || "stash";
+    const seed = requestedName || requestedSeed || title || "stache";
     const name = await allocateName(env, seed, exact);
 
     const manifest: StashManifest = {

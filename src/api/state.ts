@@ -38,17 +38,17 @@ export async function handleState(
   via: AuthVia,
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
-  if (!manifest) return json({ error: "not_found", message: "No such stash." }, { status: 404 });
+  if (!manifest) return json({ error: "not_found", message: "No such stache." }, { status: 404 });
 
   if (!accessAllows(manifest.access, identity)) {
     return json(
-      { error: "forbidden", message: "You do not have access to this stash." },
+      { error: "forbidden", message: "You do not have access to this stache." },
       { status: identity ? 403 : 401 },
     );
   }
 
   if (!manifest.state.enabled) {
-    return json({ error: "state_disabled", message: "This stash does not have state enabled." }, { status: 404 });
+    return json({ error: "state_disabled", message: "This stache does not have state enabled." }, { status: 404 });
   }
 
   const stub = stateStub(env, name);
@@ -61,7 +61,7 @@ export async function handleState(
   // Everything below mutates state.
   if (!writeAllows(manifest.state.write, identity) || !identity) {
     return json(
-      { error: "forbidden", message: "Your account may read this stash but may not write its state." },
+      { error: "forbidden", message: "Your account may read this stache but may not write its state." },
       { status: 403 },
     );
   }

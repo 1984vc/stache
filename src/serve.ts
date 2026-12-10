@@ -87,7 +87,7 @@ export async function serveStash(
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
   if (!manifest) {
-    return errorPage(404, "No such stash", `There is no stash named “${name}”.`, session);
+    return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
   }
 
   if (!accessAllows(manifest.access, session)) {
@@ -100,14 +100,14 @@ export async function serveStash(
         return redirect(loginUrl(request), { status: 302 });
       }
       return json(
-        { error: "unauthorized", message: "Sign in to view this stash.", login: loginUrl(request) },
+        { error: "unauthorized", message: "Sign in to view this stache.", login: loginUrl(request) },
         { status: 401 },
       );
     }
     return errorPage(
       403,
       "Not allowed",
-      `You are signed in as ${session.email}, but this stash does not grant you access.`,
+      `You are signed in as ${session.email}, but this stache does not grant you access.`,
       session,
     );
   }
@@ -146,7 +146,7 @@ export async function serveStash(
       return renderStashListing(manifest, session, options.frameAncestor);
     }
     const label = raw === "/" || raw === "" ? name : `${name}/${segments.join("/")}`;
-    return errorPage(404, "Not found", `No file “${label}” in this stash.`, session);
+    return errorPage(404, "Not found", `No file “${label}” in this stache.`, session);
   }
 
   return objectResponse(request, env, manifest, file, session, 200, options);

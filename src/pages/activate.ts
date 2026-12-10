@@ -27,7 +27,7 @@ export function renderActivateForm(
     : "";
 
   const body = `<h1>Connect a terminal</h1>
-<p class="lede">A command on your machine is asking to act as you. Approving creates a personal access token for stache — it can read and upload stashes your account can access.</p>
+<p class="lede">A command on your machine is asking to act as you. Approving creates a personal access token for stache — it can read and upload staches your account can access.</p>
 ${errorBlock}
 <div class="panel">
   <h2>Approval code</h2>

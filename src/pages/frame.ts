@@ -76,7 +76,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   const deleteDialog = admin
     ? `<dialog id="delete-dialog">
   <div class="modal-head">
-    <h2>Delete stash</h2>
+    <h2>Delete stache</h2>
     <button class="btn" type="button" data-close-delete>Close</button>
   </div>
   <div class="modal-body">
@@ -86,7 +86,7 @@ export function renderStashFrame(options: FrameOptions): Response {
     <span class="status" id="delete-status"></span>
     <div style="display:flex;gap:8px">
       <button class="btn" type="button" data-close-delete>Cancel</button>
-      <button class="btn danger solid" type="button" id="confirm-delete">Delete stash</button>
+      <button class="btn danger solid" type="button" id="confirm-delete">Delete stache</button>
     </div>
   </div>
 </dialog>`

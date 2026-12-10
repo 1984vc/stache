@@ -37,15 +37,15 @@ Commands:
   login                Approve a token in the browser and store it locally.
   logout               Forget the stored token.
   whoami               Show the account the stored token acts as.
-  push <file...>       Create a stash (or --to one) and upload files.
-  rm <name>            Delete a stash and its files.
+  push <file...>       Create a stache (or --to one) and upload files.
+  rm <name>            Delete a stache and its files.
 
 Flags:
-  --to <name>          Push into an existing stash.
-  --name <name>        Seed for a new stash's slug; a short suffix is added.
+  --to <name>          Push into an existing stache.
+  --name <name>        Seed for a new stache's slug; a short suffix is added.
   --exact              Keep --name verbatim (valid and free only).
-  --title <text>       Title when creating a stash.
-  --public             Make the new stash public instead of members-only.
+  --title <text>       Title when creating a stache.
+  --public             Make the new stache public instead of members-only.
   --as <path>          Store a single upload under this path.
   --url <origin>       stache origin (default https://stache.1984.vc).
   --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 7d).
@@ -163,7 +163,7 @@ async function whoami(flags: Flags): Promise<number> {
     return 1;
   }
   console.log(`Signed in as ${result.viewer?.email ?? "unknown"}${result.admin ? " (admin)" : ""}`);
-  console.log(`${result.stashes.length} stash${result.stashes.length === 1 ? "" : "es"} visible`);
+  console.log(`${result.stashes.length} stache${result.stashes.length === 1 ? "" : "s"} visible`);
   for (const stash of result.stashes.slice(0, 20)) {
     console.log(`  ${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${stash.access.public ? "public" : "private"}`);
   }
@@ -209,7 +209,7 @@ async function push(files: string[], flags: Flags): Promise<number> {
 }
 
 async function rm(name: string | undefined, flags: Flags): Promise<number> {
-  if (!name) throw new Error("rm needs a stash name");
+  if (!name) throw new Error("rm needs a stache name");
   const token = await readStoredToken();
   if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
   await deleteStash(baseUrl(flags.url), token, name);

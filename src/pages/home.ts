@@ -55,14 +55,14 @@ export function renderHome(
     visible.length > 0
       ? ""
       : `<div class="empty">
-  <p>No stashes${session ? "" : " are visible to you"} yet.</p>
-  <p style="margin-top:10px">Push one from a terminal with <code>npm run stache -- push &lt;file&gt;</code>, or add a directory under <code>stashes/&lt;name&gt;/</code> and run <code>npm run stache -- publish</code>.</p>
+  <p>No staches${session ? "" : " are visible to you"} yet.</p>
+  <p style="margin-top:10px">Push one from a terminal with <code>npm run stache -- push &lt;file&gt;</code>.</p>
 </div>`;
 
   const hint =
     !session && hiddenCount > 0
       ? `<div class="notice">
-  <h2>${hiddenCount} private stash${hiddenCount === 1 ? "" : "es"}</h2>
+  <h2>${hiddenCount} private stache${hiddenCount === 1 ? "" : "s"}</h2>
   <p>Sign in with your 1984 account to see ${hiddenCount === 1 ? "it" : "them"}.</p>
   <a class="btn" href="/auth/login">Sign in</a>
 </div>`
@@ -70,11 +70,11 @@ export function renderHome(
 
   const filter =
     visible.length > 3
-      ? `<div class="toolbar"><input type="search" placeholder="Filter stashes…" data-filter aria-label="Filter stashes"></div>`
+      ? `<div class="toolbar"><input type="search" placeholder="Filter staches…" data-filter aria-label="Filter staches"></div>`
       : "";
 
-  const body = `<h1>Stashes</h1>
-<p class="lede">Small artifacts, decks, PDFs and docs. Upload a file, get a URL. Every stash keeps a little state that a bot with a token can read.</p>
+  const body = `<h1>Staches</h1>
+<p class="lede">Small artifacts, decks, PDFs and docs. Upload a file, get a URL. Every stache keeps a little state that a bot with a token can read.</p>
 <p class="agent-hint">Agents: fetch <a href="/llms.txt">/llms.txt</a> for the create, upload and auth commands.</p>
 ${hint}
 ${filter}
