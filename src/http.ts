@@ -51,10 +51,15 @@ export function requestOrigin(request: Request, env: { PUBLIC_ORIGIN?: string })
   return env.PUBLIC_ORIGIN?.replace(/\/+$/, "") || new URL(request.url).origin;
 }
 
-/** Reject a browser form POST from another origin. Non-browser clients omit Origin. */
+/**
+ * Reject a browser form POST from another origin. Non-browser clients omit
+ * Origin, and sandboxed contexts (in-app browsers, preview iframes) send
+ * `Origin: null`. Both are treated as absent: the session cookie is host-only
+ * and `SameSite=Lax`, so a cross-site POST cannot carry it either way.
+ */
 export function isSameOrigin(request: Request, env: { PUBLIC_ORIGIN?: string }): boolean {
   const origin = request.headers.get("origin");
-  if (!origin) return true;
+  if (!origin || origin === "null") return true;
   return origin === requestOrigin(request, env);
 }
 

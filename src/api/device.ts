@@ -101,7 +101,13 @@ export async function handleActivate(request: Request, env: Env, method: string)
 
   if (method === "POST") {
     if (!isSameOrigin(request, env)) {
-      return renderActivateForm(session, "", "That approval did not come from this site.", 403);
+      const seen = request.headers.get("origin") ?? "none";
+      return renderActivateForm(
+        session,
+        "",
+        `That approval did not come from this site (origin ${seen}, expected ${requestOrigin(request, env)}).`,
+        403,
+      );
     }
 
     let form: FormData;
