@@ -268,7 +268,8 @@ state reads work for any signed-in member.
 npm run stache -- push report.pdf                  # new stash
 npm run stache -- push notes.md                    # new stash, rendered
 npm run stache -- push chart.png --to report-a3f9  # add to an existing stash
-npm run stache -- push deck.pdf --name q3-deck     # exact slug, no suffix
+npm run stache -- push deck.pdf --name q3-deck     # slug seed → q3-deck-a3f9
+npm run stache -- push deck.pdf --name q3-deck --exact   # exactly q3-deck
 npm run stache -- push deck.pdf --public           # visible without sign-in
 npm run stache -- push deck.pdf --title "Q3 deck"
 npm run stache -- rm report-a3f9                   # delete the stash
@@ -276,9 +277,14 @@ npm run stache -- rm report-a3f9                   # delete the stash
 
 ### Slugs
 
-Names collide. "LP docs" will be created for the fifth time eventually, so a
-new stash gets a four-character suffix by default: `LP docs` → `lp-docs-a3f9`.
-Pass `--name` (or `name` in the API body) to take an exact, still-free slug.
+Names collide. "LP docs" will be created for the fifth time eventually, so
+every new stash gets a four-character suffix: `LP docs` → `lp-docs-a3f9`. A
+supplied name is a **seed**, not a lease on the URL, so `"name":"LP docs"` and
+`--name q3-deck` get suffixes too.
+
+When a URL really must be stable, opt out with `--exact` (or `"exact":true` in
+the API body). The name is used verbatim only when it is a valid slug and
+still free; otherwise the request falls back to the suffixed form.
 
 ### What gets rendered
 
@@ -673,6 +679,6 @@ Account prerequisites: Durable Objects and an R2 bucket, plus zone access for
   files individually, or use a git `static` stash.
 - **One device code at a time, per terminal.** A token is handed out on the
   first successful poll; a second poll gets `expired_token`. Start again.
-- **Uploads and git share a namespace.** An exact `--name` can collide with a
+- **Uploads and git share a namespace.** An `--exact` name can collide with a
   future `stashes/<name>/` directory; the publisher refuses to overwrite an
   upload stash, but the directory then stays unpublished until renamed.

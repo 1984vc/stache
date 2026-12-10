@@ -147,8 +147,11 @@ export async function deviceLogin(options: {
 }
 
 export interface CreateStashInput {
+  /** Seed for the slug; a four-character suffix is added unless `exact`. */
   name?: string;
   seed?: string;
+  /** Keep the name verbatim when it is valid and free. */
+  exact?: boolean;
   title?: string;
   description?: string;
   public?: boolean;

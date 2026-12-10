@@ -37,6 +37,7 @@ interface Flags {
   title?: string;
   as?: string;
   public: boolean;
+  exact: boolean;
   ttl: number;
 }
 
@@ -63,7 +64,8 @@ Direct upload (no git):
 
 Flags:
   --to <name>          Push into an existing upload stash.
-  --name <name>        Explicit slug when creating; default adds a suffix.
+  --name <name>        Seed for a new stash's slug; a short suffix is added.
+  --exact              Keep --name verbatim (valid and free only).
   --title <text>       Title when creating a stash.
   --public             Make the new stash public instead of members-only.
   --as <path>          Store a single upload under this path.
@@ -93,6 +95,7 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
     keep: 5,
     root: process.cwd(),
     public: false,
+    exact: false,
     ttl: DEFAULT_TTL_SECONDS,
   };
   const positional: string[] = [];
@@ -143,6 +146,9 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
       }
       case "--public":
         flags.public = true;
+        break;
+      case "--exact":
+        flags.exact = true;
         break;
       case "--ttl": {
         const value = argv[index + 1];
@@ -247,6 +253,7 @@ async function push(files: string[], flags: Flags): Promise<number> {
       const created = await createStash(base, token, {
         name: flags.name,
         seed: flags.name ? undefined : titleFromFilename(uploadPath),
+        exact: flags.exact,
         title: flags.title,
         public: flags.public,
       });

@@ -230,6 +230,10 @@ export async function handleCreateStash(
     const requestedSeed = stringField(body.seed, "seed", 64) ?? "";
     const title = stringField(body.title, "title") ?? "";
     const description = stringField(body.description, "description", 1000) ?? "";
+    if (body.exact !== undefined && typeof body.exact !== "boolean") {
+      throw new StashError("exact must be true or false");
+    }
+    const exact = body.exact === true;
     let access: CompiledAccess;
     const compiled = compileAccessInput(body.access);
     if (compiled) {
@@ -240,8 +244,11 @@ export async function handleCreateStash(
       access = { ...MEMBERS_ONLY };
     }
 
+    // A name is a seed, not a lease on a URL: even a supplied name gets the
+    // four-character suffix unless the caller asks for it verbatim with
+    // `exact: true`. That stops the fifth "LP docs" from squatting the slug.
     const seed = requestedName || requestedSeed || title || "stash";
-    const name = await allocateName(env, seed, requestedName.length > 0);
+    const name = await allocateName(env, seed, exact);
 
     const manifest: StashManifest = {
       schemaVersion: MANIFEST_SCHEMA_VERSION,
