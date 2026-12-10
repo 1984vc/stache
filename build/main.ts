@@ -26,7 +26,7 @@ interface Flags {
   ttl: number;
 }
 
-const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DEFAULT_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 const USAGE = `stache — put a file on a stache server and get a URL
 
@@ -48,7 +48,7 @@ Flags:
   --public             Make the new stache public instead of members-only.
   --as <path>          Store a single upload under this path.
   --url <origin>       stache origin (default https://stache.1984.vc).
-  --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 7d).
+  --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 30d).
   --json               Machine-readable output.
 
 Environment:

@@ -4,7 +4,7 @@ import { getSession } from "../auth/session";
 import { tokenStub } from "../clients";
 import { renderActivateDone, renderActivateForm } from "../pages/activate";
 
-const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DEFAULT_TTL_SECONDS = 30 * 24 * 60 * 60;
 const MIN_TTL_SECONDS = 60 * 60;
 const MAX_TTL_SECONDS = 90 * 24 * 60 * 60;
 const MAX_NAME = 80;

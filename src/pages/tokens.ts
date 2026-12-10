@@ -89,9 +89,9 @@ ${createdBlock}
     <div>
       <label for="token-ttl">Expires</label>
       <select id="token-ttl" name="ttl" style="background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:10px 13px;font:inherit;font-size:14px">
-        <option value="604800" selected>7 days</option>
         <option value="86400">1 day</option>
-        <option value="2592000">30 days</option>
+        <option value="604800">7 days</option>
+        <option value="2592000" selected>30 days</option>
         <option value="0">Never</option>
       </select>
     </div>

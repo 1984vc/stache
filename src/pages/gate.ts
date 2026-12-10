@@ -44,7 +44,7 @@ export function unauthorizedStashResponse(options: GateOptions): Response {
   <pre class="token" style="margin:0;white-space:pre-wrap"># 1. Start device login and show verification_uri_complete to the human
 curl -s -X POST ${escapeHtml(origin)}/api/auth/device \\
   -H 'content-type: application/json' \\
-  -d '{"name":"agent","ttl_seconds":604800}'
+  -d '{"name":"agent","ttl_seconds":2592000}'
 
 # 2. Poll until 200 {"access_token":"stache_..."}
 curl -s -X POST ${escapeHtml(origin)}/api/auth/device/token \\
@@ -97,7 +97,7 @@ curl -s -H "Authorization: Bearer $STACHE_TOKEN" \\
     "# 1. Start device login and show verification_uri_complete to the human",
     `curl -s -X POST ${origin}/api/auth/device \\`,
     "  -H 'content-type: application/json' \\",
-    '  -d \'{"name":"agent","ttl_seconds":604800}\'',
+    '  -d \'{"name":"agent","ttl_seconds":2592000}\'',
     "",
     "# 2. Poll until 200 {\"access_token\":\"stache_...\"}",
     `curl -s -X POST ${origin}/api/auth/device/token \\`,

@@ -209,7 +209,7 @@ async function handleTokens(request: Request, env: Env, method: string): Promise
     );
   }
 
-  const requested = Number(form.get("ttl") ?? "604800");
+  const requested = Number(form.get("ttl") ?? "2592000");
   const ttlSeconds =
     Number.isFinite(requested) && requested > 0 ? Math.min(requested, 90 * 24 * 60 * 60) : null;
   const created = await createToken(env, session, name || "token", ttlSeconds);

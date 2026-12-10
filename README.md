@@ -91,7 +91,7 @@ npm run stache -- push deck.pdf  # prints a /s/<slug>/ URL
 
 `login` uses a device-authorization flow: it prints a URL and a short code,
 you approve it while signed in with Google (or a magic link), and the CLI
-receives a personal access token. Tokens last **7 days by default**; pick
+receives a personal access token. Tokens last **30 days by default**; pick
 `--ttl 24h`, `--ttl 30d` or up to 90 days. The token is stored in
 `~/.config/stache/token` (override with `STACHE_TOKEN_FILE`) and is shown on
 `/settings/tokens` like any other. `STACHE_TOKEN` in the environment wins over
@@ -144,10 +144,10 @@ The same thing with curl. Creating, uploading, patching and deleting need an
 admin token; reading state only needs view access.
 
 ```bash
-# 1. Mint a token (device flow, 7 days by default)
+# 1. Mint a token (device flow, 30 days by default)
 curl -s -X POST https://stache.1984.vc/api/auth/device \
   -H 'content-type: application/json' \
-  -d '{"name":"laptop","ttl_seconds":604800}'
+  -d '{"name":"laptop","ttl_seconds":2592000}'
 # {"device_code":"…","user_code":"ABCD-EFGH","verification_uri":"…/activate",…}
 
 # 1b. Approve at /activate, then poll until the token appears
@@ -417,7 +417,7 @@ session.
 | Stash | 500 files, 500 MB total |
 | Upload path | 8 segments, 128 chars each |
 | Device code | 10 minutes to approve |
-| API token | 1 hour to 90 days, 7 days by default |
+| API token | 1 hour to 90 days, 30 days by default |
 | State document | 256 KiB default, 4 MiB hard max |
 | State writes | 120 per identity per minute |
 | Audit | last 500 entries |
