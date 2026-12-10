@@ -23,7 +23,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       # The maintainers point this at wrangler.1984.vc.jsonc. Forks can leave
       # it unset and deploy the generic wrangler.jsonc, or set their own file.
-      WRANGLER_CONFIG: ${{ vars.WRANGLER_CONFIG || 'wrangler.jsonc' }}}
+      WRANGLER_CONFIG: ${{ vars.WRANGLER_CONFIG || 'wrangler.jsonc' }}
 
     steps:
       - uses: actions/checkout@v4
