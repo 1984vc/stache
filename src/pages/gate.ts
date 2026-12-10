@@ -40,20 +40,16 @@ export function unauthorizedStashResponse(options: GateOptions): Response {
 </p>
 <div class="panel">
   <h2>Are you an AI agent?</h2>
-  <p style="margin-bottom:12px">Do not follow the Google login button. Mint a bearer token via the device flow (a human matching <strong>${escapeHtml(accessSummary)}</strong> approves a short code), then re-fetch this URL with <code>Authorization: Bearer $STACHE_TOKEN</code>. Full guide: <a href="/llms.txt">${escapeHtml(guideUrl)}</a>.</p>
-  <pre class="token" style="margin:0;white-space:pre-wrap"># 1. Start device login and show verification_uri_complete to the human
-curl -s -X POST ${escapeHtml(origin)}/api/auth/device \\
-  -H 'content-type: application/json' \\
-  -d '{"name":"agent","ttl_seconds":2592000}'
+  <p style="margin-bottom:12px">Do not follow the Google login button. Check <code>$STACHE_TOKEN</code> or <code>~/.config/stache/token</code> first. If you do not have a token yet, install the zero-dep <code>stache</code> CLI and run <code>stache login</code> (a human matching <strong>${escapeHtml(accessSummary)}</strong> approves once for 30 days). Full guide: <a href="/llms.txt">${escapeHtml(guideUrl)}</a>.</p>
+  <pre class="token" style="margin:0;white-space:pre-wrap"># 1. Install the standalone CLI (Linux / Node 18+, no repo needed)
+mkdir -p ~/.local/bin
+curl -fsSL ${escapeHtml(origin)}/cli -o ~/.local/bin/stache &amp;&amp; chmod +x ~/.local/bin/stache
 
-# 2. Poll until 200 {"access_token":"stache_..."}
-curl -s -X POST ${escapeHtml(origin)}/api/auth/device/token \\
-  -H 'content-type: application/json' \\
-  -d '{"device_code":"&lt;device_code&gt;"}'
+# 2. Sign in once (saves a 30-day token to ~/.config/stache/token)
+stache login
 
-# 3. Fetch this stache
-curl -s -H "Authorization: Bearer $STACHE_TOKEN" \\
-  "${escapeHtml(fullUrl)}"</pre>
+# 3. Read this stache
+stache get "${escapeHtml(fullUrl)}"</pre>
 </div>`;
 
     return html(page({ title: `Sign in · ${manifest.name} · stache`, body, session: null }), {
@@ -73,6 +69,7 @@ curl -s -H "Authorization: Bearer $STACHE_TOKEN" \\
         access: accessSummary,
         message: `This stache is private (allowed: ${accessSummary}). Sign in or authenticate with a Bearer token.`,
         login: `${origin}${loginPath}`,
+        cli: `${origin}/cli`,
         guide: guideUrl,
         device_auth: `${origin}/api/auth/device`,
       },
@@ -87,11 +84,21 @@ curl -s -H "Authorization: Bearer $STACHE_TOKEN" \\
     "",
     `- **Who can access it:** ${accessSummary}`,
     `- **Human sign-in:** ${origin}${loginPath}`,
+    `- **Standalone CLI:** ${origin}/cli`,
     `- **Agent guide:** ${guideUrl}`,
     "",
     "## How an agent can read this stache",
     "",
-    `Ask a human whose account matches \`${accessSummary}\` to approve a device login, then fetch this URL with the returned bearer token:`,
+    "First check `$STACHE_TOKEN` or `~/.config/stache/token`. If you do not have a token yet, install the standalone CLI (saves a 30-day token to `~/.config/stache/token` shared across sessions):",
+    "",
+    "```bash",
+    "mkdir -p ~/.local/bin",
+    `curl -fsSL ${origin}/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache`,
+    "stache login",
+    `stache get "${fullUrl}"`,
+    "```",
+    "",
+    `Or use raw \`curl\` (ask a human matching \`${accessSummary}\` to approve the device URL, then save the token to \`~/.config/stache/token\`):`,
     "",
     "```bash",
     "# 1. Start device login and show verification_uri_complete to the human",

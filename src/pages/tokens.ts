@@ -69,9 +69,10 @@ ${errorBlock}
 ${createdBlock}
 <div class="panel">
   <h2>Sign in from a terminal</h2>
-  <p style="margin:8px 0 10px">Run the CLI and approve the short code it prints. No token to paste, and it expires on its own.</p>
-  <pre class="token" style="margin:0">npm run stache -- login
-# open the URL it prints, sign in with Google, then approve</pre>
+  <p style="margin:8px 0 10px">Install the standalone CLI (Node 18+, no checkout needed) and approve the short code it prints. Saves a 30-day token to <code>~/.config/stache/token</code>.</p>
+  <pre class="token" style="margin:0;white-space:pre-wrap">mkdir -p ~/.local/bin
+curl -fsSL ${escapeHtml(origin)}/cli -o ~/.local/bin/stache &amp;&amp; chmod +x ~/.local/bin/stache
+stache login</pre>
 </div>
 <div class="panel">
   <h2>Read a stache's state</h2>

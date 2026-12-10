@@ -127,7 +127,8 @@ describe("unauthorizedStashResponse", () => {
     const body = await res.text();
     expect(body).toContain("*@1984.vc");
     expect(body).toContain("/auth/login?next=%2Fs%2Fq4-deck%2F");
-    expect(body).toContain("/api/auth/device");
+    expect(body).toContain("/cli");
+    expect(body).toContain("stache login");
     expect(body).toContain("/llms.txt");
   });
 

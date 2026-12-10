@@ -261,9 +261,9 @@ export const FRAME_JS = String.raw`(() => {
     return (
       'Read the private stache "' + stashTitle + '" at ' + target +
       ' (access: ' + summary + '). ' +
-      'If you do not have a STACHE_TOKEN yet, fetch ' + siteOrigin + '/llms.txt ' +
-      'to mint one via the device flow, then fetch ' + target +
-      ' with Authorization: Bearer $STACHE_TOKEN.'
+      'Check $STACHE_TOKEN or ~/.config/stache/token first. ' +
+      'If not logged in, install the CLI (curl -fsSL ' + siteOrigin + '/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache), ' +
+      'run "stache login" (30-day token), then run "stache get ' + target + '" (or see ' + siteOrigin + '/llms.txt).'
     );
   }
 

@@ -1,0 +1,406 @@
+/**
+ * Standalone, zero-dependency Node CLI served directly from the Worker at `/cli`.
+ * Written with single/double quotes and string concatenation (no inner template
+ * literals) so it sits cleanly inside `String.raw`.
+ *
+ * Install anywhere on Linux (Node 18+):
+ *   mkdir -p ~/.local/bin && curl -fsSL https://stache.1984.vc/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache
+ */
+const CLI_TEMPLATE = String.raw`#!/usr/bin/env node
+'use strict';
+const { chmod, mkdir, readFile, rm, writeFile } = require('node:fs/promises');
+const { homedir } = require('node:os');
+const path = require('node:path');
+
+const DEFAULT_URL = '{{ORIGIN}}';
+const DEFAULT_TTL = 30 * 24 * 60 * 60;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.woff2': 'font/woff2',
+};
+
+const USAGE = [
+  'stache — read, publish and manage staches on ' + DEFAULT_URL,
+  '',
+  'Usage:',
+  '  stache <command> [args...] [flags]',
+  '',
+  'Commands:',
+  '  login                    Approve a 30-day token in the browser (~/.config/stache/token).',
+  '  logout                   Remove the stored token.',
+  '  whoami                   Show the signed-in account and admin status.',
+  '  ls                       List staches visible to your account.',
+  '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
+  '  push <file...>           Create a stache (or --to one) and upload files.',
+  '  rm <slug>                Delete a stache and all its files.',
+  '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
+  '  token                    Print the stored bearer token.',
+  '',
+  'Flags:',
+  '  --to <slug>              Push into an existing stache.',
+  '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
+  '  --exact                  Keep --name verbatim when valid and free.',
+  '  --title <text>           Title for a new stache.',
+  '  --public                 Make the new stache public instead of members-only.',
+  '  --as <path>              Store a single upload under this relative path.',
+  '  --url <origin>           Server origin (default ' + DEFAULT_URL + ').',
+  '  --ttl <duration>         Token lifetime for login: 24h, 7d, 30d (default 30d).',
+  '  --label <name>           Token label for login (default "cli").',
+  '',
+  'Environment:',
+  '  STACHE_URL               Override server origin.',
+  '  STACHE_TOKEN             Use this bearer token instead of ~/.config/stache/token.',
+  '  STACHE_TOKEN_FILE        Override token file path.',
+].join('\n');
+
+function baseUrl(flag) {
+  return (flag || process.env.STACHE_URL || DEFAULT_URL).replace(/\/+$/, '');
+}
+
+function tokenFile() {
+  const dir = process.env.STACHE_CONFIG_DIR || path.join(homedir(), '.config', 'stache');
+  return process.env.STACHE_TOKEN_FILE || path.join(dir, 'token');
+}
+
+async function readToken() {
+  if (process.env.STACHE_TOKEN) return process.env.STACHE_TOKEN.trim() || null;
+  try {
+    const value = (await readFile(tokenFile(), 'utf8')).trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeToken(token) {
+  const file = tokenFile();
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, token + '\n', { mode: 0o600 });
+  try { await chmod(file, 0o600); } catch {}
+  return file;
+}
+
+function contentTypeFor(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME[ext] || 'application/octet-stream';
+}
+
+function titleFromFilename(filePath) {
+  const base = path.basename(filePath).replace(/\.[^.]+$/, '');
+  return base.replace(/[-_]+/g, ' ').trim() || 'stache';
+}
+
+function formatBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / 1024 / 1024).toFixed(1) + ' MiB';
+}
+
+function parseTtl(value) {
+  const m = String(value).trim().match(/^(\d+)\s*(s|m|h|d|w)?$/i);
+  if (!m) throw new Error('--ttl must look like 24h, 7d or 30d');
+  const mult = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[(m[2] || 'd').toLowerCase()];
+  return Math.min(Math.max(Number(m[1]) * mult, 3600), 90 * 86400);
+}
+
+function parseArgs(argv) {
+  const flags = { public: false, exact: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const pos = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--public') flags.public = true;
+    else if (a === '--exact') flags.exact = true;
+    else if (a === '-h' || a === '--help') pos.unshift('help');
+    else if (['--url', '--to', '--name', '--title', '--as', '--label'].includes(a)) {
+      const v = argv[++i];
+      if (!v) throw new Error(a + ' needs a value');
+      flags[a.slice(2)] = v;
+    } else if (a === '--ttl') {
+      const v = argv[++i];
+      if (!v) throw new Error('--ttl needs a duration');
+      flags.ttl = parseTtl(v);
+    } else if (a.startsWith('-')) {
+      throw new Error('unknown flag ' + a);
+    } else {
+      pos.push(a);
+    }
+  }
+  const command = pos.shift() || 'help';
+  return { command, args: pos, flags };
+}
+
+async function apiJson(url, opts) {
+  opts = opts || {};
+  const headers = { accept: 'application/json' };
+  if (opts.token) headers.authorization = 'Bearer ' + opts.token;
+  let payload;
+  if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    payload = JSON.stringify(opts.body);
+  }
+  const res = await fetch(url, {
+    method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
+    headers,
+    body: payload,
+  });
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const msg = (data && (data.message || data.error)) || text || ('HTTP ' + res.status);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+async function requireToken() {
+  const token = await readToken();
+  if (!token) throw new Error('Not signed in. Run "stache login", or set STACHE_TOKEN.');
+  return token;
+}
+
+async function cmdLogin(flags) {
+  const base = baseUrl(flags.url);
+  const started = await apiJson(base + '/api/auth/device', {
+    body: { name: flags.label, ttl_seconds: flags.ttl },
+  });
+  console.error('Signing in to ' + base + '\n');
+  console.error('  Open:  ' + started.verification_uri_complete);
+  console.error('  Code:  ' + started.user_code + '\n');
+  console.error('Waiting for approval (expires in ' + Math.round(started.expires_in / 60) + ' min)...');
+
+  const intervalMs = Math.max(1000, (started.interval || 2) * 1000);
+  const deadline = Date.now() + started.expires_in * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    const res = await fetch(base + '/api/auth/device/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ device_code: started.device_code }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 202 || data.status === 'pending') continue;
+    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    const file = await writeToken(data.access_token);
+    console.error('\nSigned in. Token "' + data.name + '" expires ' + String(data.expires_at).slice(0, 10) + '.');
+    console.error('Saved to ' + file);
+    return 0;
+  }
+  throw new Error('Timed out waiting for approval.');
+}
+
+async function cmdLogout() {
+  try {
+    await rm(tokenFile());
+    console.log('Signed out.');
+  } catch {
+    console.log('No stored token.');
+  }
+  return 0;
+}
+
+async function cmdWhoami(flags) {
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/stashes', { token });
+  if (!data.signedIn) {
+    console.error('Not signed in. Run "stache login", or set STACHE_TOKEN.');
+    return 1;
+  }
+  console.log('Signed in as ' + (data.viewer && data.viewer.email || 'unknown') + (data.admin ? ' (admin)' : ''));
+  console.log(data.stashes.length + ' stache' + (data.stashes.length === 1 ? '' : 's') + ' visible');
+  return 0;
+}
+
+async function cmdLs(flags) {
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/stashes', { token });
+  for (const s of data.stashes) {
+    console.log(s.name.padEnd(28) + ' ' + s.kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' + base + s.url);
+  }
+  return 0;
+}
+
+async function cmdGet(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('get needs a stache slug or URL');
+  const extraFile = args[1];
+  const token = await readToken();
+
+  let url;
+  if (/^https?:\/\//i.test(target)) {
+    const parsed = new URL(target);
+    if (extraFile) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '') + '/' + extraFile.replace(/^\/+/, '');
+    }
+    url = parsed.toString();
+  } else {
+    const base = baseUrl(flags.url);
+    const clean = target.replace(/^\/+|\/+$/g, '');
+    const suffix = extraFile ? extraFile.replace(/^\/+/, '') : '';
+    url = base + '/s/' + clean + '/' + suffix;
+  }
+
+  const headers = {};
+  if (token) headers.authorization = 'Bearer ' + token;
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    const text = await res.text();
+    process.stderr.write(text + (text.endsWith('\n') ? '' : '\n'));
+    return 1;
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  process.stdout.write(bytes);
+  return 0;
+}
+
+async function cmdPush(files, flags) {
+  if (files.length === 0) throw new Error('push needs at least one file');
+  if (flags.as && files.length > 1) throw new Error('--as only works with a single file');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+
+  let slug = flags.to || null;
+  for (const file of files) {
+    const bytes = new Uint8Array(await readFile(file));
+    if (bytes.byteLength === 0) throw new Error(file + ' is empty');
+    if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error(file + ' is ' + formatBytes(bytes.byteLength) + '; limit is ' + formatBytes(MAX_UPLOAD_BYTES));
+    }
+    const uploadPath = flags.as || path.basename(file);
+    if (!slug) {
+      const created = await apiJson(base + '/api/stashes', {
+        token,
+        body: {
+          name: flags.name,
+          seed: flags.name ? undefined : titleFromFilename(uploadPath),
+          exact: flags.exact,
+          title: flags.title,
+          public: flags.public,
+        },
+      });
+      slug = created.name;
+      console.log('created  ' + slug + '  ' + base + created.url);
+    }
+    const encoded = uploadPath.split('/').map(encodeURIComponent).join('/');
+    const res = await fetch(base + '/api/stashes/' + encodeURIComponent(slug) + '/files/' + encoded, {
+      method: 'PUT',
+      headers: {
+        authorization: 'Bearer ' + token,
+        'content-type': contentTypeFor(uploadPath),
+      },
+      body: bytes,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    console.log('uploaded ' + uploadPath + '  ' + formatBytes(bytes.byteLength));
+  }
+  console.log('\nlive at ' + base + '/s/' + slug + '/');
+  return 0;
+}
+
+async function cmdRm(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('rm needs a stache slug');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), { method: 'DELETE', token });
+  console.log('deleted ' + slug);
+  return 0;
+}
+
+async function cmdState(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('state needs a stache slug');
+  const op = (args[1] || 'get').toLowerCase();
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const endpoint = base + '/api/stashes/' + encodeURIComponent(slug) + '/state';
+
+  if (op === 'get') {
+    const doc = await apiJson(endpoint, { token });
+    console.log(JSON.stringify(doc, null, 2));
+    return 0;
+  }
+  const required = await requireToken();
+  if (op === 'reset') {
+    const doc = await apiJson(endpoint, { method: 'DELETE', token: required });
+    console.log(JSON.stringify(doc, null, 2));
+    return 0;
+  }
+  if (op === 'patch' || op === 'put') {
+    if (!args[2]) throw new Error('state ' + op + ' needs a JSON argument');
+    const body = JSON.parse(args[2]);
+    const doc = await apiJson(endpoint, { method: op.toUpperCase(), token: required, body });
+    console.log(JSON.stringify(doc, null, 2));
+    return 0;
+  }
+  throw new Error('unknown state op "' + op + '" (expected get, patch, put, reset)');
+}
+
+async function cmdToken() {
+  const token = await requireToken();
+  process.stdout.write(token + '\n');
+  return 0;
+}
+
+async function main() {
+  const { command, args, flags } = parseArgs(process.argv.slice(2));
+  let code = 0;
+  if (command === 'help') console.log(USAGE);
+  else if (command === 'login') code = await cmdLogin(flags);
+  else if (command === 'logout') code = await cmdLogout();
+  else if (command === 'whoami') code = await cmdWhoami(flags);
+  else if (command === 'ls') code = await cmdLs(flags);
+  else if (command === 'get') code = await cmdGet(args, flags);
+  else if (command === 'push') code = await cmdPush(args, flags);
+  else if (command === 'rm') code = await cmdRm(args, flags);
+  else if (command === 'state') code = await cmdState(args, flags);
+  else if (command === 'token') code = await cmdToken();
+  else {
+    console.error('unknown command "' + command + '"\n');
+    console.error(USAGE);
+    code = 2;
+  }
+  process.exitCode = code;
+}
+
+main().catch((err) => {
+  console.error('stache: ' + (err instanceof Error ? err.message : String(err)));
+  process.exitCode = 1;
+});
+`;
+
+export function renderCliScript(origin: string): string {
+  return CLI_TEMPLATE.replaceAll("{{ORIGIN}}", origin.replace(/\/+$/, ""));
+}

@@ -1,6 +1,7 @@
 import { contentOrigin, isContentHost, type Env } from "./env";
 import { json, redirect, requestOrigin, wantsHtml, wantsMarkdown } from "./http";
 import { AGENT_GUIDE_PATHS, renderAgentGuide } from "./agent-guide";
+import { renderCliScript } from "./cli-script";
 import { APP_JS } from "./pages/app-js";
 import { FRAME_JS, renderStashFrame } from "./pages/frame";
 import { unauthorizedStashResponse } from "./pages/gate";
@@ -75,6 +76,11 @@ export default {
       if (url.pathname === "/robots.txt") {
         if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
         return robotsResponse(request, env, method);
+      }
+
+      if (url.pathname === "/cli") {
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+        return cliResponse(request, env, method);
       }
 
       if (url.pathname === "/assets/app.js") return new Response(APP_JS, { headers: SCRIPT_HEADERS });
@@ -163,6 +169,18 @@ function agentGuideResponse(
   });
   if (vary) headers.set("vary", "Accept");
   return new Response(method === "HEAD" ? null : renderAgentGuide(origin), { headers });
+}
+
+function cliResponse(request: Request, env: Env, method: string): Response {
+  const origin = requestOrigin(request, env);
+  return new Response(method === "HEAD" ? null : renderCliScript(origin), {
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "public, max-age=300",
+      "access-control-allow-origin": "*",
+      "x-content-type-options": "nosniff",
+    },
+  });
 }
 
 function robotsResponse(request: Request, env: Env, method: string): Response {
