@@ -116,7 +116,7 @@ describe("worker markdown rendering", () => {
       builtAt: "2026-01-01T00:00:00.000Z",
       commit: null,
     });
-    expect(html).toContain('class="shell with-toc"');
+    expect(html).toContain('<div class="shell with-toc">');
     // Three explicit tracks: side, prose, toc.
     expect(html).toContain(".shell.with-toc{grid-template-columns:220px minmax(0,1fr) 200px");
 
@@ -132,8 +132,8 @@ describe("worker markdown rendering", () => {
       builtAt: "2026-01-01T00:00:00.000Z",
       commit: null,
     });
-    expect(plain.html).toContain('class="shell"');
-    expect(plain.html).not.toContain("with-toc");
+    expect(plain.html).toContain('<div class="shell">');
+    expect(plain.html).not.toContain('<div class="shell with-toc">');
   });
 
   it("escapes HTML unless it is enabled", () => {
