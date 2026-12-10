@@ -27,7 +27,3 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-
-      # Builds every stash (app stashes install their own dependencies).
-      # Nothing is uploaded: publishing happens on main, in a separate pass.
-      - run: npm run stache -- build

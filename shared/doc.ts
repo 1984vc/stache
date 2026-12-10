@@ -19,7 +19,6 @@ export interface DocRenderOptions {
   pages: DocPageLink[];
   currentPath: string;
   builtAt: string;
-  commit: string | null;
 }
 
 export function escapeHtml(value: string): string {
@@ -165,12 +164,10 @@ export function renderDocHtml(options: DocRenderOptions): string {
     pages,
     currentPath,
     builtAt,
-    commit,
   } = options;
 
   const title = pageTitle && pageTitle !== siteTitle ? `${pageTitle} · ${siteTitle}` : siteTitle;
   const nav = pagesHtml(pages, stash, currentPath);
-  const commitBit = commit ? `<span class="sep">·</span><span>${escapeHtml(commit.slice(0, 7))}</span>` : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -196,7 +193,7 @@ export function renderDocHtml(options: DocRenderOptions): string {
   <main>
     <details class="mobile-nav"><summary>Pages</summary><ul>${nav}</ul></details>
     <article class="prose">${content}</article>
-    <footer class="doc-foot"><span>Built ${escapeHtml(builtAt.slice(0, 10))}</span>${commitBit}</footer>
+    <footer class="doc-foot"><span>Built ${escapeHtml(builtAt.slice(0, 10))}</span></footer>
   </main>
   ${toc.length ? `<aside class="toc"><div class="toc-label">On this page</div>${tocHtml(toc)}</aside>` : ""}
 </div>

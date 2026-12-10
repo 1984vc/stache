@@ -74,7 +74,7 @@ export function renderHome(
       : "";
 
   const body = `<h1>Stashes</h1>
-<p class="lede">Small artifacts, decks, PDFs and docs. Some are built from git and shipped to R2; some are uploaded straight to R2 and served from there. Every stash keeps a little state that a bot with a token can read.</p>
+<p class="lede">Small artifacts, decks, PDFs and docs. Upload a file, get a URL. Every stash keeps a little state that a bot with a token can read.</p>
 <p class="agent-hint">Agents: fetch <a href="/llms.txt">/llms.txt</a> for the create, upload and auth commands.</p>
 ${hint}
 ${filter}

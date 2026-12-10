@@ -49,28 +49,14 @@ export interface StashManifest {
   kind: StashKind;
   /** Path inside the build that a bare `/s/<name>/` serves. Empty means a listing. */
   entry: string;
+  /** Content hash of the manifest and its files; changes on every edit. */
   buildId: string;
-  sourceHash: string;
-  builderVersion: string;
   builtAt: string;
-  commit: string | null;
   tags: string[];
   files: StashFile[];
   access: CompiledAccess;
   state: CompiledState;
   csp: StashCsp;
-  /**
-   * Where the stash came from. Git stashes are rebuilt from `stashes/<name>/`
-   * by the publisher; "upload" stashes live only in R2 and are edited through
-   * the API. Absent means git (older manifests predate the field).
-   */
-  source?: "git" | "upload";
-  /**
-   * R2 key prefix that `files` are stored under. Absent means the versioned
-   * build directory `stashes/<name>/<buildId>`. Upload stashes use a stable,
-   * mutable prefix so a re-upload only rewrites the changed object.
-   */
-  base?: string;
 }
 
 export interface IndexEntry {
@@ -82,7 +68,6 @@ export interface IndexEntry {
   access: CompiledAccess;
   buildId: string;
   builtAt: string;
-  source: "git" | "upload";
 }
 
 export interface StateDocument {

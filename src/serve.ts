@@ -125,9 +125,9 @@ export async function serveStash(
     if (fallback) {
       return objectResponse(request, env, manifest, fallback, session, 404);
     }
-    // An upload stash with no entry page (several loose files, or not yet
-    // filled) gets a generated listing instead of a 404.
-    if ((manifest.source ?? "git") === "upload" && segments.length === 0) {
+    // A stash with no entry page (several loose files, or not yet filled)
+    // gets a generated listing instead of a 404.
+    if (segments.length === 0) {
       return renderStashListing(manifest, session);
     }
     const label = raw === "/" || raw === "" ? name : `${name}/${segments.join("/")}`;

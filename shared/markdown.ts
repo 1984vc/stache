@@ -93,7 +93,6 @@ export interface MarkdownPageInput {
   pages: DocPageLink[];
   currentPath: string;
   builtAt: string;
-  commit: string | null;
 }
 
 export function renderMarkdownPage(input: MarkdownPageInput): { html: string; toc: TocEntry[] } {
@@ -124,7 +123,6 @@ export function renderMarkdownPage(input: MarkdownPageInput): { html: string; to
       pages: input.pages,
       currentPath: input.currentPath,
       builtAt: input.builtAt,
-      commit: input.commit,
     }),
   };
 }

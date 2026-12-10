@@ -94,7 +94,6 @@ describe("worker markdown rendering", () => {
       pages: [],
       currentPath: "index.html",
       builtAt: "2026-01-01T00:00:00.000Z",
-      commit: null,
     });
     expect(html).toContain("<!doctype html>");
     expect(html).toContain('src="/s/notes/chart.png"');
@@ -114,7 +113,6 @@ describe("worker markdown rendering", () => {
       pages: [],
       currentPath: "index.html",
       builtAt: "2026-01-01T00:00:00.000Z",
-      commit: null,
     });
     expect(html).toContain('<div class="shell with-toc">');
     // Three explicit tracks: side, prose, toc.
@@ -130,7 +128,6 @@ describe("worker markdown rendering", () => {
       pages: [],
       currentPath: "index.html",
       builtAt: "2026-01-01T00:00:00.000Z",
-      commit: null,
     });
     expect(plain.html).toContain('<div class="shell">');
     expect(plain.html).not.toContain('<div class="shell with-toc">');
@@ -138,10 +135,10 @@ describe("worker markdown rendering", () => {
 
   it("escapes HTML unless it is enabled", () => {
     const off = createMarkdown({ stash: "x" });
-    expect(renderMarkdownPage({ md: off, source: "<b>hi</b>", stash: "x", siteTitle: "x", description: "", pageTitle: "x", pages: [], currentPath: "index.html", builtAt: "2026-01-01T00:00:00.000Z", commit: null }).html).not.toContain("<b>hi</b>");
+    expect(renderMarkdownPage({ md: off, source: "<b>hi</b>", stash: "x", siteTitle: "x", description: "", pageTitle: "x", pages: [], currentPath: "index.html", builtAt: "2026-01-01T00:00:00.000Z" }).html).not.toContain("<b>hi</b>");
 
     const on = createMarkdown({ stash: "x", allowHtml: true });
-    expect(renderMarkdownPage({ md: on, source: "<b>hi</b>", stash: "x", siteTitle: "x", description: "", pageTitle: "x", pages: [], currentPath: "index.html", builtAt: "2026-01-01T00:00:00.000Z", commit: null }).html).toContain("<b>hi</b>");
+    expect(renderMarkdownPage({ md: on, source: "<b>hi</b>", stash: "x", siteTitle: "x", description: "", pageTitle: "x", pages: [], currentPath: "index.html", builtAt: "2026-01-01T00:00:00.000Z" }).html).toContain("<b>hi</b>");
   });
 });
 

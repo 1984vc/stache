@@ -30,7 +30,7 @@ interface MetaRow {
  * entry directly so they appear immediately.
  *
  * Deleting a manifest from R2 removes the stash from the next scan; there is
- * no separate index to keep in sync and nothing lives in git.
+ * no separate index to keep in sync.
  */
 export class StashRegistry extends DurableObject<Env> {
   private scanning: Promise<void> | null = null;

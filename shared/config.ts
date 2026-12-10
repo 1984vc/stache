@@ -93,7 +93,7 @@ export function compileAccess(
 
 /**
  * Parse an access block from an API request body. Same rules as `stash.yaml`
- * so an upload and a git stash cannot drift apart.
+ * so every stash compiles its rules the same way.
  */
 export function compileAccessInput(raw: unknown, field = "access"): CompiledAccess | undefined {
   if (raw === undefined || raw === null) return undefined;

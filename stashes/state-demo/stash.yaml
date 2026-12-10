@@ -1,9 +1,0 @@
-title: Who do you know?
-description: A tiny stateful stash. Flip a switch and the state is stored in this stash's Durable Object.
-tags: [demo, state]
-access:
-  members: true
-state:
-  write:
-    members: true
-  maxBytes: 65536

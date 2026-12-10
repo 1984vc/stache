@@ -23,10 +23,6 @@ export function isStashManifest(value: unknown): value is StashManifest {
   );
 }
 
-export function stashSource(manifest: StashManifest): "git" | "upload" {
-  return manifest.source === "upload" ? "upload" : "git";
-}
-
 export function indexEntryFor(manifest: StashManifest): IndexEntry {
   return {
     name: manifest.name,
@@ -37,11 +33,10 @@ export function indexEntryFor(manifest: StashManifest): IndexEntry {
     access: manifest.access,
     buildId: manifest.buildId,
     builtAt: manifest.builtAt,
-    source: stashSource(manifest),
   };
 }
 
 /** R2 prefix that holds this manifest's files. */
 export function manifestBase(manifest: StashManifest): string {
-  return manifest.base ?? `stashes/${manifest.name}/${manifest.buildId}`;
+  return `stashes/${manifest.name}/files`;
 }

@@ -8,6 +8,6 @@ STACHE_BUCKET_NAME=1984-stache
 
 # Stash admins come from `ADMIN_EMAILS` in wrangler.jsonc, not from this file.
 
-# Optional: publish without --local from your machine.
-# CLOUDFLARE_ACCOUNT_ID=
-# CLOUDFLARE_API_TOKEN=
+# The CLI talks to the Worker, so it needs no Cloudflare credentials.
+# STACHE_URL=http://localhost:8787
+# STACHE_TOKEN=

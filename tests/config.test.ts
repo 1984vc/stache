@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileState, compileViewAccess, parseStashYaml } from "../build/config";
+import { compileState } from "../shared/config";
 
 describe("compileState", () => {
   it("defaults to enabled with no writers", () => {
@@ -30,17 +30,5 @@ describe("compileState", () => {
 
   it("removes write access when disabled", () => {
     expect(compileState({ enabled: false, write: true }).write).toBeNull();
-  });
-});
-
-describe("parseStashYaml", () => {
-  it("rejects an unknown kind", () => {
-    expect(() => parseStashYaml("kind: slides", "x")).toThrow(/kind/);
-  });
-
-  it("rejects a bad access pattern", () => {
-    expect(() =>
-      compileViewAccess(parseStashYaml("access:\n  emails: [not-an-email]\n", "x")),
-    ).toThrow(/emails/);
   });
 });

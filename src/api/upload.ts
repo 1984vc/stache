@@ -115,24 +115,11 @@ function normalizeContentType(header: string | null, path: string): string {
   return type;
 }
 
-function uploadBase(manifest: StashManifest): string {
-  return manifest.base ?? `stashes/${manifest.name}/files`;
-}
 
 function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Response | null {
   if (!auth.identity) return unauthorized();
   if (!isAdmin(env, auth.identity)) {
     return forbidden("Only stache admins can create, update or delete stashes.");
-  }
-  if ((manifest.source ?? "git") !== "upload") {
-    return json(
-      {
-        error: "not_editable",
-        message:
-          "This stash is built from git. Edit it under stashes/<name>/ and publish, or create a new upload stash.",
-      },
-      { status: 409 },
-    );
   }
   return null;
 }
@@ -154,7 +141,6 @@ function manifestIdentity(manifest: StashManifest): string {
 
 async function writeManifest(env: Env, manifest: StashManifest): Promise<void> {
   manifest.buildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
-  manifest.sourceHash = manifest.buildId;
   manifest.builtAt = new Date().toISOString();
   await env.STACHE_BUCKET.put(
     `stashes/${manifest.name}/latest.json`,
@@ -258,14 +244,9 @@ export async function handleCreateStash(
       kind: "file",
       entry: "",
       buildId: "",
-      sourceHash: "",
-      builderVersion: "upload",
       builtAt: new Date().toISOString(),
-      commit: null,
       tags: [],
       files: [],
-      source: "upload",
-      base: `stashes/${name}/files`,
       access,
       state: {
         enabled: true,
@@ -298,7 +279,7 @@ export async function handleCreateStash(
 /**
  * PUT /api/stashes/<name>/files/<path> — store one file and make it live.
  *
- * Markdown is rendered with the same template the publisher uses. HTML keeps
+ * Markdown is rendered with the shared doc template. HTML keeps
  * its inline scripts, with their hashes added to the stash CSP. Everything
  * else is served as-is (PDFs, images, zips).
  */
@@ -362,7 +343,6 @@ export async function handleUpload(
       pages: [],
       currentPath: "index.html",
       builtAt: manifest.builtAt,
-      commit: null,
     });
     const htmlBytes = new TextEncoder().encode(rendered.html);
 
@@ -397,7 +377,7 @@ export async function handleUpload(
     return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
   }
 
-  const base = uploadBase(manifest);
+  const base = `stashes/${manifest.name}/files`;
   for (const write of writes) {
     await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
@@ -449,7 +429,7 @@ export async function handleDeleteFile(
     return json({ error: "not_found", message: `No file “${path}”.` }, { status: 404 });
   }
 
-  await env.STACHE_BUCKET.delete(`${uploadBase(manifest)}/${path}`);
+  await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/${path}`);
 
   manifest.files = manifest.files.filter((file) => file.path !== path);
   manifest.entry = deriveEntry(manifest.files, manifest.entry);
@@ -537,7 +517,7 @@ export async function handleUpdateStash(
   });
 }
 
-/** DELETE /api/stashes/<name> — only for upload stashes. */
+/** DELETE /api/stashes/<name> — the stash and every object under it. */
 export async function handleDeleteStash(
   _request: Request,
   env: Env,
