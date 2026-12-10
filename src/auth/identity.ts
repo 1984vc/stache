@@ -1,6 +1,7 @@
 import type { Env } from "../env";
 import { getSession, parseCookies } from "./session";
 import { sha256Hex, verifyToken } from "./jwt";
+import { authMode } from "./google";
 import { requestOrigin } from "../http";
 import type { Identity } from "../../shared/types";
 import type { TokenSummary } from "../durable/tokens";
@@ -22,6 +23,10 @@ export async function authenticate(request: Request, env: Env): Promise<AuthCont
   if (header?.toLowerCase().startsWith("bearer ")) {
     const token = header.slice(7).trim();
     if (token.split(".").length === 3) {
+      // Raw broker JWTs are a broker-mode credential. Google id_tokens are
+      // audience-bound to the OAuth client and must not authenticate an API
+      // request, even if one is presented as a bearer token.
+      if (authMode(env) !== "broker") return { identity: null, via: null };
       const claims = await verifyToken(token, env, requestOrigin(request, env));
       if (claims) {
         return {
