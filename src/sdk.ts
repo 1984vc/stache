@@ -25,8 +25,51 @@ export const SDK_SOURCE = String.raw`(function () {
   }
   StacheError.prototype = Object.create(Error.prototype);
 
+  var bridgeCounter = 0;
+  var bridgePending = new Map();
+  var bridgeListening = false;
+
+  function ensureBridgeListener() {
+    if (bridgeListening) return;
+    bridgeListening = true;
+    window.addEventListener('message', function (event) {
+      if (event.source !== window.parent) return;
+      var msg = event.data;
+      if (!msg || msg.type !== 'stache:state:result') return;
+      var entry = bridgePending.get(msg.id);
+      if (!entry) return;
+      bridgePending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.ok) entry.resolve(msg.data);
+      else entry.reject(new StacheError(msg.status || 500, msg.data, msg.message));
+    });
+  }
+
+  function bridgeRequest(method, body, options) {
+    ensureBridgeListener();
+    return new Promise(function (resolve, reject) {
+      var id = 's_' + (++bridgeCounter) + '_' + Math.random().toString(36).slice(2, 8);
+      var timer = setTimeout(function () {
+        bridgePending.delete(id);
+        reject(new StacheError(504, null, 'Stache: timed out waiting for the host shell'));
+      }, 15000);
+      bridgePending.set(id, { resolve: resolve, reject: reject, timer: timer });
+      window.parent.postMessage({
+        type: 'stache:state',
+        id: id,
+        method: method,
+        body: body,
+        ifMatch: options.ifMatch !== undefined ? options.ifMatch : null,
+        suffix: options.suffix || '',
+      }, '*');
+    });
+  }
+
   async function request(method, body, options) {
     options = options || {};
+    if (window.parent && window.parent !== window) {
+      return bridgeRequest(method, body, options);
+    }
     var headers = { 'x-stache-csrf': '1', accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (options.ifMatch !== undefined && options.ifMatch !== null) {

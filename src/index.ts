@@ -1,7 +1,8 @@
-import type { Env } from "./env";
-import { json, redirect, requestOrigin, wantsMarkdown } from "./http";
+import { contentOrigin, isContentHost, type Env } from "./env";
+import { json, redirect, requestOrigin, wantsHtml, wantsMarkdown } from "./http";
 import { AGENT_GUIDE_PATHS, renderAgentGuide } from "./agent-guide";
 import { APP_JS } from "./pages/app-js";
+import { FRAME_JS, renderStashFrame } from "./pages/frame";
 import { renderHome } from "./pages/home";
 import { errorPage } from "./pages/error";
 import { renderTokens } from "./pages/tokens";
@@ -11,7 +12,17 @@ import {
   handleDevLogin,
   handleLogin,
   handleLogout,
+  sanitizeNext,
 } from "./auth/session";
+import {
+  OPEN_GRANT_TTL_SECONDS,
+  VIEW_COOKIE_TTL_SECONDS,
+  getSigningSecret,
+  readViewCookie,
+  serializeViewCookie,
+  signViewGrant,
+  verifyViewGrant,
+} from "./auth/view-grant";
 import { authenticate, createToken, listTokens, revokeToken } from "./auth/identity";
 import { loadIndex, loadManifest } from "./manifests";
 import { handleStashList, handleStashMeta } from "./api/stashes";
@@ -29,6 +40,7 @@ import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
 import { accessAllows } from "../shared/permissions";
 import type { TokenSummary } from "./durable/tokens";
+import type { Identity } from "../shared/types";
 
 export { StashState } from "./durable/state";
 export { TokenStore } from "./durable/tokens";
@@ -46,6 +58,10 @@ export default {
     const method = request.method.toUpperCase();
 
     try {
+      if (isContentHost(request, env)) {
+        return await handleContentHost(request, env, url, method);
+      }
+
       if (url.pathname === "/health") {
         return json({ ok: true, service: "stache", environment: env.ENVIRONMENT });
       }
@@ -61,6 +77,7 @@ export default {
       }
 
       if (url.pathname === "/assets/app.js") return new Response(APP_JS, { headers: SCRIPT_HEADERS });
+      if (url.pathname === "/assets/frame.js") return new Response(FRAME_JS, { headers: SCRIPT_HEADERS });
       if (url.pathname === "/sdk/v1.js") return new Response(SDK_SOURCE, { headers: SCRIPT_HEADERS });
 
       if (url.pathname === "/auth/login" && method === "GET") return handleLogin(request, env);
@@ -100,7 +117,10 @@ export default {
           return errorPage(400, "Bad path", "That stash name is not valid.", null);
         }
         const auth = await authenticate(request, env);
-        return serveStash(request, env, name, auth.identity);
+        if (shouldServeFrame(request, url, method)) {
+          return await handleStashFrame(request, env, url, name, auth.identity);
+        }
+        return serveStash(request, env, name, auth.identity, { frameAncestor: "'self'" });
       }
 
       if (url.pathname === "/" && (method === "GET" || method === "HEAD")) {
@@ -265,4 +285,162 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   return json({ error: "not_found" }, { status: 404 });
+}
+
+function shouldServeFrame(request: Request, url: URL, method: string): boolean {
+  if (method !== "GET") return false;
+  if (url.searchParams.get("raw") === "1") return false;
+  if (request.headers.has("authorization")) return false;
+  if (request.headers.get("sec-fetch-dest") === "iframe") return false;
+  return wantsHtml(request);
+}
+
+async function handleStashFrame(
+  request: Request,
+  env: Env,
+  url: URL,
+  name: string,
+  session: Identity | null,
+): Promise<Response> {
+  const manifest = await loadManifest(env, name);
+  if (!manifest) {
+    return errorPage(404, "No such stash", `There is no stash named “${name}”.`, session);
+  }
+
+  if (!accessAllows(manifest.access, session)) {
+    if (!session) {
+      return redirect(`/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`, {
+        status: 302,
+      });
+    }
+    return errorPage(
+      403,
+      "Not allowed",
+      `You are signed in as ${session.email}, but this stash does not grant you access.`,
+      session,
+    );
+  }
+
+  const publicOrigin = requestOrigin(request, env);
+  const canonicalUrl = `${publicOrigin}/s/${encodeURIComponent(name)}/`;
+  const externalContent = contentOrigin(env);
+
+  let iframeSrc: string;
+  let frameOrigin: string;
+  let directUrl: string;
+
+  if (externalContent) {
+    frameOrigin = externalContent;
+    directUrl = `${externalContent}${url.pathname}${url.search}`;
+    if (manifest.access.public || !session) {
+      iframeSrc = directUrl;
+    } else {
+      const secret = await getSigningSecret(env);
+      const token = await signViewGrant(
+        {
+          v: 1,
+          kind: "open",
+          stash: name,
+          identity: session,
+          exp: Math.floor(Date.now() / 1000) + OPEN_GRANT_TTL_SECONDS,
+        },
+        secret,
+      );
+      iframeSrc = `${externalContent}/_open?t=${encodeURIComponent(token)}&next=${encodeURIComponent(
+        url.pathname + url.search,
+      )}`;
+    }
+  } else {
+    frameOrigin = publicOrigin;
+    iframeSrc = `${url.pathname}${url.search}`;
+    const rawUrl = new URL(url.toString());
+    rawUrl.searchParams.set("raw", "1");
+    directUrl = `${rawUrl.pathname}${rawUrl.search}`;
+  }
+
+  return renderStashFrame({
+    manifest,
+    session,
+    admin: isAdmin(env, session),
+    iframeSrc,
+    frameOrigin,
+    directUrl,
+    canonicalUrl,
+  });
+}
+
+async function handleContentHost(
+  request: Request,
+  env: Env,
+  url: URL,
+  method: string,
+): Promise<Response> {
+  const shellOrigin = env.PUBLIC_ORIGIN?.replace(/\/+$/, "") || "";
+
+  if (url.pathname === "/health") {
+    return json({ ok: true, service: "stache-content", environment: env.ENVIRONMENT });
+  }
+
+  if (url.pathname === "/sdk/v1.js") {
+    return new Response(SDK_SOURCE, { headers: SCRIPT_HEADERS });
+  }
+
+  // Signed handoff from the shell: verifies the short-lived open grant, sets a
+  // stash-scoped HttpOnly cookie on /s/<name>/, and redirects to the content.
+  if (url.pathname === "/_open" && method === "GET") {
+    const token = url.searchParams.get("t") ?? "";
+    const next = sanitizeNext(url.searchParams.get("next"));
+    const secret = await getSigningSecret(env);
+    const grant = token ? await verifyViewGrant(token, secret, "open") : null;
+    if (!grant) {
+      return errorPage(403, "Expired link", "That preview link expired. Reload the page to open it again.", null);
+    }
+    const prefix = `/s/${encodeURIComponent(grant.stash)}/`;
+    const rawPrefix = `/s/${grant.stash}/`;
+    const target = next && (next.startsWith(prefix) || next.startsWith(rawPrefix)) ? next : prefix;
+    const viewToken = await signViewGrant(
+      {
+        v: 1,
+        kind: "view",
+        stash: grant.stash,
+        identity: grant.identity,
+        exp: Math.floor(Date.now() / 1000) + VIEW_COOKIE_TTL_SECONDS,
+      },
+      secret,
+    );
+    return redirect(target, {
+      status: 302,
+      headers: {
+        "set-cookie": serializeViewCookie(env, grant.stash, viewToken, VIEW_COOKIE_TTL_SECONDS),
+      },
+    });
+  }
+
+  if (url.pathname === "/" && shellOrigin) {
+    return redirect(`${shellOrigin}/`, { status: 302 });
+  }
+
+  if (url.pathname.startsWith("/s/")) {
+    const rest = url.pathname.slice(3);
+    const slash = rest.indexOf("/");
+    const rawName = slash === -1 ? rest : rest.slice(0, slash);
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+    if (slash === -1) {
+      return redirect(`/s/${rawName}/${url.search}`, { status: 308 });
+    }
+    let name: string;
+    try {
+      name = decodeURIComponent(rawName);
+    } catch {
+      return errorPage(400, "Bad path", "That stash name is not valid.", null);
+    }
+    const viewIdentity = await readViewCookie(request, env, name);
+    const identity = viewIdentity ?? (request.headers.has("authorization") ? (await authenticate(request, env)).identity : null);
+    return serveStash(request, env, name, identity, {
+      frameAncestor: shellOrigin || "'self'",
+      shellOrigin: shellOrigin || undefined,
+    });
+  }
+
+  return errorPage(404, "Not found", "That page does not exist.", null);
 }

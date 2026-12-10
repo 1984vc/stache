@@ -9,7 +9,11 @@ function size(bytes: number): string {
 }
 
 /** Shown for an upload stash that has files but no obvious entry page. */
-export function renderStashListing(manifest: StashManifest, session: Identity | null): Response {
+export function renderStashListing(
+  manifest: StashManifest,
+  session: Identity | null,
+  frameAncestor?: string,
+): Response {
   const rows = manifest.files
     .slice()
     .sort((a, b) => a.path.localeCompare(b.path))
@@ -35,7 +39,13 @@ ${manifest.description ? `<p class="lede">${escapeHtml(manifest.description)}</p
 </div>
 <p style="color:var(--muted);font-size:13px">Admins upload with <code>npm run stache -- push &lt;file&gt; --to ${escapeHtml(manifest.name)}</code>.</p>`;
 
-  return html(page({ title: `${manifest.title || manifest.name} · stache`, body, session }), {
-    headers: { "content-security-policy": PAGE_CSP },
-  });
+  const csp = frameAncestor
+    ? PAGE_CSP.replace("frame-ancestors 'none'", `frame-ancestors ${frameAncestor}`)
+    : PAGE_CSP;
+
+  return html(
+    page({ title: `${manifest.title || manifest.name} · stache`, body, session }),
+    { headers: { "content-security-policy": csp } },
+    { frameable: Boolean(frameAncestor) },
+  );
 }

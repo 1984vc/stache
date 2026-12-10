@@ -68,11 +68,22 @@ function isDocument(contentType: string): boolean {
   );
 }
 
+export interface ServeOptions {
+  /** Allowed CSP `frame-ancestors` value (defaults to `'none'`). */
+  frameAncestor?: string;
+  /**
+   * When serving on the content origin, unauthenticated HTML navigations to a
+   * private stash redirect back to this shell origin so the viewer gets framed.
+   */
+  shellOrigin?: string;
+}
+
 export async function serveStash(
   request: Request,
   env: Env,
   name: string,
   session: Identity | null,
+  options: ServeOptions = {},
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
   if (!manifest) {
@@ -82,6 +93,10 @@ export async function serveStash(
   if (!accessAllows(manifest.access, session)) {
     if (!session) {
       if (wantsHtml(request)) {
+        if (options.shellOrigin) {
+          const url = new URL(request.url);
+          return redirect(`${options.shellOrigin}${url.pathname}${url.search}`, { status: 302 });
+        }
         return redirect(loginUrl(request), { status: 302 });
       }
       return json(
@@ -123,18 +138,18 @@ export async function serveStash(
   if (!file) {
     const fallback = fileMap.get("404.html");
     if (fallback) {
-      return objectResponse(request, env, manifest, fallback, session, 404);
+      return objectResponse(request, env, manifest, fallback, session, 404, options);
     }
     // A stash with no entry page (several loose files, or not yet filled)
     // gets a generated listing instead of a 404.
     if (segments.length === 0) {
-      return renderStashListing(manifest, session);
+      return renderStashListing(manifest, session, options.frameAncestor);
     }
     const label = raw === "/" || raw === "" ? name : `${name}/${segments.join("/")}`;
     return errorPage(404, "Not found", `No file “${label}” in this stash.`, session);
   }
 
-  return objectResponse(request, env, manifest, file, session, 200);
+  return objectResponse(request, env, manifest, file, session, 200, options);
 }
 
 async function objectResponse(
@@ -144,6 +159,7 @@ async function objectResponse(
   file: StashFile,
   session: Identity | null,
   status: number,
+  options: ServeOptions = {},
 ): Promise<Response> {
   const key = `${manifestBase(manifest)}/${file.path}`;
   const contentType = contentTypeFor(file);
@@ -169,7 +185,7 @@ async function objectResponse(
   });
 
   if (document) {
-    const csp = cspFor(manifest);
+    const csp = cspFor(manifest, options.frameAncestor);
     if (csp) headers.set("content-security-policy", csp);
   }
 

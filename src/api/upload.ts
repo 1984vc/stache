@@ -1,6 +1,7 @@
 import type { Env } from "../env";
 import type { AuthContext } from "../auth/identity";
-import { json } from "../http";
+import { isSameOrigin, json } from "../http";
+import { describeAccess } from "../../shared/permissions";
 import { invalidateManifest, loadManifest } from "../manifests";
 import { registryStub } from "../clients";
 import { isAdmin } from "../admin";
@@ -455,6 +456,11 @@ export async function handleUpdateStash(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  if (auth.via === "cookie" || auth.via === "dev") {
+    if (!isSameOrigin(request, env) || request.headers.get("x-stache-csrf") !== "1") {
+      return forbidden("Cross-origin or missing CSRF header on cookie update.");
+    }
+  }
 
   let body: Record<string, unknown>;
   try {
@@ -512,6 +518,7 @@ export async function handleUpdateStash(
     description: manifest.description,
     tags: manifest.tags,
     access: manifest.access,
+    accessSummary: describeAccess(manifest.access),
     state: manifest.state,
     url: stashUrl(manifest.name),
   });

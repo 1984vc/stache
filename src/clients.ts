@@ -43,6 +43,7 @@ export interface TokenStub {
     roles: Record<string, boolean>;
   }): Promise<DeviceApproval>;
   pollDevice(deviceCode: string): Promise<DevicePoll>;
+  signingSecret(): Promise<string>;
 }
 
 export interface RegistryStub {

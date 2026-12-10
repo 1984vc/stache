@@ -1,0 +1,339 @@
+import { escapeHtml, html } from "../http";
+import { describeAccess } from "../../shared/permissions";
+import type { Identity, StashManifest } from "../../shared/types";
+
+export interface FrameOptions {
+  manifest: StashManifest;
+  session: Identity | null;
+  admin: boolean;
+  iframeSrc: string;
+  frameOrigin: string;
+  directUrl: string;
+  canonicalUrl: string;
+}
+
+const FRAME_STYLE = `
+:root{
+  color-scheme:dark;
+  --bg:#08080b; --panel:#101015; --panel-2:#16161f; --line:#26262f;
+  --text:#ececf1; --muted:#9a9aa8; --accent:#7c7bf7; --accent-soft:rgba(124,123,247,.16);
+  --ok:#4ade80; --warn:#fbbf24; --err:#f08a8a;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--sans);-webkit-font-smoothing:antialiased;overflow:hidden}
+body{display:flex;flex-direction:column}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;height:46px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto}
+.left,.right{display:flex;align-items:center;gap:10px;min-width:0}
+.brand{display:inline-flex;align-items:center;gap:7px;color:var(--muted);text-decoration:none;font-size:13px;font-weight:600;white-space:nowrap}
+.brand:hover{color:var(--text)}
+.dot{width:8px;height:8px;border-radius:2.5px;background:var(--accent)}
+.sep{color:#3c3c48;user-select:none}
+.title{font-size:13.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34vw}
+.badge{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 9px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.badge.public{color:var(--ok);border-color:#1d3b2a}
+.badge.private{color:var(--warn);border-color:#3d3320}
+.btn{display:inline-flex;align-items:center;gap:6px;background:transparent;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:5px 10px;font:inherit;font-size:12.5px;font-weight:500;text-decoration:none;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:#3c3c4c;background:var(--panel-2)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{filter:brightness(1.08);background:var(--accent)}
+iframe.stage{flex:1 1 auto;width:100%;height:100%;border:0;background:#fff}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:0;width:min(460px,calc(100vw - 32px));box-shadow:0 24px 64px rgba(0,0,0,.6)}
+dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--line)}
+.modal-head h2{margin:0;font-size:15px;font-weight:600}
+.modal-body{padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.modal-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 20px;border-top:1px solid var(--line)}
+.check{display:flex;align-items:flex-start;gap:10px;cursor:pointer;font-size:13.5px}
+.check input{margin-top:3px;accent-color:var(--accent)}
+.check span{color:var(--muted);display:block;font-size:12px;margin-top:2px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+.field input[type=text],.field textarea{width:100%;background:#0b0b10;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:12.5px;outline:none}
+.field input[type=text]:focus,.field textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.field textarea{min-height:66px;resize:vertical}
+.status{font-size:12.5px;color:var(--muted);min-height:18px}
+.status.err{color:var(--err)}
+.status.ok{color:var(--ok)}
+@media (max-width:640px){.title{max-width:140px}.badge{display:none}}
+`;
+
+export function renderStashFrame(options: FrameOptions): Response {
+  const { manifest, admin, iframeSrc, frameOrigin, directUrl, canonicalUrl } = options;
+  const summary = describeAccess(manifest.access);
+  const visibilityClass = manifest.access.public ? "public" : "private";
+  const title = manifest.title || manifest.name;
+
+  const sharingButton = admin
+    ? `<button class="btn" type="button" data-open-share>Sharing</button>`
+    : "";
+
+  const sharingDialog = admin
+    ? `<dialog id="share-dialog">
+  <form method="dialog" id="share-form">
+    <div class="modal-head">
+      <h2>Sharing · ${escapeHtml(title)}</h2>
+      <button class="btn" type="button" data-close-share>Close</button>
+    </div>
+    <div class="modal-body">
+      <label class="check">
+        <input type="checkbox" name="public">
+        <div><strong>Public</strong><span>Anyone with the link can view without signing in.</span></div>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="members">
+        <div><strong>Any signed-in member</strong><span>Anyone who can sign in via auth.1984.vc.</span></div>
+      </label>
+      <div class="field">
+        <label for="share-emails">Allowed emails (one per line or comma-separated; globs like *@1984.vc work)</label>
+        <textarea id="share-emails" name="emails" placeholder="*@1984.vc"></textarea>
+      </div>
+      <div class="field">
+        <label for="share-roles">Allowed roles (comma-separated, e.g. isAdmin, isLp)</label>
+        <input id="share-roles" type="text" name="roles" placeholder="isAdmin">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="status" id="share-status"></span>
+      <div style="display:flex;gap:8px">
+        <button class="btn" type="button" data-close-share>Cancel</button>
+        <button class="btn primary" type="submit">Save</button>
+      </div>
+    </div>
+  </form>
+</dialog>`
+    : "";
+
+  const csp = [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "script-src 'self'",
+    "connect-src 'self'",
+    `frame-src 'self' ${frameOrigin}`,
+    "form-action 'self'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+  const accessJson = JSON.stringify(manifest.access);
+  const body = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>${escapeHtml(title)} · stache</title>
+<style>${FRAME_STYLE}</style>
+<script src="/assets/frame.js" defer></script>
+</head>
+<body
+  data-stash="${escapeHtml(manifest.name)}"
+  data-frame-origin="${escapeHtml(frameOrigin)}"
+  data-access="${escapeHtml(accessJson)}"
+>
+<header class="bar">
+  <div class="left">
+    <a class="brand" href="/"><span class="dot"></span>stache</a>
+    <span class="sep">/</span>
+    <span class="title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+    <span class="badge ${visibilityClass}" id="access-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
+  </div>
+  <div class="right">
+    <button class="btn" type="button" data-copy-link="${escapeHtml(canonicalUrl)}">Copy link</button>
+    ${sharingButton}
+    <a class="btn" href="${escapeHtml(directUrl)}" target="_blank" rel="noopener">Open ↗</a>
+  </div>
+</header>
+<iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
+${sharingDialog}
+</body>
+</html>`;
+
+  return html(body, { headers: { "content-security-policy": csp } });
+}
+
+/**
+ * Client script for the framed stash shell (/assets/frame.js):
+ *  - Bridges `Stache.*` state calls from the iframe over `postMessage`, pinning
+ *    the stash name to this shell so the framed document can only touch its own
+ *    state.
+ *  - Wires the Copy link button and the admin Sharing modal.
+ */
+export const FRAME_JS = String.raw`(() => {
+  const root = document.body;
+  const stashName = root.dataset.stash || "";
+  const frameOrigin = root.dataset.frameOrigin || window.location.origin;
+  const iframe = document.getElementById("stash-frame");
+
+  // 1. Copy link
+  const copyBtn = document.querySelector("[data-copy-link]");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", () => {
+      const value = copyBtn.getAttribute("data-copy-link") || window.location.href;
+      navigator.clipboard?.writeText(value).then(
+        () => {
+          const prev = copyBtn.textContent;
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = prev; }, 1500);
+        },
+        () => {},
+      );
+    });
+  }
+
+  // 2. postMessage state bridge (Claude Artifacts pattern)
+  const ALLOWED_METHODS = new Set(["GET", "PUT", "PATCH", "DELETE"]);
+  function safeSuffix(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    if (/^\/audit(\?limit=\d{1,3})?$/.test(raw)) return raw;
+    return null;
+  }
+
+  window.addEventListener("message", async (event) => {
+    if (!iframe || event.source !== iframe.contentWindow) return;
+    if (event.origin !== frameOrigin) return;
+    const msg = event.data;
+    if (!msg || msg.type !== "stache:state" || typeof msg.id !== "string") return;
+
+    const reply = (payload) => {
+      try {
+        iframe.contentWindow.postMessage({ type: "stache:state:result", id: msg.id, ...payload }, frameOrigin);
+      } catch (_) {}
+    };
+
+    const method = String(msg.method || "GET").toUpperCase();
+    if (!ALLOWED_METHODS.has(method)) {
+      reply({ ok: false, status: 405, data: null, message: "Method not allowed" });
+      return;
+    }
+    const suffix = safeSuffix(msg.suffix);
+    if (suffix === null) {
+      reply({ ok: false, status: 400, data: null, message: "Invalid state suffix" });
+      return;
+    }
+
+    const headers = { "x-stache-csrf": "1", accept: "application/json" };
+    if (msg.body !== undefined) headers["content-type"] = "application/json";
+    if (msg.ifMatch !== undefined && msg.ifMatch !== null) {
+      headers["if-match"] = '"v' + msg.ifMatch + '"';
+    }
+
+    try {
+      const res = await fetch("/api/stashes/" + encodeURIComponent(stashName) + "/state" + suffix, {
+        method,
+        credentials: "same-origin",
+        headers,
+        body: msg.body === undefined ? undefined : JSON.stringify(msg.body),
+      });
+      const text = await res.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = null; }
+      }
+      reply({
+        ok: res.ok,
+        status: res.status,
+        data,
+        message: (data && data.message) || undefined,
+      });
+    } catch (_) {
+      reply({ ok: false, status: 502, data: null, message: "Network error" });
+    }
+  });
+
+  // 3. Admin sharing modal
+  const dialog = document.getElementById("share-dialog");
+  const openBtn = document.querySelector("[data-open-share]");
+  const form = document.getElementById("share-form");
+  const statusEl = document.getElementById("share-status");
+  const badge = document.getElementById("access-badge");
+  if (!dialog || !openBtn || !form) return;
+
+  let currentAccess = { public: false, members: true, emails: [], roles: [] };
+  try {
+    currentAccess = JSON.parse(root.dataset.access || "{}");
+  } catch (_) {}
+
+  function populate() {
+    form.elements.public.checked = Boolean(currentAccess.public);
+    form.elements.members.checked = Boolean(currentAccess.members);
+    form.elements.emails.value = (currentAccess.emails || []).join("\n");
+    form.elements.roles.value = (currentAccess.roles || []).join(", ");
+    if (statusEl) {
+      statusEl.textContent = "";
+      statusEl.className = "status";
+    }
+  }
+
+  openBtn.addEventListener("click", () => {
+    populate();
+    dialog.showModal();
+  });
+
+  for (const closeBtn of dialog.querySelectorAll("[data-close-share]")) {
+    closeBtn.addEventListener("click", () => dialog.close());
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const emails = form.elements.emails.value
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const roles = form.elements.roles.value
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const nextAccess = {
+      public: form.elements.public.checked,
+      members: form.elements.members.checked,
+      emails,
+      roles,
+    };
+
+    if (statusEl) {
+      statusEl.textContent = "Saving…";
+      statusEl.className = "status";
+    }
+
+    try {
+      const res = await fetch("/api/stashes/" + encodeURIComponent(stashName), {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: {
+          "content-type": "application/json",
+          "x-stache-csrf": "1",
+        },
+        body: JSON.stringify({ access: nextAccess }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (statusEl) {
+          statusEl.textContent = data.message || ("Save failed (" + res.status + ")");
+          statusEl.className = "status err";
+        }
+        return;
+      }
+      currentAccess = data.access || nextAccess;
+      root.dataset.access = JSON.stringify(currentAccess);
+      if (badge) {
+        const label = data.accessSummary || (currentAccess.public ? "public" : "private");
+        badge.textContent = label;
+        badge.title = label;
+        badge.className = "badge " + (currentAccess.public ? "public" : "private");
+      }
+      if (statusEl) {
+        statusEl.textContent = "Saved";
+        statusEl.className = "status ok";
+      }
+      setTimeout(() => dialog.close(), 350);
+    } catch (_) {
+      if (statusEl) {
+        statusEl.textContent = "Network error while saving.";
+        statusEl.className = "status err";
+      }
+    }
+  });
+})();
+`;

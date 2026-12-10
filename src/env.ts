@@ -14,6 +14,14 @@ export interface Env {
   AUTH_ISSUER: string;
   /** Production origin, used for `redirect_uri` and CSP reporting. */
   PUBLIC_ORIGIN?: string;
+  /**
+   * Optional separate origin for serving stash content inside the shell's
+   * iframe (e.g. `https://staches.1984.vc`). When unset, content is framed
+   * from the main origin.
+   */
+  CONTENT_ORIGIN?: string;
+  /** Optional HMAC secret for stash view grants; auto-generated in TokenStore if unset. */
+  EMBED_SECRET?: string;
 
   ENVIRONMENT: string;
   /** When "1" and ENVIRONMENT=development, /dev/login is available. */
@@ -31,4 +39,19 @@ export interface Env {
 
 export function isDevelopment(env: Env): boolean {
   return env.ENVIRONMENT === "development";
+}
+
+export function contentOrigin(env: { CONTENT_ORIGIN?: string }): string | null {
+  const raw = env.CONTENT_ORIGIN?.trim().replace(/\/+$/, "");
+  return raw || null;
+}
+
+export function isContentHost(request: Request, env: { CONTENT_ORIGIN?: string }): boolean {
+  const origin = contentOrigin(env);
+  if (!origin) return false;
+  try {
+    return new URL(request.url).host === new URL(origin).host;
+  } catch {
+    return false;
+  }
 }

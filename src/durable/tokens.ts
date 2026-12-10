@@ -163,7 +163,28 @@ export class TokenStore extends DurableObject<Env> {
         );
       `);
       sql.exec("CREATE INDEX IF NOT EXISTS devices_user_code ON devices(user_code);");
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
     });
+  }
+
+  /**
+   * Return the HMAC signing key for short-lived stash view grants, generating
+   * and persisting one on first use so no manual secret provisioning is needed.
+   */
+  signingSecret(): string {
+    const sql = this.ctx.storage.sql;
+    const row = sql
+      .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'view_grant_key'")
+      .toArray()[0];
+    if (row?.value) return row.value;
+    const generated = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    sql.exec("INSERT INTO meta (key, value) VALUES ('view_grant_key', ?)", generated);
+    return generated;
   }
 
   create(input: {

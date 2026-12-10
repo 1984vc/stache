@@ -15,11 +15,14 @@ export function json(value: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(value, null, 2) + "\n", { ...init, headers });
 }
 
-export function html(body: string, init: ResponseInit = {}): Response {
+export function html(body: string, init: ResponseInit = {}, options: { frameable?: boolean } = {}): Response {
   const headers = new Headers(init.headers);
   headers.set("content-type", "text/html; charset=utf-8");
   if (!headers.has("cache-control")) headers.set("cache-control", NO_STORE);
-  for (const [key, value] of Object.entries(HTML_SECURITY_HEADERS)) headers.set(key, value);
+  for (const [key, value] of Object.entries(HTML_SECURITY_HEADERS)) {
+    if (options.frameable && key === "x-frame-options") continue;
+    headers.set(key, value);
+  }
   return new Response(body, { ...init, headers });
 }
 

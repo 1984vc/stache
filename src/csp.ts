@@ -9,7 +9,7 @@ import type { StashManifest } from "../shared/types";
  * outside host. Inline scripts are allowed only by hash, computed at build
  * time, so a hand-written artifact still works without `unsafe-inline`.
  */
-export function cspFor(manifest: StashManifest): string | null {
+export function cspFor(manifest: StashManifest, frameAncestor?: string): string | null {
   const { mode, scriptHashes, connect, images } = manifest.csp;
   if (mode === "off") return null;
 
@@ -34,6 +34,6 @@ export function cspFor(manifest: StashManifest): string | null {
     "manifest-src 'self'",
     "base-uri 'none'",
     "form-action 'self'",
-    "frame-ancestors 'none'",
+    `frame-ancestors ${frameAncestor || "'none'"}`,
   ].join("; ");
 }
