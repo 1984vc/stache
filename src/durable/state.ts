@@ -482,11 +482,15 @@ export class StashState extends DurableObject<Env> {
   private async readSource(
     stash: string,
     path: string,
-  ): Promise<{ body: string; frontmatter: string }> {
+  ): Promise<{ found: boolean; body: string; frontmatter: string }> {
     const object = await this.env.STACHE_BUCKET.get(`stashes/${stash}/files/${path}`);
-    if (!object) return { body: "", frontmatter: "" };
+    if (!object) return { found: false, body: "", frontmatter: "" };
     const source = await object.text();
-    return { body: splitSimpleFrontMatter(source).content, frontmatter: frontMatterBlock(source) };
+    return {
+      found: true,
+      body: splitSimpleFrontMatter(source).content,
+      frontmatter: frontMatterBlock(source),
+    };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -525,8 +529,20 @@ export class StashState extends DurableObject<Env> {
     let frontmatter = row.frontmatter;
     if (canSeed) {
       const source = await this.readSource(stash, path);
-      markdown = source.body;
       frontmatter = source.frontmatter;
+      if (source.found) {
+        markdown = source.body;
+      } else {
+        // Never seed an empty document over a missing object: that would look
+        // like "the editor opened a blank doc" and would overwrite the source
+        // on the first save.
+        server.send(
+          JSON.stringify({
+            type: "error",
+            message: "Could not read the markdown source from R2, so nothing was loaded.",
+          } satisfies ServerControl),
+        );
+      }
     }
 
     const hello: ServerControl = {
@@ -660,6 +676,15 @@ export class StashState extends DurableObject<Env> {
     if (update.byteLength === 0) return;
 
     const source = await this.readSource(row.stash, row.source_path);
+    if (!source.found) {
+      socket.send(
+        JSON.stringify({
+          type: "error",
+          message: "Could not read the markdown source from R2, so nothing was loaded.",
+        } satisfies ServerControl),
+      );
+      return;
+    }
     this.ctx.storage.sql.exec(
       "UPDATE collab SET state = ?, frontmatter = ?, updated_at = ? WHERE id = 1",
       update,

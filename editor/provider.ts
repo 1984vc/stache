@@ -86,6 +86,7 @@ export class StacheCollabProvider {
     // rewriting its own R2 object.
     if (origin === this) return;
     if (!this.canSendUpdates) return;
+    this.hasLocalEdits = true;
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(encodeUpdate(update));
     }
@@ -109,16 +110,26 @@ export class StacheCollabProvider {
 
   private connect(): void {
     if (this.closed) return;
-    const scheme = this.options.url.startsWith("wss:") || this.options.url.startsWith("https:")
-      ? "wss"
-      : "ws";
-    const target = `${scheme}://${new URL(this.options.url, window.location.href).host}${
-      new URL(this.options.url, window.location.href).pathname
-    }`;
+
+    // A page served over https cannot open a plain ws:// socket: the browser
+    // blocks it as mixed content, the socket never opens, and the editor sits
+    // empty at "Reconnecting". Always follow the page's own security.
+    let target: URL;
+    try {
+      target = new URL(this.options.url, window.location.href);
+    } catch {
+      this.options.onStatus?.("error", "That collaboration URL is not valid.");
+      return;
+    }
+    const pageIsSecure = window.location.protocol === "https:";
+    const wantsSecure =
+      pageIsSecure || target.protocol === "https:" || target.protocol === "wss:";
+    target.protocol = wantsSecure ? "wss:" : "ws:";
+
     this.options.onStatus?.("connecting");
     let socket: WebSocket;
     try {
-      socket = new WebSocket(target);
+      socket = new WebSocket(target.toString());
     } catch {
       this.scheduleReconnect();
       return;
@@ -197,6 +208,7 @@ export class StacheCollabProvider {
 
   private syncedOnce = false;
   private seedSent = false;
+  private hasLocalEdits = false;
 
   private receiveControl(raw: string): void {
     let msg: ServerControl;
@@ -258,6 +270,9 @@ export class StacheCollabProvider {
    * tabs editing the same document do not fight over the draft row.
    */
   queueSnapshot(markdown: string): void {
+    // `editor.onUpdate` also fires for remote and seed-time renders; only
+    // snapshots triggered by this client's own edits are worth writing.
+    if (!this.hasLocalEdits) return;
     const digest = digestOf(markdown);
     if (digest === this.lastSentDigest) return;
     this.lastSentDigest = digest;
