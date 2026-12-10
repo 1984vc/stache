@@ -55,9 +55,6 @@ html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);line-height:1.65;-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline;text-underline-offset:3px}
-.top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 28px;border-bottom:1px solid var(--line);font-size:12.5px;color:var(--muted)}
-.top .back{color:var(--muted);font-weight:500}
-.top .crumb{font-family:var(--mono);font-size:11.5px;opacity:.75}
 .shell{display:grid;grid-template-columns:220px minmax(0,1fr);gap:52px;max-width:1180px;margin:0 auto;padding:36px 28px 96px}
 .side{position:sticky;top:28px;align-self:start;max-height:calc(100vh - 56px);overflow:auto}
 .site{font-weight:650;letter-spacing:-.02em;font-size:14px;line-height:1.35;margin-bottom:4px}
@@ -121,12 +118,11 @@ main{min-width:0}
   .shell{grid-template-columns:1fr;gap:0;padding:24px 20px 72px}
   .side{display:none}
   .mobile-nav{display:block}
-  .top{padding:12px 20px}
   .prose h1{font-size:1.7rem}
 }
 @media print{
   :root{--bg:#fff;--text:#000;--muted:#444;--line:#ccc}
-  .top,.side,.toc,.mobile-nav{display:none!important}
+  .side,.toc,.mobile-nav{display:none!important}
   .shell{display:block;max-width:none;padding:0}
   .prose{max-width:none}
   a{color:#000;text-decoration:underline}
@@ -180,10 +176,6 @@ export function renderDocHtml(options: DocRenderOptions): string {
 <style>${CSS}</style>
 </head>
 <body>
-<div class="top">
-  <a class="back" href="/">← all stashes</a>
-  <span class="crumb">/s/${escapeHtml(stash)}/</span>
-</div>
 <div class="shell${toc.length ? " with-toc" : ""}">
   <aside class="side">
     <div class="site"><a href="${escapeHtml(pageHref(stash, "index.html"))}">${escapeHtml(siteTitle)}</a></div>
