@@ -233,5 +233,23 @@ async function objectResponse(
     }
   }
 
+  if (html && responseStatus !== 206 && typeof HTMLRewriter !== "undefined") {
+    // Rewriting attributes changes byte length; let Workers stream chunked.
+    headers.delete("content-length");
+    return new HTMLRewriter()
+      .on("a[href]", {
+        element(el) {
+          const href = el.getAttribute("href");
+          if (!href || !/^https?:\/\//i.test(href)) return;
+          if (!el.getAttribute("target")) el.setAttribute("target", "_blank");
+          const rel = el.getAttribute("rel") ?? "";
+          const tokens = new Set(rel.split(/\s+/).filter(Boolean));
+          tokens.add("noopener");
+          tokens.add("noreferrer");
+          el.setAttribute("rel", [...tokens].join(" "));
+        },
+      })
+      .transform(new Response(object.body, { status: responseStatus, headers }));
+  }
   return new Response(object.body, { status: responseStatus, headers });
 }
