@@ -2,6 +2,14 @@ import { isDevelopment, type Env } from "../env";
 import { redirect, requestOrigin } from "../http";
 import { errorPage } from "../pages/error";
 import { b64urlDecode, b64urlEncode, sha256Bytes, verifyToken } from "./jwt";
+import {
+  authMode,
+  exchangeGoogleCode,
+  googleAuthorizeUrl,
+  googleConfigured,
+  googleIdentity,
+  verifyGoogleIdToken,
+} from "./google";
 import type { Identity } from "../../shared/types";
 
 const FLOW_MAX_AGE = 600;
@@ -76,6 +84,13 @@ export async function getSession(request: Request, env: Env): Promise<Identity |
     if (dev) return dev;
   }
 
+  if (authMode(env) === "google") {
+    const claims = await verifyGoogleIdToken(token, env);
+    if (!claims) return null;
+    const result = googleIdentity(claims, env);
+    return "identity" in result ? result.identity : null;
+  }
+
   const claims = await verifyToken(token, env, requestOrigin(request, env));
   if (!claims) return null;
   return {
@@ -105,6 +120,18 @@ function randomToken(): string {
   return b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
 }
 
+function encodeFlow(flow: Flow): string {
+  return b64urlEncode(new TextEncoder().encode(JSON.stringify(flow)));
+}
+
+interface Flow {
+  mode: "google" | "broker" | "dev";
+  verifier: string;
+  state: string;
+  next: string;
+  nonce?: string;
+}
+
 export function handleLogin(request: Request, env: Env): Response | Promise<Response> {
   const url = new URL(request.url);
   const next = sanitizeNext(url.searchParams.get("next")) ?? "/";
@@ -113,10 +140,46 @@ export function handleLogin(request: Request, env: Env): Response | Promise<Resp
     return redirect(`/dev/login?next=${encodeURIComponent(next)}`);
   }
 
+  if (authMode(env) === "google") {
+    if (!googleConfigured(env)) {
+      return errorPage(
+        500,
+        "Google sign-in is not configured",
+        "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on this Worker, or switch AUTH_MODE.",
+        null,
+      );
+    }
+    return startGoogleFlow(env, request, next);
+  }
+
   return startBrokerFlow(env, request, next);
 }
 
+async function startGoogleFlow(env: Env, request: Request, next: string): Promise<Response> {
+  const verifier = randomToken();
+  const state = randomToken();
+  const nonce = randomToken();
+  const challenge = await challengeFor(verifier);
+  const redirectUri = `${requestOrigin(request, env)}/auth/callback`;
+
+  const authorize = googleAuthorizeUrl(env, { redirectUri, state, challenge, nonce });
+  const flow: Flow = { mode: "google", verifier, state, next, nonce };
+  const cookie = serializeCookie(env, flowCookieName(env), encodeFlow(flow), {
+    maxAge: FLOW_MAX_AGE,
+  });
+  return redirect(authorize, { headers: { "set-cookie": cookie } });
+}
+
 async function startBrokerFlow(env: Env, request: Request, next: string): Promise<Response> {
+  if (!env.AUTH_URL) {
+    return errorPage(
+      500,
+      "Sign-in is not configured",
+      "Set AUTH_URL and AUTH_ISSUER for broker mode, or configure Google OAuth.",
+      null,
+    );
+  }
+
   const verifier = randomToken();
   const state = randomToken();
   const challenge = await challengeFor(verifier);
@@ -129,11 +192,36 @@ async function startBrokerFlow(env: Env, request: Request, next: string): Promis
   authorize.searchParams.set("code_challenge", challenge);
   authorize.searchParams.set("code_challenge_method", "S256");
 
-  const flow = b64urlEncode(
-    new TextEncoder().encode(JSON.stringify({ verifier, state, next })),
-  );
-  const cookie = serializeCookie(env, flowCookieName(env), flow, { maxAge: FLOW_MAX_AGE });
+  const flow: Flow = { mode: "broker", verifier, state, next };
+  const cookie = serializeCookie(env, flowCookieName(env), encodeFlow(flow), {
+    maxAge: FLOW_MAX_AGE,
+  });
   return redirect(authorize.toString(), { headers: { "set-cookie": cookie } });
+}
+
+function readFlow(request: Request, env: Env): { flow: Flow } | { response: Response } {
+  const cookie = parseCookies(request.headers.get("cookie")).get(flowCookieName(env));
+  if (!cookie) {
+    return {
+      response: errorPage(
+        400,
+        "Sign-in expired",
+        "The sign-in flow cookie is missing. Start again from the page you wanted.",
+        null,
+      ),
+    };
+  }
+  try {
+    const flow = JSON.parse(new TextDecoder().decode(b64urlDecode(cookie))) as Flow;
+    if (!flow.verifier || !flow.state) throw new Error("incomplete flow");
+    // A flow started in one auth mode must not be replayed in another.
+    if (flow.mode !== authMode(env) && flow.mode !== "dev") throw new Error("wrong mode");
+    return { flow };
+  } catch {
+    return {
+      response: errorPage(400, "Sign-in failed", "The sign-in flow cookie is malformed.", null),
+    };
+  }
 }
 
 export async function handleCallback(request: Request, env: Env): Promise<Response> {
@@ -142,22 +230,14 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
     return errorPage(
       401,
       "Sign-in failed",
-      url.searchParams.get("error_description") || url.searchParams.get("error") || "The broker returned an error.",
+      url.searchParams.get("error_description") || url.searchParams.get("error") || "The provider returned an error.",
       null,
     );
   }
 
-  const cookie = parseCookies(request.headers.get("cookie")).get(flowCookieName(env));
-  if (!cookie) {
-    return errorPage(400, "Sign-in expired", "The sign-in flow cookie is missing. Start again from the page you wanted.", null);
-  }
-
-  let flow: { verifier: string; state: string; next?: string };
-  try {
-    flow = JSON.parse(new TextDecoder().decode(b64urlDecode(cookie))) as typeof flow;
-  } catch {
-    return errorPage(400, "Sign-in failed", "The sign-in flow cookie is malformed.", null);
-  }
+  const read = readFlow(request, env);
+  if ("response" in read) return read.response;
+  const { flow } = read;
 
   const state = url.searchParams.get("state");
   const code = url.searchParams.get("code");
@@ -165,7 +245,59 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
     return errorPage(400, "Sign-in failed", "The OAuth state did not match.", null);
   }
   if (!code) {
-    return errorPage(400, "Sign-in failed", "The broker did not return a code.", null);
+    return errorPage(400, "Sign-in failed", "The provider did not return a code.", null);
+  }
+
+  if (flow.mode === "google") return finishGoogleFlow(env, request, code, flow);
+  return finishBrokerFlow(env, request, code, flow);
+}
+
+async function finishGoogleFlow(
+  env: Env,
+  request: Request,
+  code: string,
+  flow: Flow,
+): Promise<Response> {
+  const redirectUri = `${requestOrigin(request, env)}/auth/callback`;
+  const exchanged = await exchangeGoogleCode(env, {
+    code,
+    verifier: flow.verifier,
+    redirectUri,
+  });
+  if ("error" in exchanged) return errorPage(401, "Sign-in failed", exchanged.error, null);
+
+  const claims = await verifyGoogleIdToken(exchanged.idToken, env);
+  if (!claims) {
+    return errorPage(401, "Sign-in failed", "Google's identity token did not verify.", null);
+  }
+
+  const result = googleIdentity(claims, env, { expectedNonce: flow.nonce });
+  if ("error" in result) {
+    return errorPage(403, "Sign-in refused", result.error, null);
+  }
+
+  const maxAge = Math.max(
+    60,
+    Math.min(exchanged.expiresIn, claims.exp - Math.floor(Date.now() / 1000)),
+  );
+  const next = sanitizeNext(flow.next) ?? "/";
+  const headers = new Headers({ location: next, "cache-control": "no-store" });
+  headers.append(
+    "set-cookie",
+    serializeCookie(env, sessionCookieName(env), exchanged.idToken, { maxAge }),
+  );
+  headers.append("set-cookie", clearCookie(env, flowCookieName(env)));
+  return new Response(null, { status: 302, headers });
+}
+
+async function finishBrokerFlow(
+  env: Env,
+  request: Request,
+  code: string,
+  flow: Flow,
+): Promise<Response> {
+  if (!env.AUTH_URL) {
+    return errorPage(500, "Sign-in failed", "The auth broker is not configured.", null);
   }
 
   const redirectUri = `${requestOrigin(request, env)}/auth/callback`;
@@ -226,7 +358,7 @@ export function handleDevLogin(request: Request, env: Env): Response {
     return errorPage(404, "Not found", "Development sign-in is not enabled.", null);
   }
   const url = new URL(request.url);
-  const email = (url.searchParams.get("email") || "dev@1984.vc").trim().toLowerCase();
+  const email = (url.searchParams.get("email") || "dev@example.com").trim().toLowerCase();
   const next = sanitizeNext(url.searchParams.get("next")) ?? "/";
   const identity: Identity = {
     sub: `dev:${email}`,

@@ -1,35 +1,43 @@
 {
+  // Self-hosted stache. This file is the default for `npm run dev` and
+  // `npm run deploy`; edit the values marked below, then read docs/self-hosting.md.
+  //
+  //   npm run dev            local R2 + Durable Objects + /dev/login
+  //   npm run deploy         workers.dev URL by default
+  //
+  // The maintainers' own production deployment lives in `wrangler.1984.vc.jsonc`
+  // so this file stays a usable template.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "stache",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-01",
-  "workers_dev": false,
+  "workers_dev": true,
   "preview_urls": false,
   "observability": {
     "enabled": true
   },
-  "routes": [
-    {
-      "pattern": "stache.1984.vc",
-      "custom_domain": true
-    },
-    {
-      "pattern": "staches.1984.vc",
-      "custom_domain": true
-    }
-  ],
-  // Built stash content lives here, not in the Worker bundle. The manifest at
-  // stashes/<name>/latest.json is the pointer the Worker serves from.
+
+  // Add custom hostnames once the zone is on this Cloudflare account. Put the
+  // content host on a different origin to isolate uploaded HTML from the
+  // session cookie (see docs/self-hosting.md).
+  //
+  // "routes": [
+  //   { "pattern": "stache.example.com", "custom_domain": true },
+  //   { "pattern": "staches.example.com", "custom_domain": true }
+  // ],
+
+  // Files and manifests. Create the bucket before deploying:
+  //   npx wrangler r2 bucket create stache
   "r2_buckets": [
     {
       "binding": "STACHE_BUCKET",
-      "bucket_name": "1984-stache"
+      "bucket_name": "stache"
     }
   ],
-  // One SQLite Durable Object per stash for state, a singleton token store,
-  // and a singleton registry that materialises the stash index from R2. State
-  // is keyed by stash name and survives rebuilds; changing the shape of a
-  // stash's state is the author's migration to make.
+
+  // One SQLite Durable Object per stache for state and the live editing
+  // document, a singleton token store, and a singleton registry that
+  // materialises the stash index from R2.
   "durable_objects": {
     "bindings": [
       {
@@ -56,21 +64,34 @@
       "new_sqlite_classes": ["StashRegistry"]
     }
   ],
-  // Non-secret configuration. `stache.1984.vc` must also be added to the auth
-  // Worker's AUTH_CALLBACK_HOSTS, or /oauth/authorize will refuse the callback.
-  //
-  // Admins may create, update and delete stashes. Email globs work like stash
-  // access rules (`*@1984.vc`, `*@*.1984.vc`, a literal address, or `*`).
-  // Empty means nobody: managing stashes fails closed. Viewing a stash and
-  // writing its state are separate grants on the stash itself.
+
   "vars": {
     "ENVIRONMENT": "production",
-    "AUTH_URL": "https://auth.1984.vc",
-    "AUTH_ISSUER": "https://auth.1984.vc",
-    "PUBLIC_ORIGIN": "https://stache.1984.vc",
-    "CONTENT_ORIGIN": "https://staches.1984.vc",
-    "STACHE_BUCKET_NAME": "1984-stache",
-    "ADMIN_EMAILS": "*@1984.vc",
-    "ADMIN_ROLES": ""
+
+    // `google` talks to Google directly. Put GOOGLE_CLIENT_ID and
+    // GOOGLE_CLIENT_SECRET in `wrangler secret put`, not here.
+    "AUTH_MODE": "google",
+
+    // Needed in broker mode only:
+    // "AUTH_URL": "https://auth.example.com",
+    // "AUTH_ISSUER": "https://auth.example.com",
+
+    // Email globs that may create, update and delete staches. Empty means
+    // nobody, so set this before you deploy. You are the first admin.
+    "ADMIN_EMAILS": "",
+    "ADMIN_ROLES": "",
+
+    // Restrict sign-in. At least one of these is strongly recommended for a
+    // private deployment: without them, any verified Google account can sign in.
+    // "GOOGLE_HD": "example.com",
+    // "SIGNIN_EMAILS": "*@example.com",
+
+    "STACHE_BUCKET_NAME": "stache"
+
+    // Set these when serving content from a second origin. PUBLIC_ORIGIN is
+    // used for redirect URIs and absolute links; when unset, the request origin
+    // is used.
+    // "PUBLIC_ORIGIN": "https://stache.example.com",
+    // "CONTENT_ORIGIN": "https://staches.example.com"
   }
 }

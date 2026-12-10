@@ -139,11 +139,11 @@ export function renderStashFrame(options: FrameOptions): Response {
       </label>
       <label class="check">
         <input type="checkbox" name="members">
-        <div><strong>Any signed-in member</strong><span>Anyone who can sign in via auth.1984.vc.</span></div>
+        <div><strong>Any signed-in member</strong><span>Anyone this server lets sign in.</span></div>
       </label>
       <div class="field">
-        <label for="share-emails">Allowed emails (one per line or comma-separated; globs like *@1984.vc work)</label>
-        <textarea id="share-emails" name="emails" placeholder="*@1984.vc"></textarea>
+        <label for="share-emails">Allowed emails (one per line or comma-separated; globs like *@example.com work)</label>
+        <textarea id="share-emails" name="emails" placeholder="*@example.com"></textarea>
       </div>
       <div class="field">
         <label for="share-roles">Allowed roles (comma-separated, e.g. isAdmin, isLp)</label>

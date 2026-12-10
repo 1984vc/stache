@@ -139,11 +139,15 @@ export async function handleActivate(request: Request, env: Env, method: string)
       return renderActivateForm(session, userCode, message, 400);
     }
 
-    return renderActivateDone(session, {
-      token: approval.token,
-      name: approval.name,
-      expiresAt: approval.expiresAt,
-    });
+    return renderActivateDone(
+      session,
+      {
+        token: approval.token,
+        name: approval.name,
+        expiresAt: approval.expiresAt,
+      },
+      requestOrigin(request, env),
+    );
   }
 
   const code = url.searchParams.get("code") ?? "";

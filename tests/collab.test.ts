@@ -45,7 +45,7 @@ function seedDoc(markdown: string): Y.Doc {
 
 const SAMPLE = `# Quarterly update
 
-Some **bold** text and a [link](https://1984.vc).
+Some **bold** text and a [link](https://example.com).
 
 ## Numbers
 
@@ -131,7 +131,7 @@ describe("markdown <-> Yjs round trip", () => {
     const markdown = manager().serialize(json as never);
     expect(markdown).toContain("# Quarterly update");
     expect(markdown).toContain("**bold**");
-    expect(markdown).toContain("[link](https://1984.vc)");
+    expect(markdown).toContain("[link](https://example.com)");
     expect(markdown).toContain("- one");
     expect(markdown).toContain("[ ] pending task");
     expect(markdown).toContain("| Quarter | ARR |");

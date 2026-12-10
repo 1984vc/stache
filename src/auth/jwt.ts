@@ -5,12 +5,14 @@ export interface Claims {
   aud: string;
   sub: string;
   email: string;
-  email_verified?: boolean;
+  email_verified?: boolean | string;
   name?: string;
   picture?: string;
   provider?: string;
   amr?: string[];
   roles?: Record<string, boolean>;
+  /** Google Workspace hosted-domain claim, when the account belongs to one. */
+  hd?: string;
   nonce?: string;
   iat: number;
   exp: number;
@@ -42,28 +44,25 @@ export async function sha256Hex(value: string | Uint8Array): Promise<string> {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-interface JwksCache {
-  at: number;
-  keys: Map<string, CryptoKey>;
+const JWKS_TTL_MS = 60 * 60 * 1000;
+
+interface JwksKey {
+  key: CryptoKey;
+  alg: "ES256" | "RS256";
 }
 
-const JWKS_TTL_MS = 60 * 60 * 1000;
-let jwksCache: JwksCache | null = null;
-let jwksInflight: Promise<JwksCache> | null = null;
+interface JwksCache {
+  at: number;
+  keys: Map<string, JwksKey>;
+}
 
-async function loadJwks(env: Env, force = false): Promise<JwksCache> {
-  if (!force && jwksCache && Date.now() - jwksCache.at < JWKS_TTL_MS) return jwksCache;
-  if (jwksInflight) return jwksInflight;
+const jwksCaches = new Map<string, JwksCache>();
+const jwksInflight = new Map<string, Promise<JwksCache>>();
 
-  jwksInflight = (async () => {
-    const response = await fetch(new URL("/.well-known/jwks.json", env.AUTH_URL), {
-      headers: { accept: "application/json" },
-    });
-    if (!response.ok) throw new Error(`jwks fetch failed: ${response.status}`);
-    const body = (await response.json()) as { keys?: (JsonWebKey & { kid?: string })[] };
-    const keys = new Map<string, CryptoKey>();
-    for (const jwk of body.keys ?? []) {
-      if (!jwk.kid) continue;
+async function importJwk(jwk: JsonWebKey & { kid?: string; alg?: string }): Promise<JwksKey | null> {
+  // The broker signs with ES256; Google signs id_tokens with RS256.
+  if (jwk.kty === "EC") {
+    try {
       const key = await crypto.subtle.importKey(
         "jwk",
         jwk,
@@ -71,17 +70,55 @@ async function loadJwks(env: Env, force = false): Promise<JwksCache> {
         false,
         ["verify"],
       );
-      keys.set(jwk.kid, key);
+      return { key, alg: "ES256" };
+    } catch {
+      return null;
+    }
+  }
+  if (jwk.kty === "RSA") {
+    try {
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      return { key, alg: "RS256" };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function loadJwks(url: string, force = false): Promise<JwksCache> {
+  const cached = jwksCaches.get(url);
+  if (!force && cached && Date.now() - cached.at < JWKS_TTL_MS) return cached;
+  const inflight = jwksInflight.get(url);
+  if (inflight) return inflight;
+
+  const pending = (async () => {
+    const response = await fetch(url, { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error(`jwks fetch failed: ${response.status}`);
+    const body = (await response.json()) as { keys?: (JsonWebKey & { kid?: string })[] };
+    const keys = new Map<string, JwksKey>();
+    for (const jwk of body.keys ?? []) {
+      if (!jwk.kid) continue;
+      const imported = await importJwk(jwk);
+      if (imported) keys.set(jwk.kid, imported);
     }
     if (keys.size === 0) throw new Error("jwks has no usable keys");
-    jwksCache = { at: Date.now(), keys };
-    return jwksCache;
+    const cache = { at: Date.now(), keys };
+    jwksCaches.set(url, cache);
+    return cache;
   })();
 
+  jwksInflight.set(url, pending);
   try {
-    return await jwksInflight;
+    return await pending;
   } finally {
-    jwksInflight = null;
+    jwksInflight.delete(url);
   }
 }
 
@@ -92,25 +129,43 @@ interface VerifyCacheEntry {
 const verifyCache = new Map<string, VerifyCacheEntry>();
 const VERIFY_CACHE_LIMIT = 200;
 
-function cacheVerified(token: string, claims: Claims): void {
+function cacheVerified(cacheKey: string, claims: Claims): void {
   if (verifyCache.size >= VERIFY_CACHE_LIMIT) {
     const oldest = verifyCache.keys().next().value;
     if (oldest !== undefined) verifyCache.delete(oldest);
   }
-  verifyCache.set(token, { claims });
+  verifyCache.set(cacheKey, { claims });
 }
 
-function cacheGet(token: string): Claims | null {
-  const hit = verifyCache.get(token);
+function cacheGet(cacheKey: string): Claims | null {
+  const hit = verifyCache.get(cacheKey);
   if (!hit) return null;
   if (hit.claims.exp * 1000 <= Date.now()) {
-    verifyCache.delete(token);
+    verifyCache.delete(cacheKey);
     return null;
   }
   return hit.claims;
 }
 
-async function verifySignature(token: string, env: Env): Promise<Claims | null> {
+
+
+/**
+ * Verify a compact JWT against a JWKS endpoint and return its claims, without
+ * applying issuer/audience policy. Callers decide what a token is allowed to
+ * mean, which keeps one signature/caching path for both the broker (ES256) and
+ * Google (RS256).
+ */
+export async function verifyJwtSignature(
+  token: string,
+  jwksUrl: string,
+  allowedAlgorithms: JwksKey["alg"][],
+): Promise<Claims | null> {
+  if (!token || token.length > 8192) return null;
+  const cacheKey = `${jwksUrl}|${allowedAlgorithms.join(",")}\n${token}`;
+
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [headerPart, payloadPart, signaturePart] = parts as [string, string, string];
@@ -121,27 +176,33 @@ async function verifySignature(token: string, env: Env): Promise<Claims | null> 
   } catch {
     return null;
   }
-  if (header.alg !== "ES256" || !header.kid) return null;
+  if (!header.alg || !header.kid) return null;
+  if (!allowedAlgorithms.includes(header.alg as JwksKey["alg"])) return null;
 
   const signature = b64urlDecode(signaturePart);
   const signed = new TextEncoder().encode(`${headerPart}.${payloadPart}`);
 
-  let jwks = await loadJwks(env);
-  let key = jwks.keys.get(header.kid);
-  if (!key) {
-    // Key rotation: refetch once before giving up.
-    jwks = await loadJwks(env, true);
-    key = jwks.keys.get(header.kid);
-  }
-  if (!key) return null;
+  let jwks: JwksCache;
+  try {
+    jwks = await loadJwks(jwksUrl);
+    let key = jwks.keys.get(header.kid);
+    if (!key) {
+      // Key rotation: refetch once before giving up.
+      jwks = await loadJwks(jwksUrl, true);
+      key = jwks.keys.get(header.kid);
+    }
+    if (!key || key.alg !== header.alg) return null;
 
-  const valid = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    key,
-    signature,
-    signed,
-  );
-  if (!valid) return null;
+    const params =
+      key.alg === "ES256"
+        ? ({ name: "ECDSA", hash: "SHA-256" } as const)
+        : ({ name: "RSASSA-PKCS1-v1_5" } as const);
+    const valid = await crypto.subtle.verify(params, key.key, signature, signed);
+    if (!valid) return null;
+  } catch (error) {
+    console.error("jwks verify failed", error instanceof Error ? error.message : error);
+    return null;
+  }
 
   let claims: Claims;
   try {
@@ -149,6 +210,9 @@ async function verifySignature(token: string, env: Env): Promise<Claims | null> 
   } catch {
     return null;
   }
+  if (typeof claims.exp !== "number" || claims.exp * 1000 <= Date.now()) return null;
+
+  cacheVerified(cacheKey, claims);
   return claims;
 }
 
@@ -161,30 +225,25 @@ export async function verifyToken(
   env: Env,
   expectedAud: string,
 ): Promise<Claims | null> {
-  if (!token || token.length > 4096) return null;
-
-  const cached = cacheGet(token);
-  if (cached) {
-    if (cached.aud !== expectedAud || cached.iss !== env.AUTH_ISSUER) return null;
-    return cached;
-  }
-
-  let claims: Claims;
-  try {
-    const verified = await verifySignature(token, env);
-    if (!verified) return null;
-    claims = verified;
-  } catch (error) {
-    console.error("jwt verify failed", error instanceof Error ? error.message : error);
-    return null;
-  }
+  if (!env.AUTH_URL) return null;
+  const claims = await verifyJwtSignature(
+    token,
+    new URL("/.well-known/jwks.json", env.AUTH_URL).toString(),
+    ["ES256"],
+  );
+  if (!claims) return null;
 
   const now = Math.floor(Date.now() / 1000);
   if (claims.iss !== env.AUTH_ISSUER) return null;
   if (claims.aud !== expectedAud) return null;
-  if (typeof claims.exp !== "number" || claims.exp <= now) return null;
+  if (claims.exp <= now) return null;
   if (!claims.sub || typeof claims.email !== "string" || !claims.email.includes("@")) return null;
-
-  cacheVerified(token, claims);
   return claims;
+}
+
+/** Test-only: drop cached JWKS documents and verified tokens. */
+export function __resetJwtCaches(): void {
+  jwksCaches.clear();
+  jwksInflight.clear();
+  verifyCache.clear();
 }

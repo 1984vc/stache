@@ -46,6 +46,7 @@ import type { Identity } from "../shared/types";
 import { EDITOR_CSS, EDITOR_HASH, EDITOR_JS } from "./generated/editor-assets";
 import { markdownSourceFile } from "./markdown-publish";
 import { stateStub } from "./clients";
+import { signInLabel } from "./site";
 
 export { StashState } from "./durable/state";
 export { TokenStore } from "./durable/tokens";
@@ -463,6 +464,7 @@ async function handleStashFrame(
         manifest,
         origin: requestOrigin(request, env),
         targetPath: url.pathname + url.search,
+        loginLabel: signInLabel(env),
       });
     }
     return errorPage(

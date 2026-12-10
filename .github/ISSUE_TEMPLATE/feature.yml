@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a change or a new capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow that is awkward today, not just the feature.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Including doing nothing, or a smaller change.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Uploads and serving
+        - Permissions and sharing
+        - State API and SDK
+        - Markdown editor
+        - Auth and tokens
+        - Agent/CLI experience
+        - Deployment and docs
+        - Something else
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Fit with the project
+      options:
+        - label: This keeps R2 as the source of truth (no second index to sync)
+        - label: This does not require a new always-on service or database

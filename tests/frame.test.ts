@@ -25,7 +25,7 @@ const SAMPLE_MANIFEST: StashManifest = {
       contentType: "text/markdown; charset=utf-8",
     },
   ],
-  access: { public: false, members: false, emails: ["*@1984.vc"], roles: [] },
+  access: { public: false, members: false, emails: ["*@example.com"], roles: [] },
   state: { enabled: true, maxBytes: 262144, write: null },
   csp: { mode: "strict", scriptHashes: [], connect: [], images: [] },
 };
@@ -35,7 +35,7 @@ describe("view grants", () => {
     v: 1,
     kind: "open",
     stash: "q4-deck",
-    identity: { sub: "user-1", email: "mdp@1984.vc", name: "Mark", roles: { isAdmin: true } },
+    identity: { sub: "user-1", email: "mdp@example.com", name: "Mark", roles: { isAdmin: true } },
     exp: Math.floor(Date.now() / 1000) + 120,
   };
 
@@ -61,8 +61,8 @@ describe("cspFor", () => {
   it("defaults frame-ancestors to none and allows explicit shell origins", () => {
     expect(cspFor(SAMPLE_MANIFEST)).toContain("frame-ancestors 'none'");
     expect(cspFor(SAMPLE_MANIFEST, "'self'")).toContain("frame-ancestors 'self'");
-    expect(cspFor(SAMPLE_MANIFEST, "https://stache.1984.vc")).toContain(
-      "frame-ancestors https://stache.1984.vc",
+    expect(cspFor(SAMPLE_MANIFEST, "https://stache.example.com")).toContain(
+      "frame-ancestors https://stache.example.com",
     );
   });
 });
@@ -71,30 +71,30 @@ describe("renderStashFrame", () => {
   it("renders toolbar, iframe, direct link and admin sharing controls", async () => {
     const res = renderStashFrame({
       manifest: SAMPLE_MANIFEST,
-      session: { sub: "u1", email: "mdp@1984.vc", roles: {} },
+      session: { sub: "u1", email: "mdp@example.com", roles: {} },
       admin: true,
-      iframeSrc: "https://staches.1984.vc/_open?t=tok&next=%2Fs%2Fq4-deck%2F",
-      frameOrigin: "https://staches.1984.vc",
-      directUrl: "https://staches.1984.vc/s/q4-deck/",
-      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+      iframeSrc: "https://staches.example.com/_open?t=tok&next=%2Fs%2Fq4-deck%2F",
+      frameOrigin: "https://staches.example.com",
+      directUrl: "https://staches.example.com/s/q4-deck/",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
     });
 
     expect(res.headers.get("content-security-policy")).toContain(
-      "frame-src 'self' https://staches.1984.vc",
+      "frame-src 'self' https://staches.example.com",
     );
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
 
     const html = await res.text();
     expect(html).toContain('id="stash-frame"');
     expect(html).toContain('id="share-menu"');
-    expect(html).toContain('data-copy-link="https://stache.1984.vc/s/q4-deck/"');
+    expect(html).toContain('data-copy-link="https://stache.example.com/s/q4-deck/"');
     expect(html).toContain("data-copy-prompt");
-    expect(html).toContain('href="https://staches.1984.vc/s/q4-deck/"');
+    expect(html).toContain('href="https://staches.example.com/s/q4-deck/"');
     expect(html).toContain("data-open-share");
     expect(html).toContain('id="share-dialog"');
     expect(html).toContain("data-open-delete");
     expect(html).toContain('id="delete-dialog"');
-    expect(html).toContain("*@1984.vc");
+    expect(html).toContain("*@example.com");
     expect(html).toContain('id="edit-toggle"');
     expect(html).toContain('id="editor-stage"');
     expect(html).toContain('id="editor-root"');
@@ -105,24 +105,24 @@ describe("renderStashFrame", () => {
   it("hides the editor from non-admins and from non-markdown staches", async () => {
     const nonAdmin = await renderStashFrame({
       manifest: SAMPLE_MANIFEST,
-      session: { sub: "u2", email: "guest@1984.vc", roles: {} },
+      session: { sub: "u2", email: "guest@example.com", roles: {} },
       admin: false,
       iframeSrc: "/s/q4-deck/",
-      frameOrigin: "https://stache.1984.vc",
+      frameOrigin: "https://stache.example.com",
       directUrl: "/s/q4-deck/?raw=1",
-      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
     }).text();
     expect(nonAdmin).not.toContain('id="edit-toggle"');
     expect(nonAdmin).not.toContain('id="editor-stage"');
 
     const staticStash = await renderStashFrame({
       manifest: { ...SAMPLE_MANIFEST, kind: "static" },
-      session: { sub: "u1", email: "mdp@1984.vc", roles: {} },
+      session: { sub: "u1", email: "mdp@example.com", roles: {} },
       admin: true,
       iframeSrc: "/s/q4-deck/",
-      frameOrigin: "https://stache.1984.vc",
+      frameOrigin: "https://stache.example.com",
       directUrl: "/s/q4-deck/?raw=1",
-      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
     }).text();
     expect(staticStash).not.toContain('id="edit-toggle"');
   });
@@ -130,12 +130,12 @@ describe("renderStashFrame", () => {
   it("hides the sharing controls from non-admins", async () => {
     const res = renderStashFrame({
       manifest: SAMPLE_MANIFEST,
-      session: { sub: "u2", email: "guest@1984.vc", roles: {} },
+      session: { sub: "u2", email: "guest@example.com", roles: {} },
       admin: false,
       iframeSrc: "/s/q4-deck/",
-      frameOrigin: "https://stache.1984.vc",
+      frameOrigin: "https://stache.example.com",
       directUrl: "/s/q4-deck/?raw=1",
-      canonicalUrl: "https://stache.1984.vc/s/q4-deck/",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
     });
     const html = await res.text();
     expect(html).toContain('id="share-menu"');
@@ -150,19 +150,19 @@ describe("renderStashFrame", () => {
 
 describe("unauthorizedStashResponse", () => {
   it("returns a 401 HTML gate page with who can access and agent instructions instead of 302", async () => {
-    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+    const req = new Request("https://stache.example.com/s/q4-deck/", {
       headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
     });
     const res = unauthorizedStashResponse({
       request: req,
       manifest: SAMPLE_MANIFEST,
-      origin: "https://stache.1984.vc",
+      origin: "https://stache.example.com",
       targetPath: "/s/q4-deck/",
     });
     expect(res.status).toBe(401);
     expect(res.headers.get("content-type")).toContain("text/html");
     const body = await res.text();
-    expect(body).toContain("*@1984.vc");
+    expect(body).toContain("*@example.com");
     expect(body).toContain("/auth/login?next=%2Fs%2Fq4-deck%2F");
     expect(body).toContain("/cli");
     expect(body).toContain("stache login");
@@ -170,37 +170,37 @@ describe("unauthorizedStashResponse", () => {
   });
 
   it("returns 401 markdown instructions for bare agent/curl requests", async () => {
-    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+    const req = new Request("https://stache.example.com/s/q4-deck/", {
       headers: { accept: "*/*" },
     });
     const res = unauthorizedStashResponse({
       request: req,
       manifest: SAMPLE_MANIFEST,
-      origin: "https://stache.1984.vc",
+      origin: "https://stache.example.com",
       targetPath: "/s/q4-deck/",
     });
     expect(res.status).toBe(401);
     expect(res.headers.get("content-type")).toContain("text/markdown");
     const body = await res.text();
-    expect(body).toContain("*@1984.vc");
-    expect(body).toContain("https://stache.1984.vc/api/auth/device");
-    expect(body).toContain("https://stache.1984.vc/llms.txt");
+    expect(body).toContain("*@example.com");
+    expect(body).toContain("https://stache.example.com/api/auth/device");
+    expect(body).toContain("https://stache.example.com/llms.txt");
   });
 
   it("returns 401 JSON with access and guide for JSON clients", async () => {
-    const req = new Request("https://stache.1984.vc/s/q4-deck/", {
+    const req = new Request("https://stache.example.com/s/q4-deck/", {
       headers: { accept: "application/json" },
     });
     const res = unauthorizedStashResponse({
       request: req,
       manifest: SAMPLE_MANIFEST,
-      origin: "https://stache.1984.vc",
+      origin: "https://stache.example.com",
       targetPath: "/s/q4-deck/",
     });
     expect(res.status).toBe(401);
     const data = (await res.json()) as Record<string, string>;
-    expect(data.access).toBe("*@1984.vc");
-    expect(data.guide).toBe("https://stache.1984.vc/llms.txt");
-    expect(data.device_auth).toBe("https://stache.1984.vc/api/auth/device");
+    expect(data.access).toBe("*@example.com");
+    expect(data.guide).toBe("https://stache.example.com/llms.txt");
+    expect(data.device_auth).toBe("https://stache.example.com/api/auth/device");
   });
 });

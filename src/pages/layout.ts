@@ -100,7 +100,7 @@ export function page({ title, body, session, wide = false }: PageOptions): strin
   <nav>${nav}</nav>
 </header>
 <main${wide ? ' style="max-width:1320px"' : ""}>${body}</main>
-<footer><span>1984 · stache</span><span>artifacts, docs and decks</span></footer>
+<footer><span>stache</span><span>artifacts, docs and decks</span></footer>
 </body>
 </html>`;
 }

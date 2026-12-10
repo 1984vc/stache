@@ -4,9 +4,9 @@ import type { CompiledAccess, MaybeIdentity } from "./types";
  * Email glob matching. `*` matches any run of characters, everything else is
  * literal and the whole address must match. Matching is case-insensitive.
  *
- *   *@1984.vc        -> anyone at the apex domain
- *   *@*.1984.vc      -> anyone on any subdomain
- *   mdp@1984.vc      -> exactly one person
+ *   *@example.com        -> anyone at the apex domain
+ *   *@*.example.com      -> anyone on any subdomain
+ *   mdp@example.com      -> exactly one person
  *   *                -> anyone with an identity
  */
 export function globMatch(pattern: string, value: string): boolean {

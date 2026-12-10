@@ -1,0 +1,234 @@
+# HTTP API
+
+All routes are served by the Worker. `stache.1984.vc` and `/api/staches` are the
+maintainers' naming; the generic deployment uses `/api/stashes`. Both spellings
+are aliases in code, and the examples below use `/api/stashes`.
+
+## Authentication
+
+Two credential types:
+
+| Credential | Header | Notes |
+| --- | --- | --- |
+| Session cookie | sent by the browser | `__Host-stache-session`; writes need `X-Stache-CSRF: 1` and a matching `Origin` |
+| Personal access token | `Authorization: Bearer stache_…` | created at `/settings/tokens` or with the device flow; 30 days by default, 90 max |
+
+A signed-in user is an `Identity`: `{ sub, email, name?, picture?, roles }`.
+Tokens snapshot the roles they were created with; email rules are always live.
+
+Device flow:
+
+```bash
+# 1. Start
+curl -s -X POST https://stache.example.com/api/auth/device \
+  -H 'content-type: application/json' \
+  -d '{"name":"laptop","ttl_seconds":2592000}'
+# → {device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}
+
+# 2. A human opens verification_uri_complete and approves
+
+# 3. Poll until the token is minted
+curl -s -X POST https://stache.example.com/api/auth/device/token \
+  -H 'content-type: application/json' \
+  -d '{"device_code":"…"}'
+# 202 {"status":"pending"} … 200 {"access_token":"stache_…","expires_at":"…"}
+```
+
+Codes live ten minutes and are handed out once. The CLI does this for you.
+
+## Route table
+
+| Method | Path | Needs | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | `{ ok, service, environment }` |
+| `GET` | `/llms.txt`, `/AGENTS.md`, `/agent.md`, `/agent.txt`, `/.well-known/agent.md` | none | Agent guide as markdown |
+| `GET` | `/robots.txt` | none | Crawl policy, points at `/llms.txt` |
+| `GET` | `/cli` | none | Standalone Node CLI |
+| `GET` | `/sdk/v1.js` | none | Browser SDK |
+| `GET` | `/auth/login?next=/` | none | Start sign-in (Google or broker) |
+| `GET` | `/auth/callback` | none | OAuth callback |
+| `GET`, `POST` | `/auth/logout` | none | Clear the session |
+| `GET` | `/activate?code=ABCD-EFGH` | session | Approve a device code |
+| `POST` | `/activate` | session + CSRF | Approve |
+| `GET` | `/settings/tokens` | session | Token management page |
+| `POST` | `/settings/tokens` | session + CSRF | Create a token |
+| `POST` | `/settings/tokens/:id/revoke` | session + CSRF | Revoke |
+| `GET` | `/` | none | Stache index (HTML for browsers, markdown for agents) |
+| `GET` | `/s/:name/` | view | Entry page in the shell |
+| `GET` | `/s/:name/*` | view | Any file in the stache |
+| `GET` | `/api/stashes` | none / view | Visible stashes as JSON |
+| `POST` | `/api/stashes` | admin | Create a stache |
+| `GET` | `/api/stashes/:name` | view | Metadata |
+| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, access, state rules |
+| `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
+| `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
+| `DELETE` | `/api/stashes/:name/files/:path` | admin | Delete one file |
+| `GET` | `/api/stashes/:name/state` | view | Read state |
+| `PUT` | `/api/stashes/:name/state` | write | Replace state |
+| `PATCH` | `/api/stashes/:name/state` | write | RFC 7396 merge |
+| `DELETE` | `/api/stashes/:name/state` | write | Reset to `null` |
+| `GET` | `/api/stashes/:name/state/audit` | view | Recent writes |
+| `GET` | `/api/stashes/:name/collab` | admin | WebSocket (sync + awareness) |
+| `POST` | `/api/stashes/:name/collab/flush` | admin | Flush the live editor to R2 |
+
+`GET /api/stashes` returns:
+
+```json
+{
+  "stashes": [
+    {
+      "name": "q4-review",
+      "title": "Q4 review",
+      "description": "Numbers and next steps",
+      "kind": "markdown",
+      "tags": [],
+      "buildId": "abc123",
+      "builtAt": "2026-12-10T00:00:00.000Z",
+      "url": "/s/q4-review/",
+      "visibility": "private"
+    }
+  ],
+  "signedIn": true,
+  "admin": true,
+  "viewer": { "email": "you@example.com", "name": "You", "admin": true }
+}
+```
+
+## Creating and naming
+
+```json
+POST /api/stashes
+{
+  "name": "Q4 review",        // optional; also accepts "seed"
+  "title": "Q4 review",
+  "description": "Numbers and next steps",
+  "tags": ["board"],
+  "public": false,
+  "exact": false,
+  "access": { "members": true, "emails": ["*@example.com"] }
+}
+```
+
+Response `201`:
+
+```json
+{
+  "name": "q4-review-a3f9",
+  "title": "Q4 review",
+  "url": "/s/q4-review-a3f9/",
+  "upload": { "method": "PUT", "path": "/api/stashes/q4-review-a3f9/files/<path>" },
+  "source": "upload",
+  "visibility": "private"
+}
+```
+
+Names are **seeds**, not leases. `exact: true` uses the name verbatim only when
+it is a valid slug and free; otherwise the request falls back to a suffixed
+slug. `exact` applies to an explicit `name`/`seed`; a title-only create always
+gets a suffix.
+
+A new stache is visible to members by default. The creator gets
+`state.write.emails = [their email]`; everyone else needs an explicit grant.
+Admin rights do not imply state-write rights.
+
+## Uploading files
+
+```bash
+PUT /api/stashes/:name/files/assets/logo.png
+Content-Type: image/png
+Authorization: Bearer …
+```
+
+- One file per request; the body is stored as-is.
+- Paths may contain folders, up to 8 segments of 128 characters.
+- Re-uploading a path replaces that object; other files stay.
+- `.md` / `.markdown` is rendered to `index.html` with the doc template and the
+  raw markdown is also served. Front matter `title`/`description` are used.
+- `.html` is served as-is; inline script hashes are added to the stash CSP.
+- A single-file stache serves the file at `/s/:name/`.
+- A multi-file stache with no entry page gets a generated listing.
+- Limits: 50 MB per file, 500 files / 500 MB per stache.
+- Uploading a `.md` into a stache that already has a live editor document resets
+  that document and reloads open editors.
+
+## State
+
+```json
+{
+  "value": { "known": { "ada": true } },
+  "version": 7,
+  "updatedAt": "2026-12-09T18:18:33.491Z",
+  "updatedBy": "you@example.com"
+}
+```
+
+- `PUT` replaces the document; `PATCH` applies an RFC 7396 merge patch;
+  `DELETE` sets it to `null`.
+- The `ETag` is `"v<version>"`. Send `If-Match: "v7"` for compare-and-swap.
+- A stale version returns `412` with the current document.
+- Cookie-authenticated writes need `X-Stache-CSRF: 1` and a matching `Origin`.
+  Bearer writes do not.
+- `GET …/state/audit?limit=50` returns the last writes (500 kept).
+- Limits: `state.maxBytes` (default 256 KiB, hard max 4 MiB), 120 writes per
+  identity per minute.
+
+Browser SDK:
+
+```html
+<script src="/sdk/v1.js"></script>
+<script>
+  const doc = await Stache.get();
+  await Stache.update((value) => ({ ...value, votes: (value?.votes ?? 0) + 1 }));
+  await Stache.patch({ theme: "dark" });
+  const stop = Stache.subscribe((value) => render(value));
+</script>
+```
+
+`Stache.update(fn)` retries `412` by re-reading and applying `fn` again.
+
+## Errors
+
+| Status | Error codes | Meaning |
+| --- | --- | --- |
+| `400` | `bad_request`, `invalid_name` | Malformed JSON, bad path or size |
+| `401` | `unauthorized` | No or expired credential |
+| `403` | `forbidden`, `csrf` | Not an admin, no access, no write grant, wrong origin/CSRF |
+| `404` | `not_found`, `state_disabled` | Unknown stache, file or route |
+| `405` | `method_not_allowed` | Wrong method; `Allow` is set |
+| `412` | `conflict` | `If-Match` did not match |
+| `413` | `too_large` | File or state over the limit |
+| `429` | `rate_limited` | State write budget exhausted; back off |
+| `500` | `server_error` | Unexpected failure |
+
+A private stache requested without credentials returns `401`, with a markdown /
+JSON / HTML body depending on `Accept`. It includes the access rule, the login
+URL, the device-auth endpoint and CLI instructions. Files requested by an
+anonymous browser are not redirected to a login page.
+
+## Serving behavior
+
+- Paths are decoded and normalized segment by segment; `..`, encoded
+  separators, null bytes and backslashes are rejected.
+- Directory indexes, markdown pretty URLs (`/s/x/page` → `page.html`), SPA
+  fallback and `404.html` work.
+- `Range` and `If-None-Match` are supported, so PDFs and video seek.
+- HTML stashes are served with a strict CSP and external links rewritten to
+  open in a new tab.
+- In the shell, `/s/:name/?raw=1` serves the file directly (bypassing the frame)
+  to signed-in viewers with access.
+
+## Live editing (WebSocket)
+
+`GET /api/stashes/:name/collab` upgrades to a WebSocket. It is admin-only and
+origin-checked.
+
+- Binary frames use `y-protocols` framing: message `0` is Yjs sync, `1` is
+  awareness.
+- Text frames are JSON control: `hello`, `seed`, `seeded`, `snapshot`, `flush`,
+  `saved`, `external_update`, `error`.
+- Exactly one connection may seed a fresh document; concurrent openers wait for
+  it. If the underlying `.md` is missing from R2, the server sends an `error`
+  instead of seeding an empty document.
+- Markdown snapshots are debounced and written to R2 by a Durable Object alarm,
+  and flushed immediately on `POST …/collab/flush` (the **Done** button).
+- Front matter is stripped before the editor and re-attached on save.

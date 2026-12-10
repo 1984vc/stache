@@ -57,14 +57,14 @@ export function renderHome(
       ? ""
       : `<div class="empty">
   <p>No staches${session ? "" : " are visible to you"} yet.</p>
-  <p style="margin-top:10px">Push one from a terminal with <code>npm run stache -- push &lt;file&gt;</code>.</p>
+  <p style="margin-top:10px">Push one from a terminal with <code>stache push &lt;file&gt;</code>.</p>
 </div>`;
 
   const hint =
     !session && hiddenCount > 0
       ? `<div class="notice">
   <h2>${hiddenCount} private stache${hiddenCount === 1 ? "" : "s"}</h2>
-  <p>Sign in with your 1984 account to see ${hiddenCount === 1 ? "it" : "them"}.</p>
+  <p>Sign in to see ${hiddenCount === 1 ? "it" : "them"}.</p>
   <a class="btn" href="/auth/login">Sign in</a>
 </div>`
       : "";
@@ -91,7 +91,7 @@ ${toolbar}
 <div class="grid">${cards}</div>
 ${empty}`;
 
-  return html(page({ title: "staches · 1984", body, session }), {
+  return html(page({ title: "Staches · stache", body, session }), {
     headers: { "content-security-policy": PAGE_CSP },
   });
 }

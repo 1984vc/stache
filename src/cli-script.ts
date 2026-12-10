@@ -4,7 +4,7 @@
  * literals) so it sits cleanly inside `String.raw`.
  *
  * Install anywhere on Linux (Node 18+):
- *   mkdir -p ~/.local/bin && curl -fsSL https://stache.1984.vc/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache
+ *   mkdir -p ~/.local/bin && curl -fsSL https://stache.example.com/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache
  */
 const CLI_TEMPLATE = String.raw`#!/usr/bin/env node
 'use strict';

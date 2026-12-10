@@ -501,7 +501,7 @@ export class StashState extends DurableObject<Env> {
     const stash = request.headers.get("x-stache-name") ?? "";
     const path = request.headers.get("x-stache-source-path") ?? "";
     const sha256 = request.headers.get("x-stache-source-sha") ?? "";
-    const email = request.headers.get("x-stache-actor-email") ?? "unknown@1984.vc";
+    const email = request.headers.get("x-stache-actor-email") ?? "unknown@localhost";
     const name = request.headers.get("x-stache-actor-name") || email;
     if (!stash || !path) {
       return new Response("Missing stache metadata.", { status: 400 });

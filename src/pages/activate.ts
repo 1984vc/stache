@@ -51,6 +51,7 @@ ${errorBlock}
 export function renderActivateDone(
   session: Identity,
   created: { token: string; name: string; expiresAt: string },
+  origin: string,
 ): Response {
   const body = `<h1>Connected</h1>
 <p class="lede">Return to your terminal — it will pick the token up on its next poll. The token is also shown below in case you need to copy it by hand.</p>
@@ -62,7 +63,7 @@ export function renderActivateDone(
 <div class="panel">
   <h2>Use it</h2>
   <pre class="token" style="margin:10px 0 0">curl -s -H "Authorization: Bearer &lt;token&gt;" \\
-  https://stache.1984.vc/api/stashes</pre>
+  ${escapeHtml(origin)}/api/stashes</pre>
 </div>
 <p><a class="btn ghost" href="/settings/tokens">Manage tokens</a></p>`;
 

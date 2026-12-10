@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { CompiledAccess, IndexEntry } from "../shared/types";
 
-export const DEFAULT_BASE_URL = "https://stache.1984.vc";
+export const DEFAULT_BASE_URL = "http://localhost:8787";
 
 export function baseUrl(flag?: string): string {
   return (flag ?? process.env.STACHE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");

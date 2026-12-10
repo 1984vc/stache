@@ -8,15 +8,29 @@ export interface Env {
   TOKENS: DurableObjectNamespace<TokenStore>;
   REGISTRY: DurableObjectNamespace<StashRegistry>;
 
-  /** Broker origin, e.g. https://auth.1984.vc */
-  AUTH_URL: string;
-  /** Expected `iss` claim. */
-  AUTH_ISSUER: string;
-  /** Production origin, used for `redirect_uri` and CSP reporting. */
+  /**
+   * How browser sign-in works. `google` talks to Google directly with an
+   * OAuth client; `broker` relies on an existing OIDC-style auth service.
+   * Defaults to `google` when Google credentials are present, else `broker`.
+   */
+  AUTH_MODE?: "google" | "broker";
+  /** Google OAuth web client. Set the redirect URI to <origin>/auth/callback. */
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  /** Optional Workspace domain, e.g. `example.com`, enforced on sign-in. */
+  GOOGLE_HD?: string;
+  /** Optional email globs permitted to sign in, e.g. `*@example.com`. */
+  SIGNIN_EMAILS?: string;
+
+  /** Broker origin, e.g. https://auth.example.com (broker mode only). */
+  AUTH_URL?: string;
+  /** Expected `iss` claim (broker mode only). */
+  AUTH_ISSUER?: string;
+  /** Public origin, used for `redirect_uri` and absolute links. */
   PUBLIC_ORIGIN?: string;
   /**
    * Optional separate origin for serving stash content inside the shell's
-   * iframe (e.g. `https://staches.1984.vc`). When unset, content is framed
+   * iframe (e.g. `https://staches.example.com`). When unset, content is framed
    * from the main origin.
    */
   CONTENT_ORIGIN?: string;

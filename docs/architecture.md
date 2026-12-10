@@ -1,0 +1,232 @@
+# Architecture
+
+stache is deliberately small: one Worker, one R2 bucket, three Durable Object
+classes, no external database. This document explains where each part lives and
+why.
+
+```text
+                        ┌──────────────────────────────┐
+   browser / CLI ──────▶│  Worker (stache.example.com)  │
+                        │  auth · authz · upload API    │
+                        └───────┬──────────────┬───────┘
+                                │              │
+                    ┌───────────▼───┐   ┌──────▼─────────┐
+                    │  R2 bucket    │   │ Durable Objects│
+                    │ files +       │   │ state, tokens, │
+                    │ latest.json   │   │ registry, Yjs  │
+                    └───────────────┘   └────────────────┘
+                                │
+                        ┌───────▼──────────────────────┐
+                        │  content origin (optional)   │
+                        │  staches.example.com         │
+                        │  untrusted-ish HTML in a     │
+                        │  framed shell                │
+                        └──────────────────────────────┘
+```
+
+## Design rules
+
+1. **R2 is the source of truth.** The Worker holds no content. A stache becomes
+   visible when its manifest object is written, and disappears when it is
+   deleted. There is no separate index to keep in sync.
+2. **Upload-only.** No repository, no build step, no checkout. A client sends
+   bytes to `PUT /api/stashes/:name/files/:path`.
+3. **State is a bonus, not a schema.** Every stache gets one JSON document. The
+   platform does not version or migrate its shape; that is the author's job.
+4. **One Worker, two hostnames.** The shell and the content origin are the same
+   code, selected by `Host`. That keeps cookies, CSP and the state bridge under
+   one deployable.
+5. **Fail closed.** Empty admin lists, empty access rules and missing write
+   grants mean nobody.
+
+## Storage layout
+
+```text
+stashes/<name>/files/<path>     mutable objects, one per uploaded file
+stashes/<name>/latest.json      the manifest the Worker serves
+```
+
+A manifest is compiled at upload time:
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "q4-review",
+  "title": "Q4 review",
+  "kind": "markdown",
+  "entry": "index.html",
+  "buildId": "abc123def456",
+  "builtAt": "2026-12-10T00:00:00.000Z",
+  "files": [
+    { "path": "doc.md", "size": 1024, "sha256": "…", "contentType": "text/markdown; charset=utf-8" }
+  ],
+  "access": { "public": false, "members": true, "emails": [], "roles": [] },
+  "state": { "enabled": true, "maxBytes": 262144, "write": null },
+  "csp": { "mode": "strict", "scriptHashes": [], "connect": [], "images": [] }
+}
+```
+
+The manifest is a **compiled snapshot** of the rules, not a pointer to a
+database row. A permission change rewrites it and applies immediately (with a
+30-second Worker cache).
+
+## Durable Objects
+
+| Class | Instances | Purpose |
+| --- | --- | --- |
+| `StashState` | one per stache | JSON state, audit, and the live Yjs document |
+| `TokenStore` | singleton | hashed API tokens, device codes, view-grant HMAC secret |
+| `StashRegistry` | singleton | materialised index of `stashes/*/latest.json` |
+
+All three are SQLite-backed. The constructor runs `CREATE TABLE IF NOT EXISTS`
+on wake, so schema additions (like the editor tables) reach existing deployments
+without a migration step.
+
+`StashRegistry` scans the bucket every 15 seconds and caches the listing; uploads
+and deletes also update it directly, so a new stache appears immediately rather
+than after the next scan. A stache disappears when its manifest disappears.
+
+## Request flow
+
+### Reading a public stache
+
+1. `GET /s/<name>/` hits the Worker.
+2. `loadManifest` reads `stashes/<name>/latest.json` (cached briefly).
+3. `accessAllows` sees `public: true`.
+4. The shell page frames the content origin (or serves directly when no
+   `CONTENT_ORIGIN` is configured).
+5. The content response has a strict CSP and `Cache-Control: private` when the
+   stache is gated.
+
+### Reading a private stache
+
+1. The session cookie is verified locally: Google `id_token` against Google's
+   JWKS, or the broker JWT against `AUTH_URL/.well-known/jwks.json`.
+2. `accessAllows` checks `members`, email globs and roles.
+3. Unauthenticated → `401` with an explanation, not a redirect (except a browser
+   navigating to the shell, which gets the sign-in flow).
+4. Authenticated but not allowed → `403`.
+5. Allowed → the shell is served.
+
+### The content-origin handoff
+
+When `CONTENT_ORIGIN` is set, private content is not reachable with just the
+session cookie (that cookie is host-only on the shell). The shell:
+
+1. signs a two-minute `open` grant (`{ stash, identity, exp }`) with an HMAC key
+   from `EMBED_SECRET` or the `TokenStore`;
+2. sets the iframe URL to `https://staches.example.com/_open?t=…&next=/s/<name>/`;
+3. the content origin verifies the grant, sets a one-hour `HttpOnly`
+   `stache-view` cookie scoped to `Path=/s/<name>/`, and redirects to the file.
+
+The grant and cookie are signed with the same secret, so a content-origin
+request never needs to call back to the shell. Public stashes skip the handoff.
+
+Uploaded HTML can never read the shell's session cookie: it is a different
+origin. It can still call the `Stache.*` bridge, because the shell posts state
+results back to the iframe origin explicitly.
+
+## Markdown pipeline
+
+- `shared/markdown.ts` turns markdown into HTML with `markdown-it`, anchors,
+  footnotes and task lists, then inlines the doc CSS.
+- Front matter `title` / `description` set the manifest title and description.
+- `shared/doc.ts` provides the typography and TOC grid used by both uploads and
+  editor saves.
+- Uploading a `.md` writes `files/doc.md`, renders `files/index.html`, and
+  updates the manifest in one publish step (`src/markdown-publish.ts`).
+- Re-uploading the same path keeps the rest of the stache. The title follows the
+  markdown heading/front matter; `PATCH` afterwards if you want a different one.
+
+The rendered HTML is stored, not generated on every request. A template change
+only reaches a markdown stache when it is re-saved or re-uploaded.
+
+## Collaborative editor
+
+The editor is admin-only in v1. It runs in the shell (first-party code), never
+inside the content iframe.
+
+- **Document** — `StashState` stores a compacted Yjs snapshot in `collab`, the
+  append-only update log in `collab_updates`, and a debounced markdown draft in
+  `collab_draft`.
+- **Transport** — `GET /api/stashes/<name>/collab` upgrades to a WebSocket.
+  Binary frames use `y-protocols` framing (`0` sync, `1` awareness); text frames
+  are JSON control messages.
+- **Seeding** — the first connection the server elects as `seeder` parses the
+  `.md` into the Yjs document and uploads the initial state. Concurrent openers
+  wait for `seeded` instead of double-seeding. If R2 has no source object, the
+  server sends an `error` and never seeds an empty document.
+- **Persistence** — every Yjs update is appended to SQLite. A local edit queues a
+  debounced markdown snapshot; the DO alarm writes it, re-renders `index.html`
+  and refreshes the manifest. **Done** flushes immediately.
+- **Front matter** — stripped before the editor sees the body and re-attached on
+  save, so metadata survives a round trip.
+- **External writes** — a `PUT …/files/doc.md` bumps `source_sha256`, resets the
+  live document and broadcasts `external_update`, so open editors reload onto
+  the new content.
+- **Compaction** — after 120 update rows the DO compacts the log into the
+  snapshot. The update log is not the source of truth; the markdown in R2 is.
+- **Scheme** — the browser builds the socket URL from `window.location.protocol`,
+  so an https page gets `wss:`. A plain `ws:` would be blocked as mixed content.
+
+## Authentication
+
+Two modes, chosen by `AUTH_MODE` or inferred from credentials:
+
+- **google** (default for new deployments) — Authorization Code + PKCE against
+  Google. The returned `id_token` is verified locally (RS256 via Google's JWKS),
+  checked for issuer, audience, expiry, verified email, nonce and optional
+  hosted domain, then stored in an `__Host-stache-session` cookie. No client
+  secret is trusted in the browser; the exchange happens in the Worker.
+- **broker** — the original 1984 setup: an OIDC-style relying party. The broker
+  exposes JWKS, authorize and token endpoints, signs ES256 JWTs with `aud` = the
+  stache origin, and can attach `roles` claims. Role-based access rules only work
+  in this mode.
+
+Both modes use the same cookie, the same `getSession` contract and the same
+identity shape, so the rest of the Worker does not care which one is active.
+
+## Security boundaries
+
+- Session cookie: host-only, `HttpOnly`, `SameSite=Lax`, `Secure` in production,
+  one hour.
+- API tokens: `stache_` prefix, stored as SHA-256, revocable, 1 hour–90 days.
+- CSRF: cookie writes need `X-Stache-CSRF: 1` and a matching `Origin`. Bearer
+  writes do not, because a bearer token is not ambient.
+- CSP: `default-src 'none'`, inline styles allowed, scripts only by hash or
+  same-origin, `frame-ancestors 'none'`, `base-uri 'none'`. `connect-src` is
+  `'self'` plus a per-stash allowlist.
+- Cache: gated content is `private`; public content may be cached.
+- Upload rejection: `.env`, `.dev.vars`, `.npmrc` and similar files never reach
+  R2.
+- Views grants: HMAC-SHA256 over a compact payload, typed by `kind` and stash,
+  so an `open` grant cannot be replayed as a `view` cookie.
+
+## Deliberate trade-offs
+
+- **Same origin by default.** Content and session share an origin unless you set
+  `CONTENT_ORIGIN`. Only admins upload in v1, so the content is trusted.
+- **No file history.** Re-uploading a path replaces it in place. Use a new slug
+  when you need an archive.
+- **Last write wins on files.** State has CAS and merge patches; files do not.
+- **Stash state is not versioned with files.** Re-uploads leave it alone.
+- **Roles are snapshotted on tokens.** Email rules are always live.
+- **One device code at a time per terminal.** The first successful poll wins.
+- **The markdown title owns the stache title.** Re-uploading a `.md` can rename
+  the display title; patch it afterwards if that is wrong.
+
+## Source map
+
+```text
+src/index.ts            routing, shell/content hosts, assets
+src/serve.ts            file serving, path normalization, Range
+src/auth/               Google + broker auth, sessions, tokens, view grants
+src/api/                device flow, stashes, upload, state
+src/durable/             StashState, TokenStore, StashRegistry
+src/pages/               layout, home, frame, gate, tokens, activate, error
+src/markdown-publish.ts upload/save → markdown render → manifest
+shared/                 markdown, permissions, manifests, types
+editor/                 TipTap + Yjs client and provider
+scripts/build-editor.mjs  esbuild bundle → src/generated/
+tests/                   vitest
+```

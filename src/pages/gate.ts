@@ -8,6 +8,8 @@ export interface GateOptions {
   manifest: StashManifest;
   origin: string;
   targetPath: string;
+  /** e.g. "Sign in with Google"; provider-neutral when a broker is in use. */
+  loginLabel?: string;
 }
 
 /**
@@ -17,7 +19,7 @@ export interface GateOptions {
  * and how an agent can authenticate via the device flow.
  */
 export function unauthorizedStashResponse(options: GateOptions): Response {
-  const { request, manifest, origin, targetPath } = options;
+  const { request, manifest, origin, targetPath, loginLabel = "Sign in" } = options;
   const accessSummary = describeAccess(manifest.access);
   const loginPath = `/auth/login?next=${encodeURIComponent(targetPath)}`;
   const fullUrl = `${origin}${targetPath}`;
@@ -35,7 +37,7 @@ export function unauthorizedStashResponse(options: GateOptions): Response {
 <h1>Sign in to view this stache</h1>
 <p class="lede"><code>/s/${escapeHtml(manifest.name)}/</code> is private. Access is granted to: <strong>${escapeHtml(accessSummary)}</strong>.</p>
 <p style="margin:0 0 28px;display:flex;gap:10px;flex-wrap:wrap">
-  <a class="btn" href="${escapeHtml(loginPath)}">Sign in with 1984</a>
+  <a class="btn" href="${escapeHtml(loginPath)}">${escapeHtml(loginLabel)}</a>
   <a class="btn ghost" href="/">Back to staches</a>
 </p>
 <div class="panel">

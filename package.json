@@ -3,10 +3,30 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Stashes: static artifacts and small stateful apps, served from Cloudflare Workers and R2.",
+  "description": "Self-hosted artifact server: markdown, HTML, PDFs and small stateful apps on Cloudflare Workers and R2.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1984vc/1984-stache.git"
+  },
+  "homepage": "https://github.com/1984vc/1984-stache#readme",
+  "bugs": {
+    "url": "https://github.com/1984vc/1984-stache/issues"
+  },
+  "keywords": [
+    "cloudflare-workers",
+    "r2",
+    "durable-objects",
+    "artifacts",
+    "markdown",
+    "oauth",
+    "google",
+    "collaborative-editor"
+  ],
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:1984": "wrangler deploy --config wrangler.1984.vc.jsonc",
     "deploy:dev": "wrangler deploy --config wrangler.dev.jsonc",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.build.json",
     "test": "vitest run",

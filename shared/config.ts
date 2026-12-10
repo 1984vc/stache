@@ -130,7 +130,7 @@ export function compileState(raw: StateYaml | undefined): CompiledState {
 }
 
 export function compileViewAccess(config: StashYaml): CompiledAccess {
-  // With no access block, any signed-in 1984 member can view. That is the
+  // With no access block, any signed-in member can view. That is the
   // expected default for an internal tool.
   return compileAccess(config.access, "access", true);
 }

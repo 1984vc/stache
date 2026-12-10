@@ -8,6 +8,7 @@ import { manifestBase } from "../shared/manifest";
 import { errorPage } from "./pages/error";
 import { unauthorizedStashResponse } from "./pages/gate";
 import { renderStashListing } from "./pages/listing";
+import { signInLabel } from "./site";
 
 /**
  * Turn the URL remainder after `/s/<name>/` into decoded segments. Rejects
@@ -97,6 +98,7 @@ export async function serveStash(
         manifest,
         origin: options.shellOrigin || requestOrigin(request, env),
         targetPath: url.pathname + url.search,
+        loginLabel: signInLabel(env),
       });
     }
     return errorPage(

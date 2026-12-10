@@ -3,7 +3,7 @@
  *
  * This is served from the Worker (not R2, not a stash) so it is available
  * without auth, before any stash exists, and with almost no latency. It is the
- * document an agent should fetch when it is told only "use stache.1984.vc".
+ * document an agent should fetch when it is told only "use stache.example.com".
  *
  * `{{ORIGIN}}` is replaced with the deployment's public origin per request so
  * the examples are copy-pasteable from prod and the workers.dev preview.
@@ -21,7 +21,7 @@ export const AGENT_GUIDE_PATHS = new Set([
 const GUIDE: string[] = [
   "# stache — publish a file, get a URL",
   "",
-  "stache is 1984's artifact server. It serves markdown docs, single-file HTML,",
+  "stache is a self-hosted artifact server. It serves markdown docs, single-file HTML,",
   "PDFs and built apps from Cloudflare R2 at `{{ORIGIN}}/s/<slug>/`. Every stache",
   "can also keep a small JSON state document.",
   "",
@@ -98,8 +98,8 @@ const GUIDE: string[] = [
   "   to 1 hour–90 days.",
   "",
   "2. Show the human `verification_uri_complete` (for example",
-  "   `{{ORIGIN}}/activate?code=ABCD-EFGH`). They sign in with Google and press",
-  "   Approve. The page shows the terminal code; they only compare it.",
+  "   `{{ORIGIN}}/activate?code=ABCD-EFGH`). They sign in and press Approve. The",
+  "   page shows the terminal code; they only compare it.",
   "",
   "3. Poll every `interval` seconds:",
   "",
@@ -125,8 +125,8 @@ const GUIDE: string[] = [
   "- **View and read state:** whoever the stache's access rules allow — public for",
   "  anonymous, otherwise the member/email/role rules (the default is members).",
   "- **Admin:** create, update and delete staches, and upload/delete files.",
-  "  Admins are configured on the Worker (`ADMIN_EMAILS`); production is",
-  "  `*@1984.vc`. A non-admin gets `403 {\"error\":\"forbidden\"}` on writes.",
+  "  Admins are configured on the Worker with `ADMIN_EMAILS` (email globs) and,",
+  "  optionally, `ADMIN_ROLES`. A non-admin gets `403 {\"error\":\"forbidden\"}` on writes.",
   "- **State write:** only accounts granted by the stache (`state.write`, or the",
   "  creator of a new stache). Being an admin does not imply this grant.",
   "",
@@ -143,7 +143,7 @@ const GUIDE: string[] = [
   "  `\"exact\":true` to keep a valid, free name verbatim — use it only when a URL",
   "  must be stable, because the name is then taken.",
   "- Omit `public` for members-only. Pass `public: true` for anonymous access.",
-  "- Optional `access`: `{\"members\":true,\"emails\":[\"*@1984.vc\"],\"roles\":[\"isAdmin\"]}`.",
+  "- Optional `access`: `{\"members\":true,\"emails\":[\"*@example.com\"],\"roles\":[\"isAdmin\"]}`.",
   "- A new stache is editable only by admins, and its creator may write",
   "  state. Anyone with view access can read it.",
   "- Response includes `name`, `url`, `visibility` and the upload template.",

@@ -47,7 +47,7 @@ Flags:
   --title <text>       Title when creating a stache.
   --public             Make the new stache public instead of members-only.
   --as <path>          Store a single upload under this path.
-  --url <origin>       stache origin (default https://stache.1984.vc).
+  --url <origin>       stache origin (default http://localhost:8787; override with STACHE_URL).
   --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 30d).
   --json               Machine-readable output.
 
