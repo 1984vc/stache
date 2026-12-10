@@ -38,11 +38,11 @@ Do not edit it by hand; the npm `pre*` hooks rebuild it.
 | --- | --- |
 | `src/index.ts` | routing, shell/content hosts, assets |
 | `src/auth/` | Google + broker auth, sessions, tokens, view grants |
-| `src/api/` | device flow, stash CRUD, uploads, state |
+| `src/api/` | device flow, stash CRUD, folders, uploads, state |
 | `src/durable/` | `StashState`, `TokenStore`, `StashRegistry` |
 | `src/pages/` | HTML shell, home, frame, gate, tokens, activate |
 | `editor/` | TipTap + Yjs editor client |
-| `shared/` | markdown rendering, permissions, manifests, types |
+| `shared/` | markdown rendering, permissions, manifests, folders, types |
 | `tests/` | vitest; Google OAuth tests generate their own keys and mock fetch |
 
 `wrangler.jsonc` is the generic self-hosted config. `wrangler.1984.vc.jsonc` is

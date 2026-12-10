@@ -27,6 +27,10 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
   and serves a browsable file list when a stache has more than one document.
   Markdown is published next to its source (`notes/plan.md` → `notes/plan.html`)
   and relative `.md` links keep working.
+- **Folders of staches.** `stache push deck.pdf --folder robots/vla` files a
+  stache in a nested tree (four levels), and `stache mv` or `stache mv-folder`
+  reorganizes it later. Folders are labels: every stache keeps its URL,
+  permissions and state wherever it moves.
 - **Private by default.** Public, members-only, email globs (`*@example.com`),
   roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
@@ -140,7 +144,8 @@ The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
 
 ### Browser
 
-- `/` — your staches, with a **New doc** button for admins.
+- `/` — your staches, with a **New doc** button for admins. Nested folders open
+  with `/?folder=robots/vla`; the search box filters across every folder.
 - `/s/<slug>/` — one stache in the shell toolbar: **Share**, **Files**, **Edit**
   (markdown, admins), **Delete** (admins), **Open ↗**. **Files** opens the
   folder view; `?view=files` does the same from a link.
@@ -156,14 +161,18 @@ token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
 ```bash
 stache login                  # device flow: approve in the browser
 stache whoami                 # account and admin status
-stache ls                     # visible staches
+stache ls                     # visible staches, with folders
+stache ls --folders           # the folder tree, with counts
 stache get <slug|url> [file]  # fetch to stdout
 stache push deck.pdf          # create + upload, prints the URL
+stache push x.pdf --folder robots/vla      # file the new stache under a folder
 stache push ./packet --to q4-review-a3f9   # folders, subdirectories, nested .md
-stache files q4-review-a3f9   # list files and the current landing page
+stache files q4-review-a3f9   # list files, folder and the current landing page
 stache entry q4-review-a3f9 --entry report.pdf  # pin the landing page
 stache entry q4-review-a3f9 --files             # pin the folder view
 stache entry q4-review-a3f9 --auto              # derive it from the file set
+stache mv q4-review-a3f9 robots/vla             # move one; the URL stays put
+stache mv-folder robots robotics                # rename a whole folder
 stache push notes.md --to q4-review-a3f9
 stache push deck.pdf --name q3-deck --exact
 stache push deck.pdf --public
