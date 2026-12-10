@@ -3,8 +3,15 @@
  * runtime dependencies so both tsconfigs can compile it.
  */
 
-export type StashKind = "app" | "markdown" | "static" | "file";
+export type StashKind = "app" | "markdown" | "static" | "file" | "collection";
 export type CspMode = "strict" | "relaxed" | "off";
+
+/**
+ * How a stache picks the page at `/s/<name>/`. `auto` derives it from the file
+ * set (see `deriveEntry`); `pinned` keeps the path an admin chose, and an empty
+ * pinned path means the folder view.
+ */
+export type EntryMode = "auto" | "pinned";
 
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_MAX_STATE_BYTES = 256 * 1024;
@@ -49,6 +56,8 @@ export interface StashManifest {
   kind: StashKind;
   /** Path inside the build that a bare `/s/<name>/` serves. Empty means a listing. */
   entry: string;
+  /** Defaults to `auto` for manifests written before this field existed. */
+  entryMode?: EntryMode;
   /** Content hash of the manifest and its files; changes on every edit. */
   buildId: string;
   builtAt: string;

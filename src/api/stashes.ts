@@ -41,6 +41,8 @@ export function handleStashMeta(
     title: manifest.title,
     description: manifest.description,
     kind: manifest.kind,
+    entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
     tags: manifest.tags,
     buildId: manifest.buildId,
     builtAt: manifest.builtAt,

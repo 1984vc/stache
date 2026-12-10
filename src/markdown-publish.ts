@@ -6,7 +6,7 @@ import {
   type RenderedMarkdown,
 } from "../shared/markdown";
 import { indexEntryFor } from "../shared/manifest";
-import { deriveEntry, isMarkdownPath } from "../shared/upload";
+import { deriveEntry, deriveKind, isMarkdownPath, looksLikeGeneratedDoc } from "../shared/upload";
 import { invalidateManifest } from "./manifests";
 import { registryStub } from "./clients";
 
@@ -47,6 +47,7 @@ function manifestIdentity(manifest: StashManifest): string {
     description: manifest.description,
     kind: manifest.kind,
     entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
     access: manifest.access,
     state: manifest.state,
     files: manifest.files
@@ -103,6 +104,31 @@ export async function publishMarkdownBody(
   const source = frontmatter ? `${frontmatter}\n${withBody}` : withBody;
   const builtAt = new Date().toISOString();
 
+  // The editor may be the first write after the renderer moved from
+  // `doc.md → index.html` to `doc.html`. Drop that stale generated page before
+  // deriving the new landing page, or it would keep winning.
+  if (
+    (manifest.entryMode ?? "auto") === "auto" &&
+    manifest.kind === "markdown" &&
+    manifest.entry === "index.html" &&
+    !manifest.files.some((file) => file.path === "index.md") &&
+    manifest.files.some((file) => file.path === "index.html")
+  ) {
+    try {
+      const legacy = await env.STACHE_BUCKET.get(`stashes/${manifest.name}/files/index.html`);
+      if (legacy && looksLikeGeneratedDoc(await legacy.text())) {
+        await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/index.html`);
+        manifest.files = manifest.files.filter((file) => file.path !== "index.html");
+        manifest.entry = "";
+      }
+    } catch (error) {
+      console.error(
+        "legacy markdown cleanup failed",
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
   const rendered = renderMarkdownSource({
     stash: manifest.name,
     path,
@@ -124,8 +150,9 @@ export async function publishMarkdownBody(
   }
 
   manifest.files = files;
-  manifest.kind = "markdown";
-  manifest.entry = deriveEntry(files, "index.html");
+  const entryMode = manifest.entryMode ?? "auto";
+  manifest.entry = deriveEntry(files, manifest.entry, entryMode);
+  manifest.kind = deriveKind(files, manifest.entry, manifest.kind);
   if (!manifest.title.trim()) manifest.title = rendered.title;
   if (!manifest.description.trim()) manifest.description = rendered.description;
 

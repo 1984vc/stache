@@ -83,7 +83,9 @@ export function renderStashFrame(options: FrameOptions): Response {
   const summary = describeAccess(manifest.access);
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
-  const mdFile = manifest.files.find((f) => /\.(md|markdown)$/i.test(f.path));
+  const mdFiles = manifest.files.filter((f) => /\.(md|markdown)$/i.test(f.path));
+  const mdFile = mdFiles[0];
+  const filesUrl = `${canonicalUrl}${canonicalUrl.includes("?") ? "&" : "?"}view=files`;
 
   const manageShareItem = admin
     ? `<div class="menu-sep"></div>
@@ -104,7 +106,11 @@ export function renderStashFrame(options: FrameOptions): Response {
     ? `<button class="btn danger" type="button" data-open-delete>Delete</button>`
     : "";
 
-  const editable = Boolean(admin && manifest.kind === "markdown" && mdFile);
+  // One source is unambiguous to edit before the editor can follow the page
+  // being viewed. Collections with several docs stay read-only in the shell.
+  const editable = Boolean(
+    admin && mdFiles.length === 1 && mdFile && (manifest.kind === "markdown" || manifest.kind === "collection"),
+  );
 
   const editButton = editable
     ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle>Edit</button>`
@@ -261,6 +267,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   </div>
   <div class="right">
     ${editButton}
+    <a class="btn" href="${escapeHtml(filesUrl)}" title="Browse every file in this stache">Files</a>
     <details class="menu" id="share-menu">
       <summary class="btn" id="share-summary">Share ▾</summary>
       <div class="menu-list">

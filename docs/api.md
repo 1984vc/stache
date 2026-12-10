@@ -58,7 +58,7 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/api/stashes` | none / view | Visible stashes as JSON |
 | `POST` | `/api/stashes` | admin | Create a stache |
 | `GET` | `/api/stashes/:name` | view | Metadata |
-| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, access, state rules |
+| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, access, state rules, landing page |
 | `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
 | `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
 | `DELETE` | `/api/stashes/:name/files/:path` | admin | Delete one file |
@@ -147,16 +147,52 @@ Authorization: Bearer …
 - One file per request; the body is stored as-is.
 - Paths may contain folders, up to 8 segments of 128 characters.
 - Re-uploading a path replaces that object; other files stay.
-- `.md` / `.markdown` is rendered to `index.html` with the doc template and the
-  raw markdown is also served. Front matter `title`/`description` are used while
-  the stache has no title yet.
-- `.html` is served as-is; inline script hashes are added to the stash CSP. An
+- `.md` / `.markdown` is rendered **next to its source** with the doc template:
+  `index.md` → `index.html`, `notes/plan.md` → `notes/plan.html`,
+  `notes/index.md` → `notes/index.html`. The raw markdown is also served, and
+  relative `.md` links in the rendered page become `.html`. Front matter
+  `title`/`description` are used while the stache has no title yet.
+- `.html` is served as-is; inline script hashes are added to the stache CSP. An
   omitted title is taken from the document's `<title>`.
-- A single-file stache serves the file at `/s/:name/`.
-- A multi-file stache with no entry page gets a generated listing.
 - Limits: 50 MB per file, 500 files / 500 MB per stache.
 - Uploading a `.md` into a stache that already has a live editor document resets
   that document and reloads open editors.
+- Deleting a `.md` also deletes the page rendered from it.
+
+### Landing page and folder view
+
+A bare `/s/:name/` is derived from the file **set**, not upload order:
+
+```text
+pinned entry?            → that path
+root index.html?         → index.html
+only one file?           → that file
+exactly one document?    → that document (a .md lands on its .html)
+otherwise                → the folder view
+```
+
+Documents are `.md` / `.markdown`, `.html` / `.htm` and `.pdf`. Images, fonts,
+CSS, JS and archives never count, and a generated `.html` page is not counted as
+a second document next to its `.md` source. A stache with no landing page has
+`kind: "collection"`. `/s/:name/?view=files` always opens the folder view, and
+every directory with files below it gets the same list instead of a 404.
+
+Pin the landing page when a link must keep showing the same file:
+
+```bash
+PATCH /api/stashes/:name
+{"entryMode": "pinned", "entry": "report.pdf"}
+
+PATCH /api/stashes/:name
+{"entryMode": "pinned", "entry": ""}          # pin the folder view
+
+PATCH /api/stashes/:name
+{"entryMode": "auto"}                          # derive it from the files
+```
+
+The entry path must exist. A `.md` path is accepted and stored as its rendered
+`.html`. `entryMode` defaults to `auto` for manifests created before it existed,
+so an ordinary push never silently unpins an admin's choice.
 
 ## State
 
@@ -217,9 +253,10 @@ anonymous browser are not redirected to a login page.
 - Paths are decoded and normalized segment by segment; `..`, encoded
   separators, null bytes and backslashes are rejected.
 - Directory indexes, markdown pretty URLs (`/s/x/page` → `page.html`), SPA
-  fallback and `404.html` work.
+  fallback and `404.html` work. A directory without `index.html` gets the
+  folder view, and `?view=files` forces it everywhere.
 - `Range` and `If-None-Match` are supported, so PDFs and video seek.
-- HTML stashes are served with a strict CSP and external links rewritten to
+- HTML staches are served with a strict CSP and external links rewritten to
   open in a new tab.
 - In the shell, `/s/:name/?raw=1` serves the file directly (bypassing the frame)
   to signed-in viewers with access.

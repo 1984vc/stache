@@ -12,8 +12,11 @@ import {
   decodeUploadPath,
   deriveEntry,
   deriveKind,
+  htmlPathForMarkdown,
   isMarkdownPath,
+  looksLikeGeneratedDoc,
   randomSuffix,
+  sanitizeUploadPath,
   slugifyName,
   suffixedName,
   titleFromFilename,
@@ -191,6 +194,7 @@ export async function handleCreateStash(
       description,
       kind: "file",
       entry: "",
+      entryMode: "auto",
       buildId: "",
       builtAt: new Date().toISOString(),
       tags: [],
@@ -259,8 +263,11 @@ export async function handleUpload(
   }
 
   const currentPaths = new Set(manifest.files.map((file) => file.path));
-  const additional = isMarkdownPath(path) && path !== "index.html" ? 1 : 0;
-  if (!currentPaths.has(path) && manifest.files.length + additional >= MAX_FILES) {
+  const nextPaths = new Set(currentPaths);
+  nextPaths.add(path);
+  if (isMarkdownPath(path)) nextPaths.add(htmlPathForMarkdown(path));
+  const additions = [...nextPaths].filter((candidate) => !currentPaths.has(candidate)).length;
+  if (manifest.files.length + additions > MAX_FILES) {
     return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
   }
   const total = manifest.files.reduce((sum, file) => sum + file.size, 0);
@@ -268,6 +275,9 @@ export async function handleUpload(
     return json({ error: "too_large", maxBytes: MAX_TOTAL_BYTES }, { status: 413 });
   }
 
+  const base = `stashes/${manifest.name}/files`;
+  const entryMode = manifest.entryMode ?? "auto";
+  const removals: string[] = [];
   const writes: { path: string; bytes: Uint8Array; contentType: string }[] = [];
   let files = [...manifest.files];
   let kind = manifest.kind;
@@ -277,6 +287,33 @@ export async function handleUpload(
   const scriptHashes = new Set(manifest.csp.scriptHashes);
 
   if (isMarkdownPath(path)) {
+    // Before the renderer wrote `doc.html` next to the source, every markdown
+    // stache rendered to `index.html`. The next push of that source replaces
+    // its own page, but the old one would otherwise win the landing page and
+    // serve stale content. Only remove it when it carries the doc template's
+    // markers, so an uploaded HTML page is never deleted.
+    if (
+      entryMode === "auto" &&
+      manifest.kind === "markdown" &&
+      manifest.entry === "index.html" &&
+      !currentPaths.has("index.md") &&
+      currentPaths.has("index.html")
+    ) {
+      try {
+        const legacy = await env.STACHE_BUCKET.get(`${base}/index.html`);
+        if (legacy && looksLikeGeneratedDoc(await legacy.text())) {
+          removals.push("index.html");
+          files = files.filter((file) => file.path !== "index.html");
+          if (entry === "index.html") entry = "";
+        }
+      } catch (error) {
+        console.error(
+          "legacy markdown cleanup failed",
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+
     const source = new TextDecoder().decode(bytes);
     const rendered = renderMarkdownSource({
       stash: name,
@@ -290,8 +327,6 @@ export async function handleUpload(
       writes.push(write);
       files = withStashFile(files, file);
     }
-    kind = "markdown";
-    entry = "index.html";
     // The document names the stache when it has no title yet. A title given at
     // create time, with PATCH, or in the browser is never overwritten by a
     // later upload; rename with `PATCH /api/stashes/<slug>`.
@@ -310,8 +345,6 @@ export async function handleUpload(
     const file = await makeStashFile(path, bytes, contentType);
     writes.push({ path, bytes, contentType });
     files = withStashFile(files, file);
-    kind = deriveKind(path, kind);
-    entry = deriveEntry(files, path === "index.html" ? "index.html" : manifest.entry);
     // A single-file report usually has a real `<title>` even when it is stored
     // as `index.html`; only fall back to the filename when it does not.
     if (!title) title = documentTitle || titleFromFilename(path);
@@ -321,7 +354,9 @@ export async function handleUpload(
     return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
   }
 
-  const base = `stashes/${manifest.name}/files`;
+  for (const removePath of removals) {
+    await env.STACHE_BUCKET.delete(`${base}/${removePath}`);
+  }
   for (const write of writes) {
     await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
@@ -329,8 +364,9 @@ export async function handleUpload(
   }
 
   manifest.files = files;
-  manifest.kind = kind;
-  manifest.entry = entry;
+  manifest.entryMode = entryMode;
+  manifest.entry = deriveEntry(files, entry, entryMode);
+  manifest.kind = deriveKind(files, manifest.entry, kind);
   manifest.title = title;
   manifest.description = description;
   manifest.csp = { ...manifest.csp, scriptHashes: [...scriptHashes] };
@@ -357,6 +393,7 @@ export async function handleUpload(
       buildId: manifest.buildId,
       kind: manifest.kind,
       entry: manifest.entry,
+      entryMode: manifest.entryMode ?? "auto",
       files: manifest.files.map((file) => ({
         path: file.path,
         size: file.size,
@@ -387,16 +424,48 @@ export async function handleDeleteFile(
     return json({ error: "not_found", message: `No file “${path}”.` }, { status: 404 });
   }
 
-  await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/${path}`);
+  const removedPaths = [path];
+  // Deleting a `.md` source also removes the page rendered from it; leaving a
+  // stale `.html` behind would keep serving content the admin deleted.
+  if (isMarkdownPath(path)) {
+    const rendered = htmlPathForMarkdown(path);
+    if (manifest.files.some((file) => file.path === rendered)) removedPaths.push(rendered);
+    // Same legacy layout as an upload: `doc.md` once rendered to index.html.
+    if (
+      (manifest.entryMode ?? "auto") === "auto" &&
+      manifest.kind === "markdown" &&
+      manifest.entry === "index.html" &&
+      !manifest.files.some((file) => file.path === "index.md") &&
+      manifest.files.some((file) => file.path === "index.html")
+    ) {
+      try {
+        const legacy = await env.STACHE_BUCKET.get(`stashes/${manifest.name}/files/index.html`);
+        if (legacy && looksLikeGeneratedDoc(await legacy.text())) removedPaths.push("index.html");
+      } catch {
+        /* best effort */
+      }
+    }
+  }
 
-  manifest.files = manifest.files.filter((file) => file.path !== path);
-  manifest.entry = deriveEntry(manifest.files, manifest.entry);
-  if (manifest.files.length === 0) manifest.kind = "file";
+  for (const removed of removedPaths) {
+    await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/${removed}`);
+  }
+
+  manifest.files = manifest.files.filter((file) => !removedPaths.includes(file.path));
+  const entryMode = manifest.entryMode ?? "auto";
+  if (entryMode === "pinned" && manifest.entry && removedPaths.includes(manifest.entry)) {
+    // The pinned landing page is gone; go back to deriving it.
+    manifest.entryMode = "auto";
+  }
+  manifest.entry = deriveEntry(manifest.files, manifest.entry, manifest.entryMode ?? "auto");
+  manifest.kind = deriveKind(manifest.files, manifest.entry, manifest.kind);
   await writeStashManifest(env, manifest);
 
   return json({
     name: manifest.name,
     entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
+    removed: removedPaths,
     files: manifest.files.map((file) => ({ path: file.path, size: file.size })),
   });
 }
@@ -434,6 +503,16 @@ export async function handleUpdateStash(
       ? body.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean).slice(0, 12)
       : undefined;
     const access = compileAccessInput(body.access);
+    if (
+      body.entryMode !== undefined &&
+      body.entryMode !== "auto" &&
+      body.entryMode !== "pinned"
+    ) {
+      throw new StashError("entryMode must be auto or pinned");
+    }
+    if (body.entry !== undefined && typeof body.entry !== "string") {
+      throw new StashError("entry must be a file path");
+    }
 
     if (title !== undefined) manifest.title = title;
     if (description !== undefined) manifest.description = description;
@@ -441,6 +520,33 @@ export async function handleUpdateStash(
     if (access) manifest.access = access;
     if (body.public === true) manifest.access = { ...manifest.access, public: true };
     if (body.public === false) manifest.access = { ...manifest.access, public: false };
+
+    if (typeof body.entry === "string") {
+      const requested = body.entry.trim();
+      if (requested === "") {
+        // An empty pinned entry means "always show the folder view".
+        manifest.entry = "";
+        manifest.entryMode = "pinned";
+      } else {
+        const sanitized = sanitizeUploadPath(requested.replace(/^\/+/, ""));
+        if (!sanitized) throw new StashError("entry must be a valid file path");
+        const target = isMarkdownPath(sanitized) ? htmlPathForMarkdown(sanitized) : sanitized;
+        if (!manifest.files.some((file) => file.path === target)) {
+          throw new StashError(`No file “${requested}” in this stache.`);
+        }
+        manifest.entry = target;
+        manifest.entryMode = "pinned";
+      }
+    } else if (body.entryMode === "auto") {
+      manifest.entryMode = "auto";
+      manifest.entry = deriveEntry(manifest.files, null, "auto");
+    } else if (body.entryMode === "pinned") {
+      if (manifest.entry && !manifest.files.some((file) => file.path === manifest.entry)) {
+        throw new StashError("that pinned entry no longer exists in this stache");
+      }
+      manifest.entryMode = "pinned";
+    }
+    manifest.kind = deriveKind(manifest.files, manifest.entry, manifest.kind);
 
     if (body.state !== undefined) {
       if (!body.state || typeof body.state !== "object" || Array.isArray(body.state)) {
@@ -474,6 +580,8 @@ export async function handleUpdateStash(
     title: manifest.title,
     description: manifest.description,
     tags: manifest.tags,
+    entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
     access: manifest.access,
     accessSummary: describeAccess(manifest.access),
     state: manifest.state,

@@ -164,7 +164,7 @@ How it works:
 - Uploaded HTML never gets the session cookie, because it is a different origin.
 
 Both hostnames need the same Access bypass treatment. External links in HTML
-stashes are rewritten at serve time to open in a new tab.
+staches are rewritten at serve time to open in a new tab.
 
 ## Sign-in policy and the first admin
 

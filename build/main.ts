@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { contentTypeFor } from "../shared/content-types";
 import { MAX_UPLOAD_BYTES, titleFromFilename } from "../shared/upload";
@@ -8,7 +8,9 @@ import {
   createStash,
   deleteStash,
   deviceLogin,
+  getStash,
   listStashes,
+  patchStash,
   readStoredToken,
   uploadFile,
   writeStoredToken,
@@ -20,8 +22,11 @@ interface Flags {
   name?: string;
   title?: string;
   as?: string;
+  entry?: string;
   public: boolean;
   exact: boolean;
+  files: boolean;
+  auto: boolean;
   json: boolean;
   ttl: number;
 }
@@ -37,7 +42,9 @@ Commands:
   login                Approve a token in the browser and store it locally.
   logout               Forget the stored token.
   whoami               Show the account the stored token acts as.
-  push <file...>       Create a stache (or --to one) and upload files.
+  push <path...>       Create a stache (or --to one) and upload files or folders.
+  files <name>         List a stache's files and its landing page.
+  entry <name>         Pin the landing page: --entry <path> | --files | --auto.
   rm <name>            Delete a stache and its files.
 
 Flags:
@@ -47,6 +54,9 @@ Flags:
   --title <text>       Title when creating a stache.
   --public             Make the new stache public instead of members-only.
   --as <path>          Store a single upload under this path.
+  --entry <path>       Pin this file as the landing page (entry command).
+  --files              Pin the folder view as the landing page (entry command).
+  --auto               Derive the landing page from the files (entry command).
   --url <origin>       stache origin (default http://localhost:8787; override with STACHE_URL).
   --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 30d).
   --json               Machine-readable output.
@@ -59,6 +69,8 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
   const flags: Flags = {
     public: false,
     exact: false,
+    files: false,
+    auto: false,
     json: false,
     ttl: DEFAULT_TTL_SECONDS,
   };
@@ -74,10 +86,11 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
       case "--to":
       case "--name":
       case "--title":
-      case "--as": {
+      case "--as":
+      case "--entry": {
         const value = argv[index + 1];
         if (!value) throw new Error(`${arg} needs a value`);
-        const key = arg.slice(2) as "url" | "to" | "name" | "title" | "as";
+        const key = arg.slice(2) as "url" | "to" | "name" | "title" | "as" | "entry";
         flags[key] = value;
         index += 1;
         break;
@@ -87,6 +100,12 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
         break;
       case "--exact":
         flags.exact = true;
+        break;
+      case "--files":
+        flags.files = true;
+        break;
+      case "--auto":
+        flags.auto = true;
         break;
       case "--ttl": {
         const value = argv[index + 1];
@@ -170,41 +189,156 @@ async function whoami(flags: Flags): Promise<number> {
   return 0;
 }
 
-async function push(files: string[], flags: Flags): Promise<number> {
-  if (files.length === 0) throw new Error("push needs at least one file");
-  if (flags.as && files.length > 1) throw new Error("--as only works with a single file");
+interface PendingUpload {
+  file: string;
+  uploadPath: string;
+  bytes?: Uint8Array;
+}
+
+async function collectUploads(input: string, base: string, out: PendingUpload[]): Promise<void> {
+  const info = await stat(input);
+  if (info.isDirectory()) {
+    const entries = (await readdir(input, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) {
+        console.error(`skipped hidden ${path.join(input, entry.name)}`);
+        continue;
+      }
+      await collectUploads(path.join(input, entry.name), base, out);
+    }
+    return;
+  }
+  if (!info.isFile()) {
+    console.error(`skipped ${input}`);
+    return;
+  }
+  out.push({
+    file: input,
+    uploadPath: path.relative(base, input).split(path.sep).join("/"),
+  });
+}
+
+function prettyName(value: string): string {
+  const words = value.replace(/[-_]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : "";
+}
+
+function htmlTitle(source: string): string {
+  const match = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(source);
+  return match ? (match[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
+}
+
+async function push(inputs: string[], flags: Flags): Promise<number> {
+  if (inputs.length === 0) throw new Error("push needs at least one file or folder");
+  if (flags.as && inputs.length > 1) throw new Error("--as only works with a single file");
 
   const base = baseUrl(flags.url);
   const token = await readStoredToken();
   if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
 
-  let name = flags.to ?? null;
-  for (const file of files) {
-    const bytes = new Uint8Array(await readFile(file));
-    if (bytes.byteLength === 0) throw new Error(`${file} is empty`);
+  const uploads: PendingUpload[] = [];
+  let folderSeed = "";
+  for (const input of inputs) {
+    const info = await stat(input);
+    if (info.isDirectory()) {
+      if (flags.as) throw new Error("--as only works with a single file");
+      if (!folderSeed) folderSeed = path.basename(path.resolve(input));
+      await collectUploads(input, input, uploads);
+    } else if (info.isFile()) {
+      uploads.push({ file: input, uploadPath: flags.as ?? path.basename(input) });
+    } else {
+      console.error(`skipped ${input}`);
+    }
+  }
+  if (uploads.length === 0) throw new Error("nothing to upload");
+  uploads.sort((a, b) => a.uploadPath.localeCompare(b.uploadPath));
+
+  for (const upload of uploads) {
+    const bytes = new Uint8Array(await readFile(upload.file));
+    if (bytes.byteLength === 0) throw new Error(`${upload.file} is empty`);
     if (bytes.byteLength > MAX_UPLOAD_BYTES) {
-      throw new Error(`${file} is ${formatBytes(bytes.byteLength)}; the upload limit is ${formatBytes(MAX_UPLOAD_BYTES)}`);
+      throw new Error(`${upload.file} is ${formatBytes(bytes.byteLength)}; the upload limit is ${formatBytes(MAX_UPLOAD_BYTES)}`);
     }
-    const uploadPath = flags.as ?? path.basename(file);
-
-    if (!name) {
-      const created = await createStash(base, token, {
-        name: flags.name,
-        seed: flags.name ? undefined : titleFromFilename(uploadPath),
-        exact: flags.exact,
-        title: flags.title,
-        public: flags.public,
-      });
-      name = created.name;
-      console.log(`created  ${name}  ${base}${created.url}`);
-    }
-
-    const result = await uploadFile(base, token, name, uploadPath, bytes, contentTypeFor(uploadPath));
-    const uploaded = result.files.find((entry) => entry.path === uploadPath);
-    console.log(`uploaded ${uploadPath}  ${uploaded ? formatBytes(uploaded.size) : ""}`.trimEnd());
+    upload.bytes = bytes;
   }
 
-  console.log(`\nlive at ${base}/s/${name}/`);
+  let name = flags.to ?? null;
+  if (!name) {
+    let title = flags.title;
+    if (!title) {
+      for (const upload of uploads) {
+        if (!/\.html?$/i.test(upload.uploadPath)) continue;
+        title = htmlTitle(new TextDecoder().decode((upload.bytes as Uint8Array).subarray(0, 262144)));
+        if (title) break;
+      }
+    }
+    if (!title && folderSeed) title = prettyName(folderSeed);
+    const first = uploads[0] as PendingUpload;
+    const created = await createStash(base, token, {
+      name: flags.name,
+      seed: flags.name ? undefined : folderSeed || titleFromFilename(first.uploadPath) || undefined,
+      exact: flags.exact,
+      title,
+      public: flags.public,
+    });
+    name = created.name;
+    console.log(`created  ${name}  ${base}${created.url}`);
+  }
+
+  let landing = "";
+  for (const upload of uploads) {
+    const result = await uploadFile(
+      base,
+      token,
+      name,
+      upload.uploadPath,
+      upload.bytes as Uint8Array,
+      contentTypeFor(upload.uploadPath),
+    );
+    landing = result.entry;
+    const uploaded = result.files.find((entry) => entry.path === upload.uploadPath);
+    console.log(`uploaded ${upload.uploadPath}  ${uploaded ? formatBytes(uploaded.size) : ""}`.trimEnd());
+  }
+
+  if (landing) console.log(`\nlanding  ${base}/s/${name}/${landing}`);
+  else console.log(`\nlanding  ${base}/s/${name}/?view=files`);
+  console.log(`live at ${base}/s/${name}/`);
+  return 0;
+}
+
+async function files(name: string | undefined, flags: Flags): Promise<number> {
+  if (!name) throw new Error("files needs a stache name");
+  const base = baseUrl(flags.url);
+  const token = await readStoredToken();
+  const stash = await getStash(base, token, name);
+  const entry = stash.entry;
+  console.log(`kind     ${stash.kind === "collection" ? "files" : stash.kind}`);
+  console.log(`landing  ${entry ? `${base}/s/${name}/${entry}` : `${base}/s/${name}/?view=files`}`);
+  console.log(`mode     ${stash.entryMode ?? "auto"}\n`);
+  for (const file of stash.files) {
+    const marker = file.path === entry ? "*" : " ";
+    console.log(`${marker} ${file.path.padEnd(46)} ${formatBytes(file.size).padStart(9)}  ${file.contentType}`);
+  }
+  return 0;
+}
+
+async function entry(name: string | undefined, flags: Flags): Promise<number> {
+  if (!name) throw new Error("entry needs a stache name");
+  const chosen = [flags.entry !== undefined, flags.files, flags.auto].filter(Boolean).length;
+  if (chosen === 0) throw new Error("entry needs --entry <path>, --files or --auto");
+  if (chosen > 1) throw new Error("use only one of --entry, --files or --auto");
+  const token = await readStoredToken();
+  if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
+  const body =
+    flags.entry !== undefined
+      ? { entryMode: "pinned", entry: flags.entry }
+      : flags.files
+        ? { entryMode: "pinned", entry: "" }
+        : { entryMode: "auto" };
+  const base = baseUrl(flags.url);
+  const stash = await patchStash(base, token, name, body);
+  if (stash.entry) console.log(`landing  ${base}/s/${name}/${stash.entry}`);
+  else console.log(`landing  ${base}/s/${name}/?view=files`);
   return 0;
 }
 
@@ -232,6 +366,10 @@ export async function runCli(argv: string[]): Promise<number> {
       return whoami(flags);
     case "push":
       return push(names, flags);
+    case "files":
+      return files(names[0], flags);
+    case "entry":
+      return entry(names[0], flags);
     case "rm":
       return rm(names[0], flags);
     default:

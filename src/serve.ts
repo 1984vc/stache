@@ -35,11 +35,24 @@ function parseSegments(raw: string): string[] | null {
 }
 
 function candidatePaths(manifest: StashManifest, segments: string[]): string[] {
-  if (segments.length === 0) return [manifest.entry, "index.html"];
+  if (segments.length === 0) {
+    const candidates: string[] = [];
+    if (manifest.entry) candidates.push(manifest.entry);
+    // A pinned empty entry means "show the folder view"; do not resurrect
+    // index.html behind the admin's back.
+    if ((manifest.entryMode ?? "auto") === "auto") candidates.push("index.html");
+    return candidates;
+  }
   const joined = segments.join("/");
-  const candidates = [joined, `${joined}/index.html`];
-  if (manifest.kind === "markdown") candidates.push(`${joined}.html`);
-  return candidates;
+  // `page` and `page.html` are the same document; markdown is published next
+  // to its source so `notes/plan` finds `notes/plan.html`.
+  return [joined, `${joined}/index.html`, `${joined}.html`];
+}
+
+/** Files below a directory, or the whole stache when `dir` is "". */
+function directoryFiles(files: StashFile[], dir: string): StashFile[] {
+  const prefix = dir ? `${dir}/` : "";
+  return files.filter((file) => file.path.startsWith(prefix));
 }
 
 function contentTypeFor(file: StashFile): string {
@@ -116,6 +129,12 @@ export async function serveStash(
     return errorPage(400, "Bad path", "That path is not valid.", session);
   }
 
+  // `?view=files` always shows the folder view for this directory, even when
+  // an entry page exists.
+  if (url.searchParams.get("view") === "files") {
+    return renderStashListing(manifest, session, options.frameAncestor, segments.join("/"));
+  }
+
   const fileMap = new Map(manifest.files.map((file) => [file.path, file]));
   let file: StashFile | undefined;
   for (const candidate of candidatePaths(manifest, segments)) {
@@ -133,14 +152,15 @@ export async function serveStash(
   }
 
   if (!file) {
+    // The root of a collection (no entry) and any directory with files below
+    // it get the folder view instead of a 404.
+    const dir = segments.join("/");
+    if (segments.length === 0 || directoryFiles(manifest.files, dir).length > 0) {
+      return renderStashListing(manifest, session, options.frameAncestor, dir);
+    }
     const fallback = fileMap.get("404.html");
     if (fallback) {
       return objectResponse(request, env, manifest, fallback, session, 404, options);
-    }
-    // A stash with no entry page (several loose files, or not yet filled)
-    // gets a generated listing instead of a 404.
-    if (segments.length === 0) {
-      return renderStashListing(manifest, session, options.frameAncestor);
     }
     const label = raw === "/" || raw === "" ? name : `${name}/${segments.join("/")}`;
     return errorPage(404, "Not found", `No file “${label}” in this stache.`, session);

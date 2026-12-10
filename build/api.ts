@@ -217,3 +217,30 @@ export interface ListResult {
 export function listStashes(base: string, token: string | null): Promise<ListResult> {
   return jsonRequest(`${base}/api/stashes`, { token });
 }
+
+export interface StashMeta {
+  name: string;
+  title: string;
+  description: string;
+  kind: string;
+  entry: string;
+  entryMode: "auto" | "pinned";
+  files: { path: string; size: number; contentType: string }[];
+}
+
+export function getStash(base: string, token: string | null, name: string): Promise<StashMeta> {
+  return jsonRequest(`${base}/api/stashes/${encodeURIComponent(name)}`, { token });
+}
+
+export function patchStash(
+  base: string,
+  token: string,
+  name: string,
+  body: Record<string, unknown>,
+): Promise<StashMeta> {
+  return jsonRequest(`${base}/api/stashes/${encodeURIComponent(name)}`, {
+    token,
+    method: "PATCH",
+    body,
+  });
+}

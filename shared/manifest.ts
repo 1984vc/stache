@@ -5,7 +5,8 @@ import {
   type StashManifest,
 } from "./types";
 
-const KINDS: StashKind[] = ["app", "markdown", "static", "file"];
+const KINDS: StashKind[] = ["app", "markdown", "static", "file", "collection"];
+const ENTRY_MODES = ["auto", "pinned"];
 
 export function isStashManifest(value: unknown): value is StashManifest {
   if (!value || typeof value !== "object") return false;
@@ -15,6 +16,7 @@ export function isStashManifest(value: unknown): value is StashManifest {
     typeof manifest.name === "string" &&
     typeof manifest.buildId === "string" &&
     typeof manifest.entry === "string" &&
+    (manifest.entryMode === undefined || ENTRY_MODES.includes(manifest.entryMode)) &&
     Array.isArray(manifest.files) &&
     KINDS.includes(manifest.kind as StashKind) &&
     Boolean(manifest.access) &&

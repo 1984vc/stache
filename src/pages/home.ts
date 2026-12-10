@@ -3,6 +3,10 @@ import { accessAllows } from "../../shared/permissions";
 import type { Identity, IndexEntry } from "../../shared/types";
 import { PAGE_CSP, page } from "./layout";
 
+function kindLabel(kind: IndexEntry["kind"]): string {
+  return kind === "collection" ? "files" : kind;
+}
+
 function relativeTime(iso: string): string {
   const then = Date.parse(iso);
   if (!Number.isFinite(then)) return "unknown";
@@ -39,7 +43,7 @@ export function renderHome(
     <h2>${escapeHtml(stash.title || stash.name)}</h2>
     <div class="badges">
       <span class="badge ${stash.access.public ? "public" : "private"}">${stash.access.public ? "public" : "private"}</span>
-      <span class="badge">${escapeHtml(stash.kind)}</span>
+      <span class="badge">${escapeHtml(kindLabel(stash.kind))}</span>
     </div>
   </div>
   <p>${escapeHtml(stash.description || "No description.")}</p>

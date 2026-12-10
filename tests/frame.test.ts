@@ -90,6 +90,7 @@ describe("renderStashFrame", () => {
     expect(html).toContain('data-copy-link="https://stache.example.com/s/q4-deck/"');
     expect(html).toContain("data-copy-prompt");
     expect(html).toContain('href="https://staches.example.com/s/q4-deck/"');
+    expect(html).toContain('href="https://stache.example.com/s/q4-deck/?view=files"');
     expect(html).toContain("data-open-share");
     expect(html).toContain('id="share-dialog"');
     expect(html).toContain("data-open-details");
