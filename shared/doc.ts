@@ -113,7 +113,11 @@ main{min-width:0}
 .mobile-nav summary{cursor:pointer;color:var(--muted);font-size:13px}
 .mobile-nav ul{list-style:none;margin:10px 0 0;padding:0;font-size:13px}
 .mobile-nav li{margin:6px 0}
-@media (min-width:1240px){.toc{display:block}}
+@media (min-width:1240px){
+  .toc{display:block}
+  /* .side, main and .toc each need a track, or the TOC wraps under the prose. */
+  .shell.with-toc{grid-template-columns:220px minmax(0,1fr) 200px;gap:44px;max-width:1320px}
+}
 @media (max-width:900px){
   .shell{grid-template-columns:1fr;gap:0;padding:24px 20px 72px}
   .side{display:none}
@@ -183,7 +187,7 @@ export function renderDocHtml(options: DocRenderOptions): string {
   <a class="back" href="/">← all stashes</a>
   <span class="crumb">/s/${escapeHtml(stash)}/</span>
 </div>
-<div class="shell">
+<div class="shell${toc.length ? " with-toc" : ""}">
   <aside class="side">
     <div class="site"><a href="${escapeHtml(pageHref(stash, "index.html"))}">${escapeHtml(siteTitle)}</a></div>
     ${description ? `<div class="desc">${escapeHtml(description)}</div>` : ""}

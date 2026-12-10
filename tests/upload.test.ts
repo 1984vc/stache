@@ -102,6 +102,40 @@ describe("worker markdown rendering", () => {
     expect(toc.map((entry) => entry.text)).toEqual(["Numbers"]);
   });
 
+  it("gives the TOC its own grid track so it is not stranded under the prose", () => {
+    const md = createMarkdown({ stash: "notes" });
+    const { html } = renderMarkdownPage({
+      md,
+      source: "## One\n\n## Two\n",
+      stash: "notes",
+      siteTitle: "Notes",
+      description: "",
+      pageTitle: "Notes",
+      pages: [],
+      currentPath: "index.html",
+      builtAt: "2026-01-01T00:00:00.000Z",
+      commit: null,
+    });
+    expect(html).toContain('class="shell with-toc"');
+    // Three explicit tracks: side, prose, toc.
+    expect(html).toContain(".shell.with-toc{grid-template-columns:220px minmax(0,1fr) 200px");
+
+    const plain = renderMarkdownPage({
+      md,
+      source: "just a paragraph\n",
+      stash: "notes",
+      siteTitle: "Notes",
+      description: "",
+      pageTitle: "Notes",
+      pages: [],
+      currentPath: "index.html",
+      builtAt: "2026-01-01T00:00:00.000Z",
+      commit: null,
+    });
+    expect(plain.html).toContain('class="shell"');
+    expect(plain.html).not.toContain("with-toc");
+  });
+
   it("escapes HTML unless it is enabled", () => {
     const off = createMarkdown({ stash: "x" });
     expect(renderMarkdownPage({ md: off, source: "<b>hi</b>", stash: "x", siteTitle: "x", description: "", pageTitle: "x", pages: [], currentPath: "index.html", builtAt: "2026-01-01T00:00:00.000Z", commit: null }).html).not.toContain("<b>hi</b>");
