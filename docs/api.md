@@ -1,8 +1,7 @@
 # HTTP API
 
-All routes are served by the Worker. `stache.1984.vc` and `/api/staches` are the
-maintainers' naming; the generic deployment uses `/api/stashes`. Both spellings
-are aliases in code, and the examples below use `/api/stashes`.
+All routes are served by the Worker. `/api/stashes` is the canonical prefix and
+`/api/staches` is an alias; the examples below use `/api/stashes`.
 
 ## Authentication
 
