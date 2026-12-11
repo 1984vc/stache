@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import type { IndexEntry } from "../../shared/types";
+import type { IndexEntry, Space } from "../../shared/types";
 import { STASH_NAME_RE } from "../../shared/types";
 import { indexEntryFor, isStashManifest } from "../../shared/manifest";
+import { isSpace, isValidSpaceId } from "../../shared/spaces";
 
 const PREFIX = "stashes/";
+const SPACES_PREFIX = "spaces/";
 /** How stale a listing may be before the object store is rescanned. */
 const FRESH_MS = 15_000;
 const SCAN_CONCURRENCY = 8;
@@ -17,6 +19,12 @@ interface EntryRow {
 
 interface MetaRow {
   value: string;
+  [key: string]: SqlStorageValue;
+}
+
+interface SpaceRow {
+  id: string;
+  json: string;
   [key: string]: SqlStorageValue;
 }
 
@@ -51,6 +59,12 @@ export class StashRegistry extends DurableObject<Env> {
           value TEXT NOT NULL
         );
       `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS spaces (
+          id TEXT PRIMARY KEY,
+          json TEXT NOT NULL
+        );
+      `);
     });
   }
 
@@ -75,7 +89,21 @@ export class StashRegistry extends DurableObject<Env> {
       .flatMap((row) => {
         try {
           const parsed = JSON.parse(row.json) as IndexEntry;
-          return [{ ...parsed, folder: parsed.folder ?? "" }];
+          return [{ ...parsed, folder: parsed.folder ?? "", space: parsed.space }];
+        } catch {
+          return [];
+        }
+      });
+  }
+
+  private readSpaceRows(): Space[] {
+    return this.ctx.storage.sql
+      .exec<SpaceRow>("SELECT id, json FROM spaces ORDER BY id")
+      .toArray()
+      .flatMap((row) => {
+        try {
+          const parsed = JSON.parse(row.json) as Space;
+          return isSpace(parsed) ? [parsed] : [];
         } catch {
           return [];
         }
@@ -86,6 +114,12 @@ export class StashRegistry extends DurableObject<Env> {
     if (!force && Date.now() - this.lastScanAt() < FRESH_MS) return this.readRows();
     await this.refresh();
     return this.readRows();
+  }
+
+  async listSpaces(force = false): Promise<Space[]> {
+    if (!force && Date.now() - this.lastScanAt() < FRESH_MS) return this.readSpaceRows();
+    await this.refresh();
+    return this.readSpaceRows();
   }
 
   async refresh(): Promise<void> {
@@ -105,7 +139,7 @@ export class StashRegistry extends DurableObject<Env> {
   }
 
   async upsert(entry: IndexEntry): Promise<void> {
-    if (!STASH_NAME_RE.test(entry.name)) return;
+    if (!STASH_NAME_RE.test(entry.name) || !isValidSpaceId(entry.space)) return;
     this.ctx.storage.sql.exec(
       "INSERT INTO entries (name, json) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET json = excluded.json",
       entry.name,
@@ -115,6 +149,19 @@ export class StashRegistry extends DurableObject<Env> {
 
   async remove(name: string): Promise<void> {
     this.ctx.storage.sql.exec("DELETE FROM entries WHERE name = ?", name);
+  }
+
+  async upsertSpace(space: Space): Promise<void> {
+    if (!isValidSpaceId(space.id)) return;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO spaces (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+      space.id,
+      JSON.stringify(space),
+    );
+  }
+
+  async removeSpace(id: string): Promise<void> {
+    this.ctx.storage.sql.exec("DELETE FROM spaces WHERE id = ?", id);
   }
 
   private async scan(): Promise<void> {
@@ -143,7 +190,46 @@ export class StashRegistry extends DurableObject<Env> {
     for (const entry of entries) {
       sql.exec("INSERT INTO entries (name, json) VALUES (?, ?)", entry.name, JSON.stringify(entry));
     }
+
+    const spaceIds = await this.listSpaceIds();
+    const spaces = await Promise.all(
+      spaceIds.map(async (id) => {
+        try {
+          const object = await this.env.STACHE_BUCKET.get(`${SPACES_PREFIX}${id}/space.json`);
+          if (!object) return null;
+          const parsed = (await object.json()) as unknown;
+          return isSpace(parsed) && parsed.id === id ? parsed : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    sql.exec("DELETE FROM spaces");
+    for (const space of spaces) {
+      if (space) sql.exec("INSERT INTO spaces (id, json) VALUES (?, ?)", space.id, JSON.stringify(space));
+    }
     this.setLastScan(Date.now());
+  }
+
+  private async listSpaceIds(): Promise<string[]> {
+    const ids = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.env.STACHE_BUCKET.list({
+        prefix: SPACES_PREFIX,
+        delimiter: "/",
+        cursor,
+      });
+      for (const prefix of page.delimitedPrefixes ?? []) {
+        const id = prefix.startsWith(SPACES_PREFIX)
+          ? prefix.slice(SPACES_PREFIX.length).replace(/\/$/, "")
+          : "";
+        if (id && isValidSpaceId(id)) ids.add(id);
+      }
+      if (!page.truncated || !page.cursor) break;
+      cursor = page.cursor;
+    }
+    return [...ids].sort();
   }
 
   private async listNames(): Promise<string[]> {

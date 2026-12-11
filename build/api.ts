@@ -1,7 +1,7 @@
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { CompiledAccess, IndexEntry } from "../shared/types";
+import type { CompiledAccess, IndexEntry, Space } from "../shared/types";
 
 export const DEFAULT_BASE_URL = "http://localhost:8787";
 
@@ -156,12 +156,15 @@ export interface CreateStashInput {
   description?: string;
   /** Virtual folder, e.g. `team/robots`; empty means the root. */
   folder?: string;
+  /** Space id; `me` (the default) is the caller's personal space. */
+  space?: string;
   public?: boolean;
   access?: CompiledAccess;
 }
 
 export interface CreateStashResult {
   name: string;
+  space: string;
   title: string;
   folder?: string;
   url: string;
@@ -212,6 +215,16 @@ export function deleteStash(base: string, token: string, name: string): Promise<
 
 export interface ListResult {
   stashes: IndexEntry[];
+  spaces: {
+    id: string;
+    name: string;
+    kind: "personal" | "team";
+    allowPublic: boolean;
+    search: Space["search"];
+    count: number;
+    url: string;
+  }[];
+  space: string | null;
   folders: { path: string; count: number }[];
   folder: string | null;
   signedIn: boolean;
@@ -223,13 +236,59 @@ export function listStashes(
   base: string,
   token: string | null,
   folder?: string,
+  space?: string,
 ): Promise<ListResult> {
-  const query = folder === undefined ? "" : `?folder=${encodeURIComponent(folder)}`;
+  const params = new URLSearchParams();
+  if (space) params.set("space", space);
+  if (folder !== undefined) params.set("folder", folder);
+  const query = params.toString() ? `?${params.toString()}` : "";
   return jsonRequest(`${base}/api/stashes${query}`, { token });
+}
+
+export interface SpaceListItem extends Space {
+  accessSummary: string;
+  count: number;
+  url: string;
+  deletable: boolean;
+}
+
+export async function listSpaces(base: string, token: string): Promise<SpaceListItem[]> {
+  const result = await jsonRequest<{ spaces: SpaceListItem[] }>(`${base}/api/spaces`, { token });
+  return result.spaces;
+}
+
+export function createSpace(
+  base: string,
+  token: string,
+  body: { id?: string; name: string; emails?: string[]; allowPublic?: boolean },
+): Promise<SpaceListItem> {
+  return jsonRequest(`${base}/api/spaces`, { token, body });
+}
+
+export function patchSpace(
+  base: string,
+  token: string,
+  id: string,
+  body: Record<string, unknown>,
+): Promise<SpaceListItem> {
+  return jsonRequest(`${base}/api/spaces/${encodeURIComponent(id)}`, {
+    token,
+    method: "PATCH",
+    body,
+  });
+}
+
+export function deleteSpace(base: string, token: string, id: string): Promise<unknown> {
+  return jsonRequest(`${base}/api/spaces/${encodeURIComponent(id)}?force=1`, {
+    token,
+    method: "DELETE",
+  });
 }
 
 export interface StashMeta {
   name: string;
+  space: string;
+  spaceName?: string;
   title: string;
   description: string;
   kind: string;
@@ -257,6 +316,7 @@ export function patchStash(
 }
 
 export interface MoveFolderResult {
+  space: string;
   from: string;
   to: string;
   moved: number;
@@ -266,12 +326,13 @@ export interface MoveFolderResult {
 export function moveFolder(
   base: string,
   token: string,
+  space: string,
   from: string,
   to: string,
 ): Promise<MoveFolderResult> {
   return jsonRequest(`${base}/api/folders/move`, {
     token,
     method: "POST",
-    body: { from, to },
+    body: { space, from, to },
   });
 }

@@ -5,8 +5,8 @@ import {
   renderMarkdownSource,
   type RenderedMarkdown,
 } from "../shared/markdown";
-import { indexEntryFor } from "../shared/manifest";
-import { deriveEntry, deriveKind, isMarkdownPath, looksLikeGeneratedDoc } from "../shared/upload";
+import { indexEntryFor, manifestBase, manifestKey } from "../shared/manifest";
+import { deriveEntry, deriveKind, isMarkdownPath } from "../shared/upload";
 import { invalidateManifest } from "./manifests";
 import { registryStub } from "./clients";
 
@@ -43,6 +43,7 @@ export function withStashFile(files: StashFile[], file: StashFile): StashFile[] 
 function manifestIdentity(manifest: StashManifest): string {
   return JSON.stringify({
     name: manifest.name,
+    space: manifest.space,
     title: manifest.title,
     description: manifest.description,
     kind: manifest.kind,
@@ -61,7 +62,7 @@ export async function writeStashManifest(env: Env, manifest: StashManifest): Pro
   manifest.buildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
   manifest.builtAt = new Date().toISOString();
   await env.STACHE_BUCKET.put(
-    `stashes/${manifest.name}/latest.json`,
+    manifestKey(manifest.name),
     JSON.stringify(manifest, null, 2) + "\n",
     { httpMetadata: { contentType: "application/json" } },
   );
@@ -105,31 +106,6 @@ export async function publishMarkdownBody(
   const source = frontmatter ? `${frontmatter}\n${withBody}` : withBody;
   const builtAt = new Date().toISOString();
 
-  // The editor may be the first write after the renderer moved from
-  // `doc.md → index.html` to `doc.html`. Drop that stale generated page before
-  // deriving the new landing page, or it would keep winning.
-  if (
-    (manifest.entryMode ?? "auto") === "auto" &&
-    manifest.kind === "markdown" &&
-    manifest.entry === "index.html" &&
-    !manifest.files.some((file) => file.path === "index.md") &&
-    manifest.files.some((file) => file.path === "index.html")
-  ) {
-    try {
-      const legacy = await env.STACHE_BUCKET.get(`stashes/${manifest.name}/files/index.html`);
-      if (legacy && looksLikeGeneratedDoc(await legacy.text())) {
-        await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/index.html`);
-        manifest.files = manifest.files.filter((file) => file.path !== "index.html");
-        manifest.entry = "";
-      }
-    } catch (error) {
-      console.error(
-        "legacy markdown cleanup failed",
-        error instanceof Error ? error.message : error,
-      );
-    }
-  }
-
   const rendered = renderMarkdownSource({
     stash: manifest.name,
     path,
@@ -145,7 +121,7 @@ export async function publishMarkdownBody(
   }
 
   for (const write of rendered.files) {
-    await env.STACHE_BUCKET.put(`stashes/${manifest.name}/files/${write.path}`, write.bytes, {
+    await env.STACHE_BUCKET.put(`${manifestBase(manifest)}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
     });
   }

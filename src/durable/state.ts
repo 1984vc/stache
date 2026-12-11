@@ -17,6 +17,7 @@ import {
   type SnapshotMessage,
 } from "../../editor/protocol";
 import { loadManifest } from "../manifests";
+import { manifestBase } from "../../shared/manifest";
 import {
   frontMatterBlock,
   markdownSourceFile,
@@ -483,7 +484,14 @@ export class StashState extends DurableObject<Env> {
     stash: string,
     path: string,
   ): Promise<{ found: boolean; body: string; frontmatter: string }> {
-    const object = await this.env.STACHE_BUCKET.get(`stashes/${stash}/files/${path}`);
+    const manifest = await loadManifest(this.env, stash);
+    if (!manifest) return { found: false, body: "", frontmatter: "" };
+    let object: R2ObjectBody | null;
+    try {
+      object = await this.env.STACHE_BUCKET.get(`${manifestBase(manifest)}/${path}`);
+    } catch {
+      return { found: false, body: "", frontmatter: "" };
+    }
     if (!object) return { found: false, body: "", frontmatter: "" };
     const source = await object.text();
     return {

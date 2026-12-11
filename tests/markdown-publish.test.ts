@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Env } from "../src/env";
 import { publishMarkdownBody } from "../src/markdown-publish";
-import { renderMarkdownSource } from "../shared/markdown";
 import { MANIFEST_SCHEMA_VERSION, type StashManifest } from "../shared/types";
 
 function fakeEnv(initial: Record<string, string>) {
@@ -35,6 +34,7 @@ function manifest(entry: string, files: StashManifest["files"]): StashManifest {
   return {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     name: "legacy",
+    space: "1984",
     title: "Legacy",
     description: "",
     kind: "markdown",
@@ -56,48 +56,18 @@ const mdFile = {
   sha256: "0".repeat(64),
   contentType: "text/markdown; charset=utf-8",
 };
-
 describe("publishMarkdownBody", () => {
-  it("replaces the legacy index.html render with the page next to the source", async () => {
-    const legacyHtml = new TextDecoder().decode(
-      renderMarkdownSource({
-        stash: "legacy",
-        path: "demo.md",
-        source: "# Old\n",
-        description: "",
-        builtAt: "2026-12-10T00:00:00.000Z",
-      }).files.find((file) => file.path === "demo.html")?.bytes,
-    );
-    const { env, objects } = fakeEnv({
-      "stashes/legacy/files/index.html": legacyHtml,
-    });
-    const stash = manifest("index.html", [
-      mdFile,
-      { path: "index.html", size: legacyHtml.length, sha256: "1".repeat(64), contentType: "text/html" },
-    ]);
+  it("writes the source and rendered page under the space prefix", async () => {
+    const { env, objects } = fakeEnv({});
+    const stash = manifest("index.html", []);
 
     await publishMarkdownBody(env, stash, "demo.md", "# New\n", "");
 
     expect(stash.entry).toBe("demo.html");
     expect(stash.kind).toBe("markdown");
     expect(stash.files.map((file) => file.path).sort()).toEqual(["demo.html", "demo.md"]);
-    expect(objects.has("stashes/legacy/files/index.html")).toBe(false);
-    expect(objects.has("stashes/legacy/files/demo.html")).toBe(true);
-  });
-
-  it("keeps an uploaded index.html that does not carry the doc template markers", async () => {
-    const { env, objects } = fakeEnv({
-      "stashes/legacy/files/index.html": "<!doctype html><body>a real report</body>",
-    });
-    const stash = manifest("index.html", [
-      mdFile,
-      { path: "index.html", size: 30, sha256: "1".repeat(64), contentType: "text/html" },
-    ]);
-
-    await publishMarkdownBody(env, stash, "demo.md", "# New\n", "");
-
-    expect(stash.entry).toBe("index.html");
-    expect(stash.files.map((file) => file.path).sort()).toEqual(["demo.html", "demo.md", "index.html"]);
-    expect(objects.has("stashes/legacy/files/index.html")).toBe(true);
+    expect(objects.has("spaces/1984/stashes/legacy/files/demo.html")).toBe(true);
+    expect(objects.has("spaces/1984/stashes/legacy/files/demo.md")).toBe(true);
+    expect(objects.has("stashes/legacy/latest.json")).toBe(true);
   });
 });

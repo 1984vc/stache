@@ -1,4 +1,10 @@
-import type { CompiledAccess, MaybeIdentity } from "./types";
+import type {
+  CompiledAccess,
+  CompiledState,
+  MaybeIdentity,
+  Space,
+  StashManifest,
+} from "./types";
 
 /**
  * Email glob matching. `*` matches any run of characters, everything else is
@@ -83,4 +89,82 @@ export function describeAccess(access: CompiledAccess): string {
   if (access.emails.length) parts.push(access.emails.join(", "));
   if (access.roles.length) parts.push(access.roles.map((role) => `role:${role}`).join(", "));
   return parts.length ? parts.join(", ") : "nobody";
+}
+
+// ---------------------------------------------------------------------------
+// Spaces
+//
+// Every read and write goes through these helpers. A future full-access bot
+// identity belongs here, in one place, rather than widening `isAdmin`.
+// ---------------------------------------------------------------------------
+
+/** Is the caller a member of this space at all? */
+export function spaceAllows(space: Space, identity: MaybeIdentity): boolean {
+  return accessAllows(space.access, identity);
+}
+
+/** Admins manage all team spaces, but never another account's personal space. */
+export function canAdministerSpace(
+  space: Space,
+  identity: MaybeIdentity,
+  isAdmin: boolean,
+): boolean {
+  if (!isAdmin) return false;
+  if (space.kind === "team") return true;
+  return Boolean(identity) && spaceAllows(space, identity);
+}
+
+/** Should the space appear in `/api/spaces` and the UI switcher? */
+export function canSeeSpace(space: Space, identity: MaybeIdentity, isAdmin: boolean): boolean {
+  if (!identity) return false;
+  return canAdministerSpace(space, identity, isAdmin) || spaceAllows(space, identity);
+}
+
+/**
+ * Can the caller read this stache?
+ *
+ * - An explicit public link works only when the space also allows public links.
+ * - Global admins read any stache in a team space.
+ * - Otherwise the caller must be a space member *and* satisfy the stache rules.
+ *   For a personal space this is the owner-only boundary, even for admins.
+ */
+export function canRead(
+  manifest: Pick<StashManifest, "access">,
+  space: Space,
+  identity: MaybeIdentity,
+  isAdmin: boolean,
+): boolean {
+  if (!space) return false;
+  if (space.allowPublic && manifest.access.public) return true;
+  if (space.kind === "team" && isAdmin) return true;
+  return spaceAllows(space, identity) && accessAllows(manifest.access, identity);
+}
+
+/**
+ * Can the caller create, upload, move or delete staches in this space?
+ * Admin-only by design; the space check is what keeps personal spaces private.
+ */
+export function canWrite(space: Space, identity: MaybeIdentity, isAdmin: boolean): boolean {
+  if (!isAdmin) return false;
+  if (space.kind === "team") return true;
+  return spaceAllows(space, identity);
+}
+
+/**
+ * Can the caller write a stache's state document?
+ *
+ * `state.write.members` means "members of this space", not any signed-in user.
+ * Explicit email and role grants still apply on their own.
+ */
+export function canWriteState(
+  state: CompiledState,
+  space: Space,
+  identity: MaybeIdentity,
+): boolean {
+  if (!identity) return false;
+  if (!state.enabled || !state.write) return false;
+  if (state.write.members && spaceAllows(space, identity)) return true;
+  if (state.write.emails.some((pattern) => globMatch(pattern, identity.email))) return true;
+  if (state.write.roles.some((role) => hasRole(identity, role))) return true;
+  return false;
 }

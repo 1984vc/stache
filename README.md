@@ -27,10 +27,13 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
   and serves a browsable file list when a stache has more than one document.
   Markdown is published next to its source (`notes/plan.md` → `notes/plan.html`)
   and relative `.md` links keep working.
-- **Folders of staches.** `stache push deck.pdf --folder robots/vla` files a
-  stache in a nested tree (four levels), and `stache mv` or `stache mv-folder`
-  reorganizes it later. Folders are labels: every stache keeps its URL,
-  permissions and state wherever it moves.
+- **Spaces.** Every stache belongs to one space: a Personal space that only
+  its owner can read, or a team space with email/role membership. The space
+  switcher scopes the index; folders never cross spaces.
+- **Folders of staches.** `stache push deck.pdf --space 1984 --folder robots/vla`
+  files a stache in a nested tree (four levels), and `stache mv` or
+  `stache mv-folder` reorganizes it later. Folders are labels: every stache
+  keeps its URL, permissions and state wherever it moves.
 - **Private by default.** Public, members-only, email globs (`*@example.com`),
   roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
@@ -144,8 +147,10 @@ The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
 
 ### Browser
 
-- `/` — your staches, with a **New doc** button for admins. Nested folders open
-  with `/?folder=robots/vla`; the search box filters across every folder.
+- `/` — the space switcher (All spaces, Personal, team spaces) and your
+  staches, with a **New doc** button for admins. Nested folders open with
+  `/?space=1984&folder=robots/vla`; the search box filters across every folder.
+  Anonymous visitors get a sign-in page, not a stache list.
 - `/s/<slug>/` — one stache in the shell toolbar: **Share**, **Files**, **Edit**
   (markdown, admins), **Delete** (admins), **Open ↗**. **Files** opens the
   folder view; `?view=files` does the same from a link.
@@ -161,18 +166,20 @@ token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
 ```bash
 stache login                  # device flow: approve in the browser
 stache whoami                 # account and admin status
-stache ls                     # visible staches, with folders
-stache ls --folders           # the folder tree, with counts
+stache spaces                 # spaces, kinds and counts
+stache ls --space 1984        # staches in a space, with folders
+stache ls --space 1984 --folders           # the folder tree, with counts
 stache get <slug|url> [file]  # fetch to stdout
-stache push deck.pdf          # create + upload, prints the URL
-stache push x.pdf --folder robots/vla      # file the new stache under a folder
+stache push deck.pdf          # create + upload to Personal, prints the URL
+stache push deck.pdf --space 1984          # create + upload in a team space
+stache push x.pdf --space 1984 --folder robots/vla   # file it under a folder
 stache push ./packet --to q4-review-a3f9   # folders, subdirectories, nested .md
-stache files q4-review-a3f9   # list files, folder and the current landing page
+stache files q4-review-a3f9   # files, space, folder and the current landing page
 stache entry q4-review-a3f9 --entry report.pdf  # pin the landing page
 stache entry q4-review-a3f9 --files             # pin the folder view
 stache entry q4-review-a3f9 --auto              # derive it from the file set
 stache mv q4-review-a3f9 robots/vla             # move one; the URL stays put
-stache mv-folder robots robotics                # rename a whole folder
+stache mv-folder --space 1984 robots robotics   # rename a folder in one space
 stache push notes.md --to q4-review-a3f9
 stache push deck.pdf --name q3-deck --exact
 stache push deck.pdf --public
@@ -201,11 +208,15 @@ curl -s -X POST https://stache.example.com/api/auth/device \
   -H 'content-type: application/json' \
   -d '{"name":"laptop","ttl_seconds":2592000}'
 
-# Create a stache
+# Spaces you can see
+curl -s -H "authorization: Bearer $STACHE_TOKEN" \
+  https://stache.example.com/api/spaces
+
+# Create a stache in a team space (omit space for Personal)
 curl -s -X POST https://stache.example.com/api/stashes \
   -H "authorization: Bearer $STACHE_TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"name":"q4-review","exact":true,"title":"Q4 review"}'
+  -d '{"space":"1984","name":"q4-review","exact":true,"title":"Q4 review"}'
 
 # Upload one file
 curl -s -X PUT "https://stache.example.com/api/stashes/q4-review/files/deck.pdf" \
@@ -223,7 +234,15 @@ error codes.
 
 ### Permissions
 
-Every stache compiles its access rule into its manifest:
+Every stache belongs to one space, and its access rule is compiled into its
+manifest. A stache is readable only when both layers allow it:
+
+- **Personal spaces** are owner-only. Another global admin cannot read them.
+- **Team spaces** are readable by their access rules; global admins read every
+  team space. `allowPublic` is a kill switch: a stache's `public: true` link
+  only works when its space also allows public links.
+
+Inside a team space, a stache compiles its own rule:
 
 ```json
 {
@@ -234,8 +253,9 @@ Every stache compiles its access rule into its manifest:
 }
 ```
 
-- **No access block** → any signed-in user can view (the internal-tool default).
-- **`public: true`** → anonymous visitors can view. It does not imply writes.
+- **No access block** → members of the space can view (the internal-tool default).
+- **`public: true`** → anonymous visitors can view, if the space allows public
+  links. It does not imply writes.
 - **`emails`** are globs: `*` matches any run, the whole address must match,
   case-insensitive. `*@example.com` is one domain; `*@*.example.com` includes
   subdomains.
@@ -243,16 +263,20 @@ Every stache compiles its access rule into its manifest:
   mode does. Use email rules with Google.
 - All rules are OR'd. An empty rule list means nobody.
 
-There are three separate axes:
+There are four separate axes:
 
 | Ability | Configured where |
 | --- | --- |
-| View a stache and read its state | `access` in the manifest |
-| Write the stache's state | `state.write` in the manifest |
-| Create, upload to and delete staches | `ADMIN_EMAILS` / `ADMIN_ROLES` on the Worker |
+| See a space | `space.access` in `spaces/<id>/space.json` |
+| View a stache and read its state | `access` in the manifest, plus space membership |
+| Write the stache's state | `state.write` in the manifest (`members` means space members) |
+| Create, upload to and delete staches | `ADMIN_EMAILS` / `ADMIN_ROLES`, scoped to the space |
 
 Write rules are explicit: no `state.write` block means nobody writes, not even
 on a public stache. Anonymous writes are never allowed.
+
+Staches never move between spaces. `stache push --to` inherits the stache's
+space; passing a conflicting `--space` is rejected.
 
 ### State for apps and agents
 

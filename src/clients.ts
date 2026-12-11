@@ -1,5 +1,5 @@
 import type { Env } from "./env";
-import type { IndexEntry, StateDocument } from "../shared/types";
+import type { IndexEntry, Space, StateDocument } from "../shared/types";
 import type { AuditEntry, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
 import type { DeviceApproval, DeviceInfo, DevicePoll, TokenIdentity, TokenSummary } from "./durable/tokens";
 
@@ -52,13 +52,27 @@ export interface TokenStub {
 
 export interface RegistryStub {
   list(force?: boolean): Promise<IndexEntry[]>;
+  listSpaces(force?: boolean): Promise<Space[]>;
   refresh(): Promise<void>;
   upsert(entry: IndexEntry): Promise<void>;
   remove(name: string): Promise<void>;
+  upsertSpace(space: Space): Promise<void>;
+  removeSpace(id: string): Promise<void>;
+}
+
+/**
+ * Bump this when the catalog layout changes. It is mixed into the StashState
+ * object id so a reused stache name cannot inherit an old state document,
+ * audit log or collaborative draft from a wiped bucket.
+ */
+export const STATE_GENERATION = "v2";
+
+export function stateObjectName(name: string): string {
+  return `${STATE_GENERATION}:${name}`;
 }
 
 export function stateStub(env: Env, name: string): StateStub {
-  return env.STASH_STATE.get(env.STASH_STATE.idFromName(name)) as unknown as StateStub;
+  return env.STASH_STATE.get(env.STASH_STATE.idFromName(stateObjectName(name))) as unknown as StateStub;
 }
 
 export function tokenStub(env: Env): TokenStub {

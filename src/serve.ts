@@ -2,7 +2,9 @@ import type { Env } from "./env";
 import { redirect, requestOrigin, wantsHtml } from "./http";
 import { cspFor } from "./csp";
 import { loadManifest } from "./manifests";
-import { accessAllows } from "../shared/permissions";
+import { loadSpace } from "./spaces";
+import { canRead } from "../shared/permissions";
+import { isAdmin } from "./admin";
 import type { Identity, StashFile, StashManifest } from "../shared/types";
 import { manifestBase } from "../shared/manifest";
 import { errorPage } from "./pages/error";
@@ -99,8 +101,12 @@ export async function serveStash(
   if (!manifest) {
     return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
   }
+  const space = await loadSpace(env, manifest.space);
+  if (!space) {
+    return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
+  }
 
-  if (!accessAllows(manifest.access, session)) {
+  if (!canRead(manifest, space, session, isAdmin(env, session))) {
     if (!session) {
       const url = new URL(request.url);
       if (options.shellOrigin && wantsHtml(request)) {

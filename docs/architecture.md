@@ -36,15 +36,23 @@ why.
 4. **One Worker, two hostnames.** The shell and the content origin are the same
    code, selected by `Host`. That keeps cookies, CSP and the state bridge under
    one deployable.
-5. **Fail closed.** Empty admin lists, empty access rules and missing write
-   grants mean nobody.
+5. **Fail closed.** Empty admin lists, empty access rules, missing space records
+   and missing write grants mean nobody.
+6. **Spaces first.** Every stache belongs to exactly one space. Personal spaces
+   are owner-only; team spaces are admin-managed and read by their access rules.
+   Folders organize staches *inside* a space, never across spaces.
 
 ## Storage layout
 
 ```text
-stashes/<name>/files/<path>     mutable objects, one per uploaded file
-stashes/<name>/latest.json      the manifest the Worker serves
+spaces/<space>/space.json                     space record (personal or team)
+spaces/<space>/stashes/<name>/files/<path>    mutable objects, one per uploaded file
+stashes/<name>/latest.json                    the manifest the Worker serves
 ```
+
+The payload lives under its space so deleting a space can delete one prefix.
+The manifest catalog stays flat and name-addressed, so `/s/<name>/` remains an
+O(1) lookup and a future cross-space copy can preserve the URL.
 
 A manifest is compiled at upload time:
 
@@ -52,6 +60,7 @@ A manifest is compiled at upload time:
 {
   "schemaVersion": 1,
   "name": "q4-review",
+  "space": "1984",
   "title": "Q4 review",
   "kind": "markdown",
   "folder": "robots/vla",
@@ -68,9 +77,10 @@ A manifest is compiled at upload time:
 }
 ```
 
-The manifest is a **compiled snapshot** of the rules, not a pointer to a
-database row. A permission change rewrites it and applies immediately (with a
-30-second Worker cache).
+`space` is required by `isStashManifest`; a manifest without a valid space is
+ignored rather than served. The manifest is a **compiled snapshot** of the
+rules, not a pointer to a database row. A permission change rewrites it and
+applies immediately (with a 30-second Worker cache).
 
 `entry` is the path served at `/s/<name>/`; `entryMode` is `auto` or `pinned`.
 In `auto` mode the landing page is a pure function of the file set: root
@@ -79,13 +89,47 @@ folder view (`kind: "collection"`). A pin is stored so later uploads cannot
 silently move a shared link. Manifests written before `entryMode` existed are
 read as `auto`.
 
-`folder` is where the stache appears in the home index, up to four levels
+`folder` is where the stache appears inside its space, up to four levels
 (`team/robots/vla`); `""` is the root. It is deliberately **not** part of the
 URL: moving a stache rewrites one string on its manifest, leaving its R2
 objects, permissions, state document and `/s/<name>/` link untouched. Folders
 are projections of the manifests — the registry already caches every
 `IndexEntry`, so the tree is built without a second index, and a folder that
 holds nothing visible simply does not exist for that viewer.
+
+### Spaces
+
+A space record lives at `spaces/<id>/space.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "1984",
+  "name": "1984",
+  "kind": "team",
+  "access": { "public": false, "members": false, "emails": ["*@1984.vc"], "roles": [] },
+  "allowPublic": true,
+  "search": { "enabled": false, "status": "disabled", "syncInterval": 900, "ocr": false },
+  "createdAt": "2026-12-11T00:00:00.000Z",
+  "createdBy": "mdp@1984.vc"
+}
+```
+
+- **Personal spaces** (`kind: "personal"`) are provisioned for admins on login
+  (and lazily on the spaces API). Their id is
+  `personal-<sha256(lowercased email)[0..12]>`, so the address never appears in
+  an API id, and their access rule names only the owner. They cannot be deleted.
+- **Team spaces** (`kind: "team"`) are created and managed by global admins.
+- `allowPublic` is a kill switch: a stache's `public: true` link only works when
+  its space also allows public links.
+- `loadSpace` mirrors `loadManifest` with a 30-second in-isolate cache, and
+  `writeSpace`/`deleteSpaceRecord` invalidate it. A missing or corrupt
+  `space.json` fails closed.
+
+All read and write checks go through `shared/permissions.ts`
+(`canRead`, `canWrite`, `canWriteState`). Admins read every team stache; a
+personal space remains owner-only even for another admin. A future full-access
+bot belongs in that one helper, not in a widened `isAdmin`.
 
 Inside a stache, subdirectories are ordinary upload paths (up to 8 segments) and
 are browsed with `?view=files`. That is a different layer: one packet with one
@@ -97,23 +141,29 @@ URL and one ACL versus many independent staches that each keep their own.
 | --- | --- | --- |
 | `StashState` | one per stache | JSON state, audit, and the live Yjs document |
 | `TokenStore` | singleton | hashed API tokens, device codes, view-grant HMAC secret |
-| `StashRegistry` | singleton | materialised index of `stashes/*/latest.json` |
+| `StashRegistry` | singleton | materialised index of `stashes/*/latest.json` and `spaces/*/space.json` |
 
 All three are SQLite-backed. The constructor runs `CREATE TABLE IF NOT EXISTS`
 on wake, so schema additions (like the editor tables) reach existing deployments
 without a migration step.
 
-`StashRegistry` scans the bucket every 15 seconds and caches the listing; uploads
-and deletes also update it directly, so a new stache appears immediately rather
-than after the next scan. A stache disappears when its manifest disappears.
+`StashRegistry` scans the bucket every 15 seconds and caches both the listing and
+the space records; uploads, space writes and deletes also update it directly, so
+a new stache or space appears immediately rather than after the next scan. A
+stache disappears when its manifest disappears.
+
+`StashState` object ids mix in `STATE_GENERATION` (`src/clients.ts`), so a reused
+stache name after a bucket wipe cannot inherit old state, audit rows or a stale
+collaborative draft.
 
 ## Request flow
 
 ### Reading a public stache
 
 1. `GET /s/<name>/` hits the Worker.
-2. `loadManifest` reads `stashes/<name>/latest.json` (cached briefly).
-3. `accessAllows` sees `public: true`.
+2. `loadManifest` reads `stashes/<name>/latest.json` (cached briefly), then
+   `loadSpace` reads its `spaces/<space>/space.json`.
+3. `canRead` sees `space.allowPublic` and `access.public`.
 4. The shell page frames the content origin (or serves directly when no
    `CONTENT_ORIGIN` is configured).
 5. The content response has a strict CSP and `Cache-Control: private` when the
@@ -123,7 +173,8 @@ than after the next scan. A stache disappears when its manifest disappears.
 
 1. The session cookie is verified locally: Google `id_token` against Google's
    JWKS, or the broker JWT against `AUTH_URL/.well-known/jwks.json`.
-2. `accessAllows` checks `members`, email globs and roles.
+2. `canRead` requires both space membership and the stache's `members`, email
+   globs or roles. Global admins read any team space.
 3. Unauthenticated → `401` with an explanation, not a redirect (except a browser
    navigating to the shell, which gets the sign-in flow).
 4. Authenticated but not allowed → `403`.
@@ -162,9 +213,6 @@ results back to the iframe origin explicitly.
   bytes.
 - Re-uploading the same path keeps the rest of the stache. The title follows the
   markdown heading/front matter; `PATCH` afterwards if you want a different one.
-- Old manifests rendered `doc.md` to `index.html`. The first push of that source
-  removes the stale generated page (only when its HTML carries the doc
-  template's markers), so an uploaded HTML file is never deleted.
 
 The rendered HTML is stored, not generated on every request. A template change
 only reaches a markdown stache when it is re-saved or re-uploaded.
@@ -252,12 +300,13 @@ identity shape, so the rest of the Worker does not care which one is active.
 ```text
 src/index.ts            routing, shell/content hosts, assets
 src/serve.ts            file serving, path normalization, Range
+src/spaces.ts           space loading, personal provisioning, deletion
 src/auth/               Google + broker auth, sessions, tokens, view grants
-src/api/                device flow, stashes, folders, upload, state
+src/api/                device flow, spaces, stashes, folders, upload, state
 src/durable/             StashState, TokenStore, StashRegistry
 src/pages/               layout, home, frame, gate, tokens, activate, error
 src/markdown-publish.ts upload/save → markdown render → manifest
-shared/                 markdown, permissions, manifests, folders, types
+shared/                 markdown, permissions, manifests, folders, spaces, types
 editor/                 TipTap + Yjs client and provider
 scripts/build-editor.mjs  esbuild bundle → src/generated/
 tests/                   vitest

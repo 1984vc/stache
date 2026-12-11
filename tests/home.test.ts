@@ -11,6 +11,7 @@ function entry(
 ): IndexEntry {
   return {
     name,
+    space: "1984",
     title: options.title ?? name,
     description: "",
     kind: "markdown",

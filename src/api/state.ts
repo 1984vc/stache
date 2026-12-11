@@ -1,7 +1,9 @@
 import type { Env } from "../env";
 import type { MaybeIdentity } from "../../shared/types";
-import { accessAllows, writeAllows } from "../../shared/permissions";
+import { canRead, canWriteState } from "../../shared/permissions";
 import { loadManifest } from "../manifests";
+import { loadSpace } from "../spaces";
+import { isAdmin } from "../admin";
 import { json } from "../http";
 import type { AuthVia } from "../auth/identity";
 import type { WriteOutcome } from "../durable/state";
@@ -39,8 +41,10 @@ export async function handleState(
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
   if (!manifest) return json({ error: "not_found", message: "No such stache." }, { status: 404 });
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found", message: "No such stache." }, { status: 404 });
 
-  if (!accessAllows(manifest.access, identity)) {
+  if (!canRead(manifest, space, identity, isAdmin(env, identity))) {
     return json(
       { error: "forbidden", message: "You do not have access to this stache." },
       { status: identity ? 403 : 401 },
@@ -59,7 +63,7 @@ export async function handleState(
   }
 
   // Everything below mutates state.
-  if (!writeAllows(manifest.state.write, identity) || !identity) {
+  if (!identity || !canWriteState(manifest.state, space, identity)) {
     return json(
       { error: "forbidden", message: "Your account may read this stache but may not write its state." },
       { status: 403 },
@@ -150,7 +154,9 @@ export async function handleAudit(
 ): Promise<Response> {
   const manifest = await loadManifest(env, name);
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
-  if (!accessAllows(manifest.access, identity)) {
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found" }, { status: 404 });
+  if (!canRead(manifest, space, identity, isAdmin(env, identity))) {
     return json({ error: "forbidden" }, { status: identity ? 403 : 401 });
   }
   if (!manifest.state.enabled) return json({ error: "state_disabled" }, { status: 404 });

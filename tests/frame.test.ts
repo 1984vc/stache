@@ -10,6 +10,7 @@ const SECRET = "test-signing-secret-32-bytes-long-0123456789";
 const SAMPLE_MANIFEST: StashManifest = {
   schemaVersion: MANIFEST_SCHEMA_VERSION,
   name: "q4-deck",
+  space: "1984",
   title: "Q4 Deck",
   description: "Quarterly numbers",
   kind: "markdown",
