@@ -291,11 +291,14 @@ Two modes, chosen by `AUTH_MODE` or inferred from credentials:
 
 Both modes use the same cookie, the same `getSession` contract and the same
 identity shape, so the rest of the Worker does not care which one is active.
+The provider token is only used during the callback; the browser gets an opaque
+`stache_sess_…` id backed by `TokenStore`, so sign-in lasts a month rather than
+the provider token's hour.
 
 ## Security boundaries
 
 - Session cookie: host-only, `HttpOnly`, `SameSite=Lax`, `Secure` in production,
-  one hour.
+  thirty days. The id is random; `TokenStore` keeps only its SHA-256.
 - API tokens: `stache_` prefix, stored as SHA-256, revocable, 1 hour–90 days.
 - CSRF: cookie writes need `X-Stache-CSRF: 1` and a matching `Origin`. Bearer
   writes do not, because a bearer token is not ambient.

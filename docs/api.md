@@ -9,7 +9,7 @@ Two credential types:
 
 | Credential | Header | Notes |
 | --- | --- | --- |
-| Session cookie | sent by the browser | `__Host-stache-session`; writes need `X-Stache-CSRF: 1` and a matching `Origin` |
+| Session cookie | sent by the browser | `__Host-stache-session`; 30-day opaque session, writes need `X-Stache-CSRF: 1` and a matching `Origin` |
 | Personal access token | `Authorization: Bearer stache_…` | created at `/settings/tokens` or with the device flow; 30 days by default, 90 max |
 
 A signed-in user is an `Identity`: `{ sub, email, name?, picture?, roles }`.

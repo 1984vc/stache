@@ -12,9 +12,12 @@ import {
 } from "./google";
 import type { Identity } from "../../shared/types";
 import { ensurePersonalSpace } from "../spaces";
+import { tokenStub } from "../clients";
 
 const FLOW_MAX_AGE = 600;
-const SESSION_MAX_AGE = 60 * 60;
+/** Browser sign-in lasts a month; the cookie is an opaque server-side session. */
+const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
+const SESSION_PREFIX = "stache_sess_";
 
 export function sessionCookieName(env: Env): string {
   return isDevelopment(env) ? "stache-session" : "__Host-stache-session";
@@ -80,6 +83,19 @@ export async function getSession(request: Request, env: Env): Promise<Identity |
   const token = parseCookies(request.headers.get("cookie")).get(sessionCookieName(env));
   if (!token) return null;
 
+  // New sessions are opaque ids backed by TokenStore; the provider token never
+  // reaches the browser. The fallback below keeps pre-upgrade cookies working
+  // until they expire.
+  if (token.startsWith(SESSION_PREFIX)) {
+    const id = token.slice(SESSION_PREFIX.length);
+    try {
+      return await tokenStub(env).getWebSession(id);
+    } catch (error) {
+      console.error("session lookup failed", error instanceof Error ? error.message : error);
+      return null;
+    }
+  }
+
   if (isDevelopment(env) && env.DEV_AUTH === "1") {
     const dev = readDevSession(token);
     if (dev) return dev;
@@ -123,6 +139,16 @@ function randomToken(): string {
 
 function encodeFlow(flow: Flow): string {
   return b64urlEncode(new TextEncoder().encode(JSON.stringify(flow)));
+}
+
+async function issueSession(env: Env, identity: Identity, headers: Headers): Promise<void> {
+  const session = await tokenStub(env).createWebSession(identity, SESSION_MAX_AGE);
+  headers.append(
+    "set-cookie",
+    serializeCookie(env, sessionCookieName(env), `${SESSION_PREFIX}${session.id}`, {
+      maxAge: SESSION_MAX_AGE,
+    }),
+  );
 }
 
 interface Flow {
@@ -277,10 +303,6 @@ async function finishGoogleFlow(
     return errorPage(403, "Sign-in refused", result.error, null);
   }
 
-  const maxAge = Math.max(
-    60,
-    Math.min(exchanged.expiresIn, claims.exp - Math.floor(Date.now() / 1000)),
-  );
   // Provision the admin's personal space on first login. Idempotent; a failure
   // to write it must not block signing in.
   try {
@@ -290,10 +312,7 @@ async function finishGoogleFlow(
   }
   const next = sanitizeNext(flow.next) ?? "/";
   const headers = new Headers({ location: next, "cache-control": "no-store" });
-  headers.append(
-    "set-cookie",
-    serializeCookie(env, sessionCookieName(env), exchanged.idToken, { maxAge }),
-  );
+  await issueSession(env, result.identity, headers);
   headers.append("set-cookie", clearCookie(env, flowCookieName(env)));
   return new Response(null, { status: 302, headers });
 }
@@ -338,29 +357,34 @@ async function finishBrokerFlow(
     return errorPage(401, "Sign-in failed", "The token from the broker did not verify.", null);
   }
 
-  const maxAge = Math.max(
-    60,
-    Math.min(body.expires_in ?? SESSION_MAX_AGE, claims.exp - Math.floor(Date.now() / 1000)),
-  );
+  const identity: Identity = {
+    sub: claims.sub,
+    email: claims.email,
+    name: claims.name,
+    picture: claims.picture,
+    roles: claims.roles ?? {},
+  };
   try {
-    await ensurePersonalSpace(env, {
-      sub: claims.sub,
-      email: claims.email,
-      name: claims.name,
-      picture: claims.picture,
-      roles: claims.roles ?? {},
-    });
+    await ensurePersonalSpace(env, identity);
   } catch (error) {
     console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
   }
   const next = sanitizeNext(flow.next) ?? "/";
   const headers = new Headers({ location: next, "cache-control": "no-store" });
-  headers.append("set-cookie", serializeCookie(env, sessionCookieName(env), body.access_token, { maxAge }));
+  await issueSession(env, identity, headers);
   headers.append("set-cookie", clearCookie(env, flowCookieName(env)));
   return new Response(null, { status: 302, headers });
 }
 
-export function handleLogout(request: Request, env: Env): Response {
+export async function handleLogout(request: Request, env: Env): Promise<Response> {
+  const token = parseCookies(request.headers.get("cookie")).get(sessionCookieName(env));
+  if (token?.startsWith(SESSION_PREFIX)) {
+    try {
+      await tokenStub(env).revokeWebSession(token.slice(SESSION_PREFIX.length));
+    } catch (error) {
+      console.error("session revoke failed", error instanceof Error ? error.message : error);
+    }
+  }
   const next = sanitizeNext(new URL(request.url).searchParams.get("next")) ?? "/";
   const headers = new Headers({ location: next, "cache-control": "no-store" });
   headers.append("set-cookie", clearCookie(env, sessionCookieName(env)));
@@ -390,9 +414,7 @@ export async function handleDevLogin(request: Request, env: Env): Promise<Respon
   } catch (error) {
     console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
   }
-  const session: DevSession = { kind: "dev", exp: Math.floor(Date.now() / 1000) + 86400, identity };
-  const token = b64urlEncode(new TextEncoder().encode(JSON.stringify(session)));
   const headers = new Headers({ location: next, "cache-control": "no-store" });
-  headers.append("set-cookie", serializeCookie(env, sessionCookieName(env), token, { maxAge: 86400 }));
+  await issueSession(env, identity, headers);
   return new Response(null, { status: 302, headers });
 }

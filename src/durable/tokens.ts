@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
+import type { Identity } from "../../shared/types";
 
 interface TokenRow {
   id: string;
@@ -12,6 +13,18 @@ interface TokenRow {
   last_used_at: number | null;
   revoked_at: number | null;
   expires_at: number | null;
+  [key: string]: SqlStorageValue;
+}
+
+interface WebSessionRow {
+  id_hash: string;
+  email: string;
+  sub: string;
+  name: string | null;
+  picture: string | null;
+  roles: string;
+  created_at: number;
+  expires_at: number;
   [key: string]: SqlStorageValue;
 }
 
@@ -169,6 +182,23 @@ export class TokenStore extends DurableObject<Env> {
           value TEXT NOT NULL
         );
       `);
+
+      // Browser sessions are opaque, server-side and long-lived. The cookie
+      // carries a random id; this table stores only its SHA-256, so a dump of
+      // the Durable Object cannot be replayed as a session.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS web_sessions (
+          id_hash TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          sub TEXT NOT NULL,
+          name TEXT,
+          picture TEXT,
+          roles TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+      `);
+      sql.exec("CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires_at);");
     });
   }
 
@@ -185,6 +215,68 @@ export class TokenStore extends DurableObject<Env> {
     const generated = base64url(crypto.getRandomValues(new Uint8Array(32)));
     sql.exec("INSERT INTO meta (key, value) VALUES ('view_grant_key', ?)", generated);
     return generated;
+  }
+
+  /** Create a browser session and return the raw id for the cookie. */
+  async createWebSession(
+    identity: Identity,
+    ttlSeconds: number,
+  ): Promise<{ id: string; expiresAt: string }> {
+    const now = Date.now();
+    const expiresAt = now + Math.max(60, Math.floor(ttlSeconds)) * 1000;
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM web_sessions WHERE expires_at <= ?", now);
+
+    const id = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const idHash = await sha256Hex(id);
+    sql.exec(
+      `INSERT INTO web_sessions (id_hash, email, sub, name, picture, roles, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      idHash,
+      identity.email,
+      identity.sub,
+      identity.name ?? null,
+      identity.picture ?? null,
+      JSON.stringify(identity.roles ?? {}),
+      now,
+      expiresAt,
+    );
+    return { id, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  async getWebSession(id: string): Promise<Identity | null> {
+    if (!id) return null;
+    const idHash = await sha256Hex(id);
+    const row = this.ctx.storage.sql
+      .exec<WebSessionRow>("SELECT * FROM web_sessions WHERE id_hash = ?", idHash)
+      .toArray()[0];
+    if (!row) return null;
+    if (row.expires_at <= Date.now()) {
+      this.ctx.storage.sql.exec("DELETE FROM web_sessions WHERE id_hash = ?", idHash);
+      return null;
+    }
+    let roles: Record<string, boolean> = {};
+    try {
+      roles = JSON.parse(row.roles) as Record<string, boolean>;
+    } catch {
+      roles = {};
+    }
+    return {
+      sub: row.sub,
+      email: row.email,
+      name: row.name ?? undefined,
+      picture: row.picture ?? undefined,
+      roles,
+    };
+  }
+
+  async revokeWebSession(id: string): Promise<boolean> {
+    if (!id) return false;
+    this.ctx.storage.sql.exec(
+      "DELETE FROM web_sessions WHERE id_hash = ?",
+      await sha256Hex(id),
+    );
+    return true;
   }
 
   create(input: {
