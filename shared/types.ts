@@ -14,8 +14,47 @@ export type CspMode = "strict" | "relaxed" | "off";
 export type EntryMode = "auto" | "pinned";
 
 export const MANIFEST_SCHEMA_VERSION = 1 as const;
+export const SPACE_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_MAX_STATE_BYTES = 256 * 1024;
 export const MAX_MAX_STATE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * A space is the top-level container for staches. Every stache belongs to
+ * exactly one space; folders still organize staches inside a space.
+ *
+ * Personal spaces are owner-only. Team spaces are managed by global admins and
+ * read by their access rules (email globs and broker roles).
+ */
+export type SpaceKind = "personal" | "team";
+
+/** AI Search provisioning state for a space (all disabled until Phase 2). */
+export type SpaceSearchStatus = "disabled" | "pending" | "ready" | "error";
+
+export interface SpaceSearch {
+  enabled: boolean;
+  status: SpaceSearchStatus;
+  /** Cloudflare's minimum scheduled sync is 15 minutes. */
+  syncInterval: number;
+  ocr: boolean;
+  /** Cloudflare AI Search instance name, once provisioned. */
+  instanceId?: string;
+  lastSyncAt?: string;
+  lastError?: string;
+}
+
+export interface Space {
+  schemaVersion: typeof SPACE_SCHEMA_VERSION;
+  /** URL-safe opaque id, e.g. `1984` or `personal-1f2e3d4c5b6a`. */
+  id: string;
+  name: string;
+  kind: SpaceKind;
+  access: CompiledAccess;
+  /** May a stache in this space opt into an anonymous public link? */
+  allowPublic: boolean;
+  search: SpaceSearch;
+  createdAt: string;
+  createdBy: string;
+}
 
 export interface CompiledAccess {
   public: boolean;
@@ -51,6 +90,8 @@ export interface StashCsp {
 export interface StashManifest {
   schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
   name: string;
+  /** The one space this stache belongs to. Required. */
+  space: string;
   title: string;
   description: string;
   kind: StashKind;
@@ -76,6 +117,8 @@ export interface StashManifest {
 
 export interface IndexEntry {
   name: string;
+  /** The space this stache belongs to; listings are filtered by it. */
+  space: string;
   title: string;
   description: string;
   kind: StashKind;

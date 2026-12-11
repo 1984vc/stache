@@ -11,6 +11,7 @@ import {
   verifyGoogleIdToken,
 } from "./google";
 import type { Identity } from "../../shared/types";
+import { ensurePersonalSpace } from "../spaces";
 
 const FLOW_MAX_AGE = 600;
 const SESSION_MAX_AGE = 60 * 60;
@@ -280,6 +281,13 @@ async function finishGoogleFlow(
     60,
     Math.min(exchanged.expiresIn, claims.exp - Math.floor(Date.now() / 1000)),
   );
+  // Provision the admin's personal space on first login. Idempotent; a failure
+  // to write it must not block signing in.
+  try {
+    await ensurePersonalSpace(env, result.identity);
+  } catch (error) {
+    console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
+  }
   const next = sanitizeNext(flow.next) ?? "/";
   const headers = new Headers({ location: next, "cache-control": "no-store" });
   headers.append(
@@ -334,6 +342,17 @@ async function finishBrokerFlow(
     60,
     Math.min(body.expires_in ?? SESSION_MAX_AGE, claims.exp - Math.floor(Date.now() / 1000)),
   );
+  try {
+    await ensurePersonalSpace(env, {
+      sub: claims.sub,
+      email: claims.email,
+      name: claims.name,
+      picture: claims.picture,
+      roles: claims.roles ?? {},
+    });
+  } catch (error) {
+    console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
+  }
   const next = sanitizeNext(flow.next) ?? "/";
   const headers = new Headers({ location: next, "cache-control": "no-store" });
   headers.append("set-cookie", serializeCookie(env, sessionCookieName(env), body.access_token, { maxAge }));
@@ -353,7 +372,7 @@ export function handleLogout(request: Request, env: Env): Response {
  * so a production deploy cannot be talked into minting a session from a query
  * string even if it is misconfigured.
  */
-export function handleDevLogin(request: Request, env: Env): Response {
+export async function handleDevLogin(request: Request, env: Env): Promise<Response> {
   if (!isDevelopment(env) || env.DEV_AUTH !== "1") {
     return errorPage(404, "Not found", "Development sign-in is not enabled.", null);
   }
@@ -366,6 +385,11 @@ export function handleDevLogin(request: Request, env: Env): Response {
     name: "Dev User",
     roles: { isAdmin: true, isFounder: true, isLp: false, hasDataroomAccess: true },
   };
+  try {
+    await ensurePersonalSpace(env, identity);
+  } catch (error) {
+    console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
+  }
   const session: DevSession = { kind: "dev", exp: Math.floor(Date.now() / 1000) + 86400, identity };
   const token = b64urlEncode(new TextEncoder().encode(JSON.stringify(session)));
   const headers = new Headers({ location: next, "cache-control": "no-store" });

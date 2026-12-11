@@ -44,11 +44,12 @@ export const APP_JS = String.raw`(() => {
       newDoc.textContent = "Creating…";
       try {
         const folder = newDoc.dataset.folder || "";
+        const space = newDoc.dataset.space || "me";
         const created = await fetch("/api/stashes", {
           method: "POST",
           credentials: "same-origin",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ seed: "untitled", title: "Untitled", folder: folder }),
+          body: JSON.stringify({ seed: "untitled", title: "Untitled", folder: folder, space: space }),
         }).then((res) => res.json());
         if (!created || !created.name) {
           throw new Error((created && created.message) || "could not create the doc");
@@ -106,7 +107,7 @@ export const APP_JS = String.raw`(() => {
           method: "POST",
           credentials: "same-origin",
           headers: { "content-type": "application/json", "x-stache-csrf": "1" },
-          body: JSON.stringify({ from: from, to: to }),
+          body: JSON.stringify({ space: folderDialog.dataset.space || "", from: from, to: to }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -116,7 +117,11 @@ export const APP_JS = String.raw`(() => {
           }
           return;
         }
-        window.location.href = to ? "/?folder=" + encodeURIComponent(to) : "/";
+        const space = folderDialog.dataset.space || "";
+        const params = new URLSearchParams();
+        if (space) params.set("space", space);
+        if (to) params.set("folder", to);
+        window.location.href = params.toString() ? "/?" + params.toString() : "/";
       } catch (_) {
         if (status) {
           status.textContent = "Network error while moving.";
@@ -124,6 +129,116 @@ export const APP_JS = String.raw`(() => {
         }
       }
     });
+  }
+  // Admin space management: create team spaces, edit name/access, delete.
+  const spaceAdmin = document.querySelector("[data-space-admin]");
+  const spaceDialog = document.getElementById("space-dialog");
+  const spaceForm = document.getElementById("space-form");
+  if (spaceAdmin) {
+    const status = spaceAdmin.querySelector("[data-space-status]");
+    const create = spaceAdmin.querySelector("[data-space-create]");
+    const rowFor = (id) => spaceAdmin.querySelector('[data-space-row][data-id="' + id + '"]');
+    const split = (value) => String(value || "").split(",").map((s) => s.trim()).filter(Boolean);
+    let editing = "";
+
+    if (create) {
+      create.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = create.elements.name.value.trim();
+        const id = create.elements.id.value.trim();
+        const emails = split(create.elements.emails.value);
+        if (!name) return;
+        if (status) { status.textContent = "Creating…"; status.className = "status"; }
+        try {
+          const res = await fetch("/api/spaces", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-stache-csrf": "1" },
+            body: JSON.stringify({
+              id: id || undefined,
+              name: name,
+              allowPublic: create.elements.allowPublic.checked,
+              access: { emails: emails },
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.message || ("Create failed (" + res.status + ")"));
+          window.location.href = "/?space=" + encodeURIComponent(data.id);
+        } catch (err) {
+          if (status) { status.textContent = err.message || String(err); status.className = "status err"; }
+        }
+      });
+    }
+
+    for (const button of spaceAdmin.querySelectorAll("[data-edit-space]")) {
+      button.addEventListener("click", () => {
+        if (!spaceDialog || !spaceForm) return;
+        editing = button.getAttribute("data-edit-space") || "";
+        const row = rowFor(editing);
+        if (!row) return;
+        spaceForm.elements.name.value = row.dataset.name || "";
+        spaceForm.elements.emails.value = row.dataset.emails || "";
+        spaceForm.elements.allowPublic.checked = row.dataset.allowPublic === "1";
+        const spaceStatus = document.getElementById("space-status");
+        if (spaceStatus) { spaceStatus.textContent = ""; spaceStatus.className = "status"; }
+        spaceDialog.showModal();
+      });
+    }
+
+    for (const button of spaceAdmin.querySelectorAll("[data-delete-space]")) {
+      button.addEventListener("click", async () => {
+        const id = button.getAttribute("data-delete-space") || "";
+        const count = Number(button.getAttribute("data-count") || "0");
+        const warning = count > 0
+          ? "Delete space " + id + " and its " + count + " stache" + (count === 1 ? "" : "s") + "? This cannot be undone."
+          : "Delete empty space " + id + "?";
+        if (!id || !window.confirm(warning)) return;
+        button.disabled = true;
+        try {
+          const res = await fetch("/api/spaces/" + encodeURIComponent(id) + "?force=1", {
+            method: "DELETE",
+            credentials: "same-origin",
+            headers: { "x-stache-csrf": "1" },
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.message || ("Delete failed (" + res.status + ")"));
+          window.location.href = "/";
+        } catch (err) {
+          button.disabled = false;
+          window.alert(err.message || String(err));
+        }
+      });
+    }
+
+    if (spaceDialog && spaceForm) {
+      for (const closeBtn of spaceDialog.querySelectorAll("[data-close-space]")) {
+        closeBtn.addEventListener("click", () => spaceDialog.close());
+      }
+      spaceForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const spaceStatus = document.getElementById("space-status");
+        if (spaceStatus) { spaceStatus.textContent = "Saving…"; spaceStatus.className = "status"; }
+        const row = rowFor(editing);
+        const roles = row ? split(row.dataset.roles) : [];
+        try {
+          const res = await fetch("/api/spaces/" + encodeURIComponent(editing), {
+            method: "PATCH",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-stache-csrf": "1" },
+            body: JSON.stringify({
+              name: spaceForm.elements.name.value.trim(),
+              allowPublic: spaceForm.elements.allowPublic.checked,
+              access: { emails: split(spaceForm.elements.emails.value), roles: roles },
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.message || ("Save failed (" + res.status + ")"));
+          window.location.reload();
+        } catch (err) {
+          if (spaceStatus) { spaceStatus.textContent = err.message || String(err); spaceStatus.className = "status err"; }
+        }
+      });
+    }
   }
 })();
 `;

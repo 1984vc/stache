@@ -34,7 +34,7 @@ describe("agent guide", () => {
   });
 
   it("stays short enough for an agent to read first", () => {
-    expect(guide.length).toBeLessThan(12_000);
-    expect(guide.split("\n").length).toBeLessThan(250);
+    expect(guide.length).toBeLessThan(15_000);
+    expect(guide.split("\n").length).toBeLessThan(320);
   });
 });

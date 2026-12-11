@@ -27,7 +27,9 @@ import {
 } from "./auth/view-grant";
 import { authenticate, createToken, listTokens, revokeToken } from "./auth/identity";
 import { loadIndex, loadManifest } from "./manifests";
+import { ensurePersonalSpace, loadSpace, visibleSpaces } from "./spaces";
 import { handleStashList, handleStashMeta } from "./api/stashes";
+import { handleCreateSpace, handleDeleteSpace, handleSpaceList, handleUpdateSpace } from "./api/spaces";
 import { handleMoveFolder } from "./api/folders";
 import { handleAudit, handleState } from "./api/state";
 import {
@@ -41,14 +43,15 @@ import { handleActivate, handleDevicePoll, handleDeviceStart } from "./api/devic
 import { serveStash } from "./serve";
 import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
-import { accessAllows } from "../shared/permissions";
+import { canRead, canWrite } from "../shared/permissions";
 import type { TokenSummary } from "./durable/tokens";
-import type { Identity } from "../shared/types";
+import type { Identity, Space } from "../shared/types";
 import { normalizeFolderPath } from "../shared/folders";
 import { EDITOR_CSS, EDITOR_HASH, EDITOR_JS } from "./generated/editor-assets";
 import { markdownSourceFile } from "./markdown-publish";
-import { stateStub } from "./clients";
+import { stateObjectName, stateStub } from "./clients";
 import { signInLabel } from "./site";
+import { renderSignInPage } from "./pages/home";
 
 export { StashState } from "./durable/state";
 export { TokenStore } from "./durable/tokens";
@@ -161,13 +164,38 @@ export default {
         // A bare curl/fetch should get the guide; a browser still gets the page.
         if (wantsMarkdown(request, url)) return agentGuideResponse(request, env, method, true);
         const session = await getSession(request, env);
+        if (!session) {
+          const response = renderSignInPage(signInLabel(env));
+          response.headers.set("vary", "Accept");
+          return response;
+        }
         const folderParam = url.searchParams.get("folder");
         const folder = folderParam === null ? "" : normalizeFolderPath(folderParam);
         if (folder === null) {
           return errorPage(400, "Bad folder", "That folder path is not valid.", session);
         }
+        const admin = isAdmin(env, session);
+        if (admin) {
+          try {
+            await ensurePersonalSpace(env, session);
+          } catch (error) {
+            console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
+          }
+        }
+        const spaces = await visibleSpaces(env, session, admin);
+        const spaceParam = url.searchParams.get("space");
+        let current: Space | null = null;
+        if (spaceParam) {
+          current = spaces.find((space) => space.id === spaceParam) ?? null;
+          if (!current) {
+            return errorPage(404, "No such space", "That space does not exist or you cannot see it.", session);
+          }
+        }
         const index = await loadIndex(env);
-        const response = renderHome(index, session, isAdmin(env, session), folder);
+        const response = renderHome(index, session, admin, folder, {
+          spaces,
+          space: current?.id ?? null,
+        });
         response.headers.set("vary", "Accept");
         response.headers.set("link", `<${requestOrigin(request, env)}/llms.txt>; rel="llms"`);
         return response;
@@ -290,15 +318,32 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
   const auth = await authenticate(request, env);
 
-  if (parts[1] !== "stashes" && parts[1] !== "staches") {
-    if (parts[1] === "folders" && parts.length === 3 && parts[2] === "move" && method === "POST") {
-      return handleMoveFolder(request, env, auth);
+  if (parts[1] === "spaces") {
+    if (parts.length === 2) {
+      if (method === "GET") return handleSpaceList(env, auth);
+      if (method === "POST") return handleCreateSpace(request, env, auth);
+      return methodNotAllowed("GET, POST");
+    }
+    if (parts.length === 3) {
+      if (method === "PATCH") return handleUpdateSpace(request, env, parts[2] as string, auth);
+      if (method === "DELETE") return handleDeleteSpace(request, env, parts[2] as string, auth);
+      return methodNotAllowed("PATCH, DELETE");
     }
     return json({ error: "not_found" }, { status: 404 });
   }
 
+  if (parts[1] === "folders" && parts.length === 3 && parts[2] === "move" && method === "POST") {
+    return handleMoveFolder(request, env, auth);
+  }
+
+  if (parts[1] !== "stashes" && parts[1] !== "staches") {
+    return json({ error: "not_found" }, { status: 404 });
+  }
+
   if (parts.length === 2) {
-    if (method === "GET") return handleStashList(env, auth.identity, url.searchParams.get("folder"));
+    if (method === "GET") {
+      return handleStashList(env, auth.identity, url.searchParams.get("folder"), url.searchParams.get("space"));
+    }
     if (method === "POST") return handleCreateStash(request, env, auth);
     return methodNotAllowed("GET, POST");
   }
@@ -328,13 +373,15 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
   const manifest = await loadManifest(env, name);
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found" }, { status: 404 });
 
   if (parts.length === 3) {
     if (method === "GET") {
-      if (!accessAllows(manifest.access, auth.identity)) {
+      if (!canRead(manifest, space, auth.identity, isAdmin(env, auth.identity))) {
         return json({ error: "forbidden" }, { status: auth.identity ? 403 : 401 });
       }
-      return handleStashMeta(manifest, auth.identity, isAdmin(env, auth.identity));
+      return handleStashMeta(manifest, space, auth.identity, isAdmin(env, auth.identity));
     }
     if (method === "PATCH") return handleUpdateStash(request, env, name, auth);
     if (method === "DELETE") return handleDeleteStash(request, env, name, auth);
@@ -393,6 +440,11 @@ async function handleCollab(
 
   const manifest = await loadManifest(env, name);
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found" }, { status: 404 });
+  if (!canWrite(space, auth.identity, isAdmin(env, auth.identity))) {
+    return json({ error: "forbidden", message: "You cannot edit staches in this space." }, { status: 403 });
+  }
   const markdownFiles = manifest.files.filter((file) => /\.(md|markdown)$/i.test(file.path));
   if (manifest.kind !== "markdown" && !(manifest.kind === "collection" && markdownFiles.length === 1)) {
     return json(
@@ -417,7 +469,7 @@ async function handleCollab(
   forwarded.headers.set("x-stache-actor-email", auth.identity.email);
   forwarded.headers.set("x-stache-actor-name", auth.identity.name ?? auth.identity.email);
 
-  return env.STASH_STATE.get(env.STASH_STATE.idFromName(name)).fetch(forwarded);
+  return env.STASH_STATE.get(env.STASH_STATE.idFromName(stateObjectName(name))).fetch(forwarded);
 }
 
 /**
@@ -469,8 +521,12 @@ async function handleStashFrame(
   if (!manifest) {
     return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
   }
+  const space = await loadSpace(env, manifest.space);
+  if (!space) {
+    return errorPage(404, "No such stache", `There is no stache named “${name}”.`, session);
+  }
 
-  if (!accessAllows(manifest.access, session)) {
+  if (!canRead(manifest, space, session, isAdmin(env, session))) {
     if (!session) {
       return unauthorizedStashResponse({
         request,
@@ -527,6 +583,7 @@ async function handleStashFrame(
 
   return renderStashFrame({
     manifest,
+    space,
     session,
     admin: isAdmin(env, session),
     iframeSrc,

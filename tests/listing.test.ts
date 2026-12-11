@@ -5,6 +5,7 @@ import { MANIFEST_SCHEMA_VERSION, type StashManifest } from "../shared/types";
 const SAMPLE: StashManifest = {
   schemaVersion: MANIFEST_SCHEMA_VERSION,
   name: "packet",
+  space: "1984",
   title: "Robot packet",
   description: "A PDF and its notes",
   kind: "collection",

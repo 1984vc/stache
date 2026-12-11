@@ -9,6 +9,7 @@ import {
   deleteStash,
   deviceLogin,
   getStash,
+  listSpaces,
   listStashes,
   moveFolder,
   patchStash,
@@ -25,6 +26,7 @@ interface Flags {
   as?: string;
   entry?: string;
   folder?: string;
+  space?: string;
   public: boolean;
   exact: boolean;
   files: boolean;
@@ -45,15 +47,17 @@ Commands:
   login                Approve a token in the browser and store it locally.
   logout               Forget the stored token.
   whoami               Show the account the stored token acts as.
-  ls                   List staches, or the folder tree with --folders.
+  spaces               List spaces and their stache counts.
+  ls [--space <id>]    List staches, or the folder tree with --folders.
   push <path...>       Create a stache (or --to one) and upload files or folders.
-  files <name>         List a stache's files, folder and landing page.
+  files <name>         List a stache's files, space and landing page.
   entry <name>         Pin the landing page: --entry <path> | --files | --auto.
   mv <name> <folder>   Move a stache into a folder; the URL stays the same.
-  mv-folder <from> <to>  Rename or move a whole folder of staches.
+  mv-folder --space <id> <from> <to>  Rename a folder within one space.
   rm <name>            Delete a stache and its files.
 
 Flags:
+  --space <id>         Space for a new stache, ls, or mv-folder ("me" = Personal).
   --to <name>          Push into an existing stache.
   --name <name>        Seed for a new stache's slug; a short suffix is added.
   --exact              Keep --name verbatim (valid and free only).
@@ -97,10 +101,19 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
       case "--title":
       case "--as":
       case "--entry":
-      case "--folder": {
+      case "--folder":
+      case "--space": {
         const value = argv[index + 1];
         if (!value) throw new Error(`${arg} needs a value`);
-        const key = arg.slice(2) as "url" | "to" | "name" | "title" | "as" | "entry" | "folder";
+        const key = arg.slice(2) as
+          | "url"
+          | "to"
+          | "name"
+          | "title"
+          | "as"
+          | "entry"
+          | "folder"
+          | "space";
         flags[key] = value;
         index += 1;
         break;
@@ -195,11 +208,30 @@ async function whoami(flags: Flags): Promise<number> {
     return 1;
   }
   console.log(`Signed in as ${result.viewer?.email ?? "unknown"}${result.admin ? " (admin)" : ""}`);
-  console.log(`${result.stashes.length} stache${result.stashes.length === 1 ? "" : "s"} visible`);
+  console.log(`${result.stashes.length} stache${result.stashes.length === 1 ? "" : "s"} visible in ${result.spaces.length} space${result.spaces.length === 1 ? "" : "s"}`);
   for (const stash of result.stashes.slice(0, 20)) {
     const folder = stash.folder ? `${stash.folder}/` : "/";
     console.log(
-      `  ${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${folder}`,
+      `  ${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${stash.space.padEnd(16)} ${folder}`,
+    );
+  }
+  return 0;
+}
+
+async function spaces(flags: Flags): Promise<number> {
+  const base = baseUrl(flags.url);
+  const token = await readStoredToken();
+  if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
+  const list = await listSpaces(base, token);
+  if (list.length === 0) {
+    console.log("(no spaces yet)");
+    return 0;
+  }
+  for (const space of list) {
+    console.log(
+      `${space.id.padEnd(28)} ${space.kind.padEnd(9)} ${String(space.count).padStart(4)}  ${space.name}${
+        space.kind === "personal" ? "  (personal)" : `  [${space.accessSummary}]`
+      }`,
     );
   }
   return 0;
@@ -208,7 +240,7 @@ async function whoami(flags: Flags): Promise<number> {
 async function list(flags: Flags): Promise<number> {
   const base = baseUrl(flags.url);
   const token = await readStoredToken();
-  const result = await listStashes(base, token, flags.folder);
+  const result = await listStashes(base, token, flags.folder, flags.space);
 
   if (flags.folders) {
     if (result.folders.length === 0) {
@@ -224,7 +256,7 @@ async function list(flags: Flags): Promise<number> {
   for (const stash of result.stashes) {
     const folder = stash.folder ? `${stash.folder}/` : "/";
     console.log(
-      `${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${folder.padEnd(24)} ${base}/s/${encodeURIComponent(stash.name)}/`,
+      `${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${stash.space.padEnd(16)} ${folder.padEnd(20)} ${base}/s/${encodeURIComponent(stash.name)}/`,
     );
   }
   return 0;
@@ -275,6 +307,9 @@ async function push(inputs: string[], flags: Flags): Promise<number> {
   if (flags.to && flags.folder !== undefined) {
     throw new Error(`--folder only applies to a new stache; use \`npm run stache -- mv ${flags.to} <folder>\``);
   }
+  if (flags.to && flags.space) {
+    throw new Error("--space only applies to a new stache; an existing stache keeps its space");
+  }
 
   const base = baseUrl(flags.url);
   const token = await readStoredToken();
@@ -324,10 +359,11 @@ async function push(inputs: string[], flags: Flags): Promise<number> {
       exact: flags.exact,
       title,
       folder: flags.folder,
+      space: flags.space ?? "me",
       public: flags.public,
     });
     name = created.name;
-    console.log(`created  ${name}  ${base}${created.url}${created.folder ? `  folder ${created.folder}` : ""}`);
+    console.log(`created  ${name}  ${base}${created.url}  space ${created.space}${created.folder ? `  folder ${created.folder}` : ""}`);
   }
 
   let landing = "";
@@ -347,6 +383,7 @@ async function push(inputs: string[], flags: Flags): Promise<number> {
 
   if (landing) console.log(`\nlanding  ${base}/s/${name}/${landing}`);
   else console.log(`\nlanding  ${base}/s/${name}/?view=files`);
+  if (flags.space) console.log(`space    ${flags.space}`);
   if (flags.folder) console.log(`folder   ${flags.folder}`);
   console.log(`live at ${base}/s/${name}/`);
   return 0;
@@ -359,6 +396,7 @@ async function files(name: string | undefined, flags: Flags): Promise<number> {
   const stash = await getStash(base, token, name);
   const entry = stash.entry;
   console.log(`kind     ${stash.kind === "collection" ? "files" : stash.kind}`);
+  console.log(`space    ${stash.space}`);
   console.log(`folder   ${stash.folder || "/"}`);
   console.log(`landing  ${entry ? `${base}/s/${name}/${entry}` : `${base}/s/${name}/?view=files`}`);
   console.log(`mode     ${stash.entryMode ?? "auto"}\n`);
@@ -415,11 +453,12 @@ async function mvFolder(from: string | undefined, to: string | undefined, flags:
   if (!from || to === undefined) {
     throw new Error("mv-folder needs a source folder and a destination (use / to move it to the root)");
   }
+  if (!flags.space) throw new Error("mv-folder needs --space <id>; folders never cross spaces");
   const token = await readStoredToken();
   if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
-  const result = await moveFolder(baseUrl(flags.url), token, from, to === "/" ? "" : to);
+  const result = await moveFolder(baseUrl(flags.url), token, flags.space, from, to === "/" ? "" : to);
   console.log(
-    `moved    ${result.moved} stache${result.moved === 1 ? "" : "s"} ${from}/ -> ${result.to ? `${result.to}/` : "/"}`,
+    `moved    ${result.moved} stache${result.moved === 1 ? "" : "s"} ${from}/ -> ${result.to ? `${result.to}/` : "/"}  in ${result.space}`,
   );
   return 0;
 }
@@ -437,6 +476,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return logout();
     case "whoami":
       return whoami(flags);
+    case "spaces":
+      return spaces(flags);
     case "ls":
       return list(flags);
     case "push":

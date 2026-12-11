@@ -1,10 +1,11 @@
 import { escapeHtml, html } from "../http";
 import { describeAccess } from "../../shared/permissions";
-import type { Identity, StashManifest } from "../../shared/types";
+import type { Identity, Space, StashManifest } from "../../shared/types";
 import { EDITOR_HASH } from "../generated/editor-assets";
 
 export interface FrameOptions {
   manifest: StashManifest;
+  space?: Space;
   session: Identity | null;
   admin: boolean;
   iframeSrc: string;
@@ -81,11 +82,15 @@ dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
 `;
 
 export function renderStashFrame(options: FrameOptions): Response {
-  const { manifest, admin, iframeSrc, frameOrigin, directUrl, canonicalUrl } = options;
+  const { manifest, space, admin, iframeSrc, frameOrigin, directUrl, canonicalUrl } = options;
   const summary = describeAccess(manifest.access);
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
   const folder = manifest.folder ?? "";
+  const spaceHref = space ? `/?space=${encodeURIComponent(space.id)}` : "/";
+  const folderHref = space
+    ? `/?space=${encodeURIComponent(space.id)}${folder ? `&folder=${encodeURIComponent(folder)}` : ""}`
+    : `/?${folder ? `folder=${encodeURIComponent(folder)}` : ""}`;
   const mdFiles = manifest.files.filter((f) => /\.(md|markdown)$/i.test(f.path));
   const mdFile = mdFiles[0];
   const filesUrl = `${canonicalUrl}${canonicalUrl.includes("?") ? "&" : "?"}view=files`;
@@ -270,8 +275,14 @@ export function renderStashFrame(options: FrameOptions): Response {
     <a class="brand" href="/"><span class="dot"></span>stache</a>
     <span class="sep">/</span>
     ${
+      space
+        ? `<a class="badge folder-badge" href="${escapeHtml(spaceHref)}" title="Open this space">${escapeHtml(space.name)}</a>
+    <span class="sep">/</span>`
+        : ""
+    }
+    ${
       folder
-        ? `<a class="badge folder-badge" href="/?folder=${encodeURIComponent(folder)}" title="Open this folder">${escapeHtml(folder)}</a>
+        ? `<a class="badge folder-badge" href="${escapeHtml(folderHref)}" title="Open this folder">${escapeHtml(folder)}</a>
     <span class="sep">/</span>`
         : ""
     }

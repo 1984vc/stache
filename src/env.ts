@@ -41,6 +41,8 @@ export interface Env {
   /** When "1" and ENVIRONMENT=development, /dev/login is available. */
   DEV_AUTH?: string;
   STACHE_BUCKET_NAME: string;
+  /** When "1", spaces provision Cloudflare AI Search instances (Phase 2). */
+  SEARCH_ENABLED?: string;
 
   /**
    * Comma-separated email globs that may create, rename and delete stashes.

@@ -225,6 +225,7 @@ describe("inline scripts and manifests", () => {
       isStashManifest({
         schemaVersion: 1,
         name: "deck",
+        space: "1984",
         buildId: "abc",
         entry: "deck.pdf",
         kind: "file",

@@ -262,11 +262,11 @@ describe("standalone /cli script", () => {
       expect(moved.stdout).toContain("/s/packet-a3f9/");
 
       await exec(bin, ["mv", "packet-a3f9", "/"], { env });
-      const renamed = await exec(bin, ["mv-folder", "robots", "robotics"], { env });
+      const renamed = await exec(bin, ["mv-folder", "--space", "1984", "robots", "robotics"], { env });
       expect(renamed.stdout).toContain("moved    2 staches robots/ -> robotics/");
 
       expect(patches).toEqual([{ folder: "robots/vla" }, { folder: "" }]);
-      expect(folderMoves).toEqual([{ from: "robots", to: "robotics" }]);
+      expect(folderMoves).toEqual([{ space: "1984", from: "robots", to: "robotics" }]);
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),

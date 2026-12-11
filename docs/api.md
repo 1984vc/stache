@@ -52,15 +52,19 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/settings/tokens` | session | Token management page |
 | `POST` | `/settings/tokens` | session + CSRF | Create a token |
 | `POST` | `/settings/tokens/:id/revoke` | session + CSRF | Revoke |
-| `GET` | `/` | none | Stache index (HTML for browsers, markdown for agents) |
+| `GET` | `/` | none | Signed-in: space switcher and stache index. Anonymous: a sign-in page (markdown for `Accept: text/markdown`) |
 | `GET` | `/s/:name/` | view | Entry page in the shell |
 | `GET` | `/s/:name/*` | view | Any file in the stache |
-| `GET` | `/api/stashes` | none / view | Visible stashes and the folder tree as JSON |
-| `POST` | `/api/stashes` | admin | Create a stache |
-| `GET` | `/api/stashes/:name` | view | Metadata |
+| `GET` | `/api/spaces` | session | Spaces you can see, with counts |
+| `POST` | `/api/spaces` | admin | Create a team space |
+| `PATCH` | `/api/spaces/:id` | admin | Name, access, `allowPublic`, search state |
+| `DELETE` | `/api/spaces/:id?force=1` | admin | Delete an empty team space, or all of its staches |
+| `GET` | `/api/stashes` | session | Visible stashes and the folder tree as JSON (`?space=`) |
+| `POST` | `/api/stashes` | admin | Create a stache in a space (`space` defaults to `me`) |
+| `GET` | `/api/stashes/:name` | view | Metadata (includes `space`, `spaceName`) |
 | `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, folder, access, state rules, landing page |
 | `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
-| `POST` | `/api/folders/move` | admin | Rename or move a whole folder of staches |
+| `POST` | `/api/folders/move` | admin | Rename or move a folder inside one space (`space` required) |
 | `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
 | `DELETE` | `/api/stashes/:name/files/:path` | admin | Delete one file |
 | `GET` | `/api/stashes/:name/state` | view | Read state |
@@ -78,11 +82,14 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
   "stashes": [
     {
       "name": "q4-review",
+      "space": "1984",
+      "spaceName": "1984",
+      "spaceUrl": "/?space=1984",
       "title": "Q4 review",
       "description": "Numbers and next steps",
       "kind": "markdown",
       "folder": "robots/vla",
-      "folderUrl": "/?folder=robots%2Fvla",
+      "folderUrl": "/?space=1984&folder=robots%2Fvla",
       "tags": [],
       "buildId": "abc123",
       "builtAt": "2026-12-10T00:00:00.000Z",
@@ -90,6 +97,10 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
       "visibility": "private"
     }
   ],
+  "spaces": [
+    { "id": "1984", "name": "1984", "kind": "team", "allowPublic": true, "count": 1 }
+  ],
+  "space": "1984",
   "folders": [
     { "path": "robots", "count": 3 },
     { "path": "robots/vla", "count": 2 }
@@ -101,16 +112,69 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 }
 ```
 
-`folders` only includes folders that hold at least one stache you may see, with a
-recursive count and ancestors included. `GET /api/stashes?folder=robots/vla`
+`?space=<id>` scopes the listing and folder tree to one space; omit it for all
+visible spaces. `?space=me` means the caller's Personal space. `folders` only
+includes folders that hold at least one stache you may see, with a recursive
+count and ancestors included. `GET /api/stashes?space=1984&folder=robots/vla`
 returns just that folder's staches (the `folders` tree is still complete). An
-invalid folder filter is a `400`.
+invalid folder filter is a `400`, an invisible space is a `404`. Anonymous
+callers get a `401`; nothing is listed until sign-in.
+
+## Spaces
+
+Spaces are the top-level container. Every stache belongs to exactly one.
+
+- **Personal** (`kind: "personal"`) is provisioned for admins on sign-in and
+  lazily on `GET /api/spaces` or `--space me`. It is owner-only, invisible to
+  other admins, and cannot be deleted.
+- **Team** (`kind: "team"`) is created and managed by global admins. Its access
+  rules use email globs and broker roles.
+- `allowPublic` is a kill switch for public links: `public: true` on a stache
+  only works when its space also allows public links.
+- `search` is reserved for AI Search (`enabled`, `status`, `syncInterval`,
+  `ocr`); it stays disabled until the deployment configures search.
+
+```json
+POST /api/spaces
+{ "id": "1984", "name": "1984", "access": { "emails": ["*@1984.vc"] }, "allowPublic": true }
+```
+
+Response `201` includes `accessSummary`, `count`, `url` and `deletable`.
+`DELETE /api/spaces/:id` refuses a non-empty space (`409`) unless `?force=1`;
+the space record is deleted first so a partial failure fails closed. Personal
+spaces are never deletable.
+
+## Folders
+
+Folders organize staches **inside** a space; they are never part of a stache's
+URL and never cross spaces. Every stache keeps `/s/:name/` forever, so moving
+one never breaks a link, copies R2 objects, or changes its permissions or state
+document.
+
+- Paths nest up to **4** levels: `team/robots/vla`.
+- Paths are normalized: trimmed, lowercased, accents stripped, and spaces or
+  underscores become `-`. Empty string or `/` means the root.
+- A folder exists only because a stache is in it; there are no empty-folder
+  objects. A folder that only holds staches you may not see is invisible.
+- `PATCH /api/stashes/:name` with `{"folder":"robots/vla"}` moves one stache
+  within its space; `{"folder":""}` moves it back to the root.
+- `POST /api/folders/move` requires `space`, e.g.
+  `{"space":"1984","from":"robots","to":"robotics"}`; `to: ""` moves it to the
+  root. Every affected stache is depth-checked before the first write, so a
+  rename cannot half-apply. A folder move never crosses spaces.
+- Permissions and state stay with the stache and are never inherited from a
+  folder.
+
+The home page browses a folder with `/?space=1984&folder=robots/vla`. The folder
+tree is derived from the manifests the caller may see, so it needs no separate
+storage.
 
 ## Creating and naming
 
 ```json
 POST /api/stashes
 {
+  "space": "1984",            // optional; defaults to "me" (Personal)
   "name": "Q4 review",        // optional; also accepts "seed"
   "title": "Q4 review",
   "description": "Numbers and next steps",
@@ -127,13 +191,18 @@ Response `201`:
 ```json
 {
   "name": "q4-review-a3f9",
+  "space": "1984",
   "title": "Q4 review",
+  "folder": "team/robots/vla",
   "url": "/s/q4-review-a3f9/",
   "upload": { "method": "PUT", "path": "/api/stashes/q4-review-a3f9/files/<path>" },
   "source": "upload",
   "visibility": "private"
 }
 ```
+
+`space` must be a space the caller can write: an admin's Personal space, or a
+team space. An unknown or invisible space is a `404`; a non-admin is a `403`.
 
 Names are **seeds**, not leases. `exact: true` uses the name verbatim only when
 it is a valid slug and free; otherwise the request falls back to a suffixed
@@ -149,28 +218,6 @@ later push.
 A new stache is visible to members by default. The creator gets
 `state.write.emails = [their email]`; everyone else needs an explicit grant.
 Admin rights do not imply state-write rights.
-
-## Folders
-
-Folders organize staches in the index; they are never part of a stache's URL.
-Every stache keeps `/s/:name/` forever, so moving one never breaks a link,
-copies R2 objects, or changes its permissions or state document.
-
-- Paths nest up to **4** levels: `team/robots/vla`.
-- Paths are normalized: trimmed, lowercased, accents stripped, and spaces or
-  underscores become `-`. Empty string or `/` means the root.
-- A folder exists only because a stache is in it; there are no empty-folder
-  objects. A folder that only holds staches you may not see is invisible.
-- `PATCH /api/stashes/:name` with `{"folder":"robots/vla"}` moves one stache;
-  `{"folder":""}` moves it back to the root.
-- `POST /api/folders/move` with `{"from":"robots","to":"robotics"}` renames or
-  moves a whole subtree; `to: ""` moves it to the root. Every affected stache is
-  depth-checked before the first write, so a rename cannot half-apply.
-- Permissions and state stay with the stache and are never inherited from a
-  folder.
-
-The home page browses a folder with `/?folder=robots/vla`. The folder tree is
-derived from the manifests the caller may see, so it needs no separate storage.
 
 ## Uploading files
 
@@ -270,9 +317,9 @@ Browser SDK:
 | Status | Error codes | Meaning |
 | --- | --- | --- |
 | `400` | `bad_request`, `invalid_name` | Malformed JSON, bad path or size |
-| `401` | `unauthorized` | No or expired credential |
-| `403` | `forbidden`, `csrf` | Not an admin, no access, no write grant, wrong origin/CSRF |
-| `404` | `not_found`, `state_disabled` | Unknown stache, file or route |
+| `401` | `unauthorized` | No credential, or an anonymous listing/search request |
+| `403` | `forbidden`, `csrf` | Not an admin, outside the space, no access, no write grant, wrong origin/CSRF |
+| `404` | `not_found`, `state_disabled` | Unknown stache, file, space or route |
 | `405` | `method_not_allowed` | Wrong method; `Allow` is set |
 | `412` | `conflict` | `If-Match` did not match |
 | `413` | `too_large` | File or state over the limit |

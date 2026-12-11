@@ -1,12 +1,14 @@
 import type { Env } from "../env";
 import type { AuthContext } from "../auth/identity";
 import { isSameOrigin, json } from "../http";
-import { describeAccess } from "../../shared/permissions";
+import { describeAccess, canWrite } from "../../shared/permissions";
 import { invalidateManifest, loadManifest } from "../manifests";
+import { loadSpace, resolveSpace } from "../spaces";
 import { registryStub, stateStub } from "../clients";
 import { isAdmin } from "../admin";
 import { contentTypeFor } from "../../shared/content-types";
 import { inlineScriptBodies } from "../../shared/inline-scripts";
+import { manifestBase } from "../../shared/manifest";
 import {
   MAX_UPLOAD_BYTES,
   decodeUploadPath,
@@ -14,7 +16,6 @@ import {
   deriveKind,
   htmlPathForMarkdown,
   isMarkdownPath,
-  looksLikeGeneratedDoc,
   randomSuffix,
   sanitizeUploadPath,
   slugifyName,
@@ -92,6 +93,24 @@ function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Res
   return null;
 }
 
+/**
+ * Stache writes are admin-only *and* scoped to a space, so an admin cannot
+ * touch another account's personal space.
+ */
+async function requireWritableSpace(
+  env: Env,
+  manifest: StashManifest,
+  auth: AuthContext,
+): Promise<Response | null> {
+  if (!auth.identity) return unauthorized();
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found", message: "This stache's space is missing." }, { status: 404 });
+  if (!canWrite(space, auth.identity, isAdmin(env, auth.identity))) {
+    return forbidden("You cannot write in this space.");
+  }
+  return null;
+}
+
 async function allocateName(env: Env, seed: string, exact: boolean): Promise<string> {
   if (exact && STASH_NAME_RE.test(seed) && !(await loadManifest(env, seed))) return seed;
   const base = slugifyName(seed);
@@ -138,6 +157,14 @@ export async function handleCreateStash(
     const title = stringField(body.title, "title") ?? "";
     const description = stringField(body.description, "description", 1000) ?? "";
     const folder = folderField(body.folder) ?? "";
+    const requestedSpace = stringField(body.space, "space", 64);
+    const space = await resolveSpace(env, identity, requestedSpace);
+    if (!space) {
+      return json({ error: "not_found", message: "No such space." }, { status: 404 });
+    }
+    if (!canWrite(space, identity, true)) {
+      return forbidden("You cannot create staches in this space.");
+    }
     if (body.exact !== undefined && typeof body.exact !== "boolean") {
       throw new StashError("exact must be true or false");
     }
@@ -161,6 +188,7 @@ export async function handleCreateStash(
     const manifest: StashManifest = {
       schemaVersion: MANIFEST_SCHEMA_VERSION,
       name,
+      space: space.id,
       title,
       description,
       kind: "file",
@@ -186,6 +214,7 @@ export async function handleCreateStash(
     return json(
       {
         name,
+        space: manifest.space,
         title: manifest.title,
         folder: manifest.folder ?? "",
         url: stashUrl(name),
@@ -220,6 +249,8 @@ export async function handleUpload(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  const spaceDenied = await requireWritableSpace(env, manifest, auth);
+  if (spaceDenied) return spaceDenied;
 
   const path = decodeUploadPath(rawPathname);
   if (!path) return badRequest("That file path is not valid.");
@@ -248,9 +279,8 @@ export async function handleUpload(
     return json({ error: "too_large", maxBytes: MAX_TOTAL_BYTES }, { status: 413 });
   }
 
-  const base = `stashes/${manifest.name}/files`;
+  const base = manifestBase(manifest);
   const entryMode = manifest.entryMode ?? "auto";
-  const removals: string[] = [];
   const writes: { path: string; bytes: Uint8Array; contentType: string }[] = [];
   let files = [...manifest.files];
   let kind = manifest.kind;
@@ -260,33 +290,6 @@ export async function handleUpload(
   const scriptHashes = new Set(manifest.csp.scriptHashes);
 
   if (isMarkdownPath(path)) {
-    // Before the renderer wrote `doc.html` next to the source, every markdown
-    // stache rendered to `index.html`. The next push of that source replaces
-    // its own page, but the old one would otherwise win the landing page and
-    // serve stale content. Only remove it when it carries the doc template's
-    // markers, so an uploaded HTML page is never deleted.
-    if (
-      entryMode === "auto" &&
-      manifest.kind === "markdown" &&
-      manifest.entry === "index.html" &&
-      !currentPaths.has("index.md") &&
-      currentPaths.has("index.html")
-    ) {
-      try {
-        const legacy = await env.STACHE_BUCKET.get(`${base}/index.html`);
-        if (legacy && looksLikeGeneratedDoc(await legacy.text())) {
-          removals.push("index.html");
-          files = files.filter((file) => file.path !== "index.html");
-          if (entry === "index.html") entry = "";
-        }
-      } catch (error) {
-        console.error(
-          "legacy markdown cleanup failed",
-          error instanceof Error ? error.message : error,
-        );
-      }
-    }
-
     const source = new TextDecoder().decode(bytes);
     const rendered = renderMarkdownSource({
       stash: name,
@@ -327,9 +330,6 @@ export async function handleUpload(
     return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
   }
 
-  for (const removePath of removals) {
-    await env.STACHE_BUCKET.delete(`${base}/${removePath}`);
-  }
   for (const write of writes) {
     await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
@@ -362,6 +362,7 @@ export async function handleUpload(
   return json(
     {
       name: manifest.name,
+      space: manifest.space,
       folder: manifest.folder ?? "",
       url: stashUrl(manifest.name),
       buildId: manifest.buildId,
@@ -391,6 +392,8 @@ export async function handleDeleteFile(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  const spaceDenied = await requireWritableSpace(env, manifest, auth);
+  if (spaceDenied) return spaceDenied;
 
   const path = decodeUploadPath(rawPathname);
   if (!path) return badRequest("That file path is not valid.");
@@ -398,31 +401,17 @@ export async function handleDeleteFile(
     return json({ error: "not_found", message: `No file “${path}”.` }, { status: 404 });
   }
 
+  const base = manifestBase(manifest);
   const removedPaths = [path];
   // Deleting a `.md` source also removes the page rendered from it; leaving a
   // stale `.html` behind would keep serving content the admin deleted.
   if (isMarkdownPath(path)) {
     const rendered = htmlPathForMarkdown(path);
     if (manifest.files.some((file) => file.path === rendered)) removedPaths.push(rendered);
-    // Same legacy layout as an upload: `doc.md` once rendered to index.html.
-    if (
-      (manifest.entryMode ?? "auto") === "auto" &&
-      manifest.kind === "markdown" &&
-      manifest.entry === "index.html" &&
-      !manifest.files.some((file) => file.path === "index.md") &&
-      manifest.files.some((file) => file.path === "index.html")
-    ) {
-      try {
-        const legacy = await env.STACHE_BUCKET.get(`stashes/${manifest.name}/files/index.html`);
-        if (legacy && looksLikeGeneratedDoc(await legacy.text())) removedPaths.push("index.html");
-      } catch {
-        /* best effort */
-      }
-    }
   }
 
   for (const removed of removedPaths) {
-    await env.STACHE_BUCKET.delete(`stashes/${manifest.name}/files/${removed}`);
+    await env.STACHE_BUCKET.delete(`${base}/${removed}`);
   }
 
   manifest.files = manifest.files.filter((file) => !removedPaths.includes(file.path));
@@ -456,6 +445,8 @@ export async function handleUpdateStash(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  const spaceDenied = await requireWritableSpace(env, manifest, auth);
+  if (spaceDenied) return spaceDenied;
   if (auth.via === "cookie" || auth.via === "dev") {
     if (!isSameOrigin(request, env) || request.headers.get("x-stache-csrf") !== "1") {
       return forbidden("Cross-origin or missing CSRF header on cookie update.");
@@ -553,6 +544,7 @@ export async function handleUpdateStash(
 
   return json({
     name: manifest.name,
+    space: manifest.space,
     title: manifest.title,
     description: manifest.description,
     folder: manifest.folder ?? "",
@@ -578,22 +570,29 @@ export async function handleDeleteStash(
   if (!manifest) return json({ error: "not_found" }, { status: 404 });
   const denied = requireAdmin(env, manifest, auth);
   if (denied) return denied;
+  const spaceDenied = await requireWritableSpace(env, manifest, auth);
+  if (spaceDenied) return spaceDenied;
   if (auth.via === "cookie" || auth.via === "dev") {
     if (!isSameOrigin(request, env) || request.headers.get("x-stache-csrf") !== "1") {
       return forbidden("Cross-origin or missing CSRF header on cookie delete.");
     }
   }
 
-  let cursor: string | undefined;
-  let removed = 0;
-  for (;;) {
-    const page = await env.STACHE_BUCKET.list({ prefix: `stashes/${name}/`, cursor });
-    for (const object of page.objects) {
-      await env.STACHE_BUCKET.delete(object.key);
-      removed += 1;
+  let objects = 0;
+  for (const prefix of [
+    `stashes/${manifest.name}/`,
+    `spaces/${manifest.space}/stashes/${manifest.name}/`,
+  ]) {
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await env.STACHE_BUCKET.list({ prefix, cursor });
+      for (const object of page.objects) {
+        await env.STACHE_BUCKET.delete(object.key);
+        objects += 1;
+      }
+      if (!page.truncated || !page.cursor) break;
+      cursor = page.cursor;
     }
-    if (!page.truncated || !page.cursor) break;
-    cursor = page.cursor;
   }
 
   invalidateManifest(name);
@@ -603,5 +602,5 @@ export async function handleDeleteStash(
     console.error("registry remove failed", error instanceof Error ? error.message : error);
   }
 
-  return json({ deleted: true, name, objects: removed });
+  return json({ deleted: true, name, space: manifest.space, objects });
 }

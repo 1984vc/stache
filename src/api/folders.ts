@@ -3,8 +3,10 @@ import type { AuthContext } from "../auth/identity";
 import { isSameOrigin, json } from "../http";
 import { isAdmin } from "../admin";
 import { loadManifest } from "../manifests";
+import { resolveSpace } from "../spaces";
 import { registryStub } from "../clients";
 import { writeStashManifest } from "../markdown-publish";
+import { canWrite } from "../../shared/permissions";
 import { StashError } from "../../shared/config";
 import {
   MAX_FOLDER_DEPTH,
@@ -54,6 +56,19 @@ export async function handleMoveFolder(
     throw error;
   }
 
+  const requestedSpace = typeof body.space === "string" ? body.space.trim() : "";
+  if (!requestedSpace) {
+    return json(
+      { error: "bad_request", message: "space is required; folders never cross spaces" },
+      { status: 400 },
+    );
+  }
+  const space = await resolveSpace(env, auth.identity, requestedSpace);
+  if (!space) return json({ error: "not_found", message: "No such space." }, { status: 404 });
+  if (!canWrite(space, auth.identity, true)) {
+    return json({ error: "forbidden", message: "You cannot move folders in this space." }, { status: 403 });
+  }
+
   const from = typeof body.from === "string" ? normalizeFolderPath(body.from) : null;
   const to = body.to === undefined ? null : normalizeFolderPath(body.to);
   if (!from) {
@@ -80,7 +95,7 @@ export async function handleMoveFolder(
 
   // Force a scan: the folder is a projection of the manifests in R2, and a
   // stale registry row would silently skip a stache.
-  const entries = await registryStub(env).list(true);
+  const entries = (await registryStub(env).list(true)).filter((entry) => entry.space === space.id);
   const affected = entries.filter((entry) => folderIsWithin(entry.folder ?? "", from));
   if (affected.length === 0) {
     return json(
@@ -124,5 +139,5 @@ export async function handleMoveFolder(
     }),
   );
 
-  return json({ from, to, moved: updated.length, stashes: updated, folders });
+  return json({ space: space.id, from, to, moved: updated.length, stashes: updated, folders });
 }

@@ -1,7 +1,7 @@
 import type { Env } from "./env";
 import type { IndexEntry, StashManifest } from "../shared/types";
 import { STASH_NAME_RE } from "../shared/types";
-import { isStashManifest } from "../shared/manifest";
+import { isStashManifest, manifestKey } from "../shared/manifest";
 import { registryStub } from "./clients";
 
 const CACHE_TTL_MS = 30_000;
@@ -24,7 +24,7 @@ export async function loadManifest(env: Env, name: string): Promise<StashManifes
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
 
   try {
-    const object = await env.STACHE_BUCKET.get(`stashes/${name}/latest.json`);
+    const object = await env.STACHE_BUCKET.get(manifestKey(name));
     if (!object) {
       manifestCache.set(name, { at: Date.now(), value: null });
       return null;

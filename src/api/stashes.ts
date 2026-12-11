@@ -1,23 +1,34 @@
 import type { Env } from "../env";
-import type { MaybeIdentity, StashManifest } from "../../shared/types";
-import { accessAllows, describeAccess, writeAllows } from "../../shared/permissions";
+import type { MaybeIdentity, Space, StashManifest } from "../../shared/types";
+import { describeAccess, canRead, canSeeSpace, canWrite, canWriteState } from "../../shared/permissions";
 import { isAdmin } from "../admin";
 import { loadIndex } from "../manifests";
+import { resolveSpace, visibleSpaces } from "../spaces";
 import { json } from "../http";
 import { normalizeFolderPath, summarizeFolders } from "../../shared/folders";
 
 /**
- * GET /api/stashes[?folder=path]
+ * GET /api/stashes[?space=<id>&folder=path]
  *
- * Returns every stache the caller can see, each with its virtual `folder`
- * (`""` is the root), plus the whole visible folder tree. Agents read this
- * first to decide where a new stache belongs.
+ * Returns every stache the caller can see, each with its space and virtual
+ * `folder` (`""` is the root), plus the folder tree. Agents read this first to
+ * decide where a new stache belongs.
+ *
+ * Anonymous callers get `401`: nothing is listed until you sign in.
  */
 export async function handleStashList(
   env: Env,
   identity: MaybeIdentity,
   folderParam: string | null = null,
+  spaceParam: string | null = null,
 ): Promise<Response> {
+  if (!identity) {
+    return json(
+      { error: "unauthorized", message: "Sign in to list staches.", login: "/auth/login" },
+      { status: 401 },
+    );
+  }
+
   const requested = folderParam === null ? null : normalizeFolderPath(folderParam);
   if (folderParam !== null && requested === null) {
     return json(
@@ -26,24 +37,58 @@ export async function handleStashList(
     );
   }
 
-  const index = await loadIndex(env);
   const admin = isAdmin(env, identity);
-  const visible = index
-    .filter((stash) => accessAllows(stash.access, identity))
-    .sort((a, b) => Date.parse(b.builtAt) - Date.parse(a.builtAt));
-  const folders = summarizeFolders(visible);
+  const scoped = spaceParam !== null && spaceParam.trim() !== "";
 
-  const stashes = visible
+  let current: Space | null = null;
+  if (scoped) {
+    current = await resolveSpace(env, identity, spaceParam);
+    if (!current || !canSeeSpace(current, identity, admin)) {
+      return json({ error: "not_found", message: "No such space." }, { status: 404 });
+    }
+  }
+
+  const spaces = await visibleSpaces(env, identity, admin);
+  const spaceById = new Map(spaces.map((space) => [space.id, space]));
+
+  const index = await loadIndex(env);
+  const visible = index
+    .filter((stash) => {
+      if (current && stash.space !== current.id) return false;
+      const space = spaceById.get(stash.space);
+      return Boolean(space) && canRead(stash, space as Space, identity, admin);
+    })
+    .sort((a, b) => Date.parse(b.builtAt) - Date.parse(a.builtAt));
+
+  const folders = summarizeFolders(visible);
+  const query = (spaceId: string, folder: string | null): string => {
+    const params = new URLSearchParams();
+    if (spaceId) params.set("space", spaceId);
+    if (folder) params.set("folder", folder);
+    const value = params.toString();
+    return value ? `/?${value}` : "/";
+  };
+
+  const counts = new Map<string, number>();
+  for (const stash of visible) {
+    counts.set(stash.space, (counts.get(stash.space) ?? 0) + 1);
+  }
+
+  const listing = visible
     .filter((stash) => requested === null || (stash.folder ?? "") === requested)
     .map((stash) => {
       const folder = stash.folder ?? "";
+      const space = spaceById.get(stash.space);
       return {
         name: stash.name,
+        space: stash.space,
+        spaceName: space?.name ?? stash.space,
+        spaceUrl: `/?space=${encodeURIComponent(stash.space)}`,
         title: stash.title,
         description: stash.description,
         kind: stash.kind,
         folder,
-        folderUrl: folder ? `/?folder=${encodeURIComponent(folder)}` : "/",
+        folderUrl: query(stash.space, folder),
         tags: stash.tags,
         buildId: stash.buildId,
         builtAt: stash.builtAt,
@@ -53,22 +98,35 @@ export async function handleStashList(
     });
 
   return json({
-    stashes,
+    stashes: listing,
+    spaces: spaces.map((space) => ({
+      id: space.id,
+      name: space.name,
+      kind: space.kind,
+      allowPublic: space.allowPublic,
+      search: space.search,
+      count: counts.get(space.id) ?? 0,
+      url: `/?space=${encodeURIComponent(space.id)}`,
+    })),
+    space: current ? current.id : null,
     folders,
     folder: requested,
-    signedIn: Boolean(identity),
+    signedIn: true,
     admin,
-    viewer: identity ? { email: identity.email, name: identity.name ?? null, admin } : null,
+    viewer: { email: identity.email, name: identity.name ?? null, admin },
   });
 }
 
 export function handleStashMeta(
   manifest: StashManifest,
+  space: Space,
   identity: MaybeIdentity,
   admin: boolean,
 ): Response {
   return json({
     name: manifest.name,
+    space: manifest.space,
+    spaceName: space.name,
     title: manifest.title,
     description: manifest.description,
     kind: manifest.kind,
@@ -92,9 +150,10 @@ export function handleStashMeta(
     state: {
       enabled: manifest.state.enabled,
       maxBytes: manifest.state.maxBytes,
-      readable: manifest.state.enabled && accessAllows(manifest.access, identity),
-      writable: manifest.state.enabled && writeAllows(manifest.state.write, identity),
+      readable: canRead(manifest, space, identity, admin),
+      writable: canWriteState(manifest.state, space, identity),
     },
+    canWrite: canWrite(space, identity, admin),
     url: `/s/${manifest.name}/`,
   });
 }

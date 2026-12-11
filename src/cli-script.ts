@@ -54,19 +54,23 @@ const USAGE = [
   '  login                    Approve a 30-day token in the browser (~/.config/stache/token).',
   '  logout                   Remove the stored token.',
   '  whoami                   Show the signed-in account and admin status.',
-  '  ls [--folder <path>]     List staches; with --folders, print the folder tree.',
+  '  spaces                   List spaces you can see, with stache counts.',
+  '  ls [--space <id>] [--folder <path>]',
+  '                           List staches; with --folders, print the folder tree.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
   '  push <path...>           Create a stache (or --to one) and upload files or folders.',
-  '  files <slug>             List a stache\'s files, folder and landing page.',
+  '  files <slug>             List a stache\'s files, folder, space and landing page.',
   '  entry <slug> [flag]      Pin the landing page: --entry <path> | --files | --auto.',
   '  title <slug> <title...>  Rename a stache; the URL stays the same.',
   '  mv <slug> <folder>       Move a stache into a folder; the URL stays the same.',
-  '  mv-folder <from> <to>    Rename or move a whole folder of staches.',
+  '  mv-folder --space <id> <from> <to>',
+  '                           Rename or move a whole folder within one space.',
   '  rm <slug>                Delete a stache and all its files.',
   '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
   '  token                    Print the stored bearer token.',
   '',
   'Flags:',
+  '  --space <id>             Space for a new stache, ls, search, or mv-folder ("me" = Personal).',
   '  --to <slug>              Push into an existing stache.',
   '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
   '  --exact                  Keep --name verbatim when valid and free.',
@@ -212,7 +216,7 @@ function parseArgs(argv) {
     else if (a === '--folders') flags.folders = true;
     else if (a === '--auto') flags.auto = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
-    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder'].includes(a)) {
+    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder', '--space'].includes(a)) {
       const v = argv[++i];
       if (!v) throw new Error(a + ' needs a value');
       flags[a.slice(2)] = v;
@@ -307,21 +311,51 @@ async function cmdLogout() {
 async function cmdWhoami(flags) {
   const base = baseUrl(flags.url);
   const token = await readToken();
-  const data = await apiJson(base + '/api/stashes', { token });
+  let data;
+  try {
+    data = await apiJson(base + '/api/stashes', { token });
+  } catch (err) {
+    if (err && err.status === 401) {
+      console.error('Not signed in. Run "stache login", or set STACHE_TOKEN.');
+      return 1;
+    }
+    throw err;
+  }
   if (!data.signedIn) {
     console.error('Not signed in. Run "stache login", or set STACHE_TOKEN.');
     return 1;
   }
   console.log('Signed in as ' + (data.viewer && data.viewer.email || 'unknown') + (data.admin ? ' (admin)' : ''));
   console.log(data.stashes.length + ' stache' + (data.stashes.length === 1 ? '' : 's') + ' visible in ' +
-    (data.folders ? data.folders.filter(function (f) { return f.path.indexOf('/') === -1; }).length : 0) + ' top-level folders');
+    ((data.spaces || []).length) + ' space' + ((data.spaces || []).length === 1 ? '' : 's'));
+  return 0;
+}
+
+async function cmdSpaces(flags) {
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/spaces', { token });
+  const spaces = data.spaces || [];
+  if (spaces.length === 0) {
+    console.log('(no spaces yet)');
+    return 0;
+  }
+  for (const space of spaces) {
+    console.log(
+      space.id.padEnd(28) + ' ' + space.kind.padEnd(9) + ' ' + String(space.count).padStart(4) + '  ' +
+        space.name + (space.kind === 'personal' ? '  (personal)' : '  [' + space.accessSummary + ']'),
+    );
+  }
   return 0;
 }
 
 async function cmdLs(flags) {
   const base = baseUrl(flags.url);
   const token = await readToken();
-  const query = flags.folder !== undefined ? '?folder=' + encodeURIComponent(flags.folder) : '';
+  const params = new URLSearchParams();
+  if (flags.space) params.set('space', flags.space);
+  if (flags.folder !== undefined) params.set('folder', flags.folder);
+  const query = params.toString() ? '?' + params.toString() : '';
   const data = await apiJson(base + '/api/stashes' + query, { token });
 
   if (flags.folders) {
@@ -340,7 +374,7 @@ async function cmdLs(flags) {
     const kind = s.kind === 'collection' ? 'files' : s.kind;
     const where = s.folder ? s.folder + '/' : '/';
     console.log(s.name.padEnd(28) + ' ' + kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' +
-      where.padEnd(26) + ' ' + base + s.url);
+      (s.space || '').padEnd(18) + ' ' + where.padEnd(22) + ' ' + base + s.url);
   }
   return 0;
 }
@@ -383,6 +417,9 @@ async function cmdPush(inputs, flags) {
   if (flags.as && inputs.length > 1) throw new Error('--as only works with a single file');
   if (flags.to && flags.folder !== undefined) {
     throw new Error('--folder only applies to a new stache; use "stache mv ' + flags.to + ' <folder>" instead');
+  }
+  if (flags.to && flags.space) {
+    throw new Error('--space only applies to a new stache; an existing stache keeps its space');
   }
   const base = baseUrl(flags.url);
   const token = await requireToken();
@@ -439,11 +476,14 @@ async function cmdPush(inputs, flags) {
         title: nextTitle || undefined,
         public: flags.public,
         folder: flags.folder,
+        space: flags.space || 'me',
       },
     });
     slug = created.name;
     console.log(
-      'created  ' + slug + '  ' + base + created.url + (created.folder ? '  folder ' + created.folder : ''),
+      'created  ' + slug + '  ' + base + created.url +
+        (created.space ? '  space ' + created.space : '') +
+        (created.folder ? '  folder ' + created.folder : ''),
     );
     if (!nextTitle && !flags.name && !seed) {
       console.error('tip: pass --title "Robot sim report" (or --name robot-sim) so the stache is not named after the file.');
@@ -469,6 +509,7 @@ async function cmdPush(inputs, flags) {
   console.log('');
   if (landing) console.log('landing  ' + base + '/s/' + slug + '/' + landing);
   else console.log('landing  ' + base + '/s/' + slug + '/?view=files');
+  if (flags.space) console.log('space    ' + flags.space);
   if (flags.folder) console.log('folder   ' + flags.folder);
   console.log('live at ' + base + '/s/' + slug + '/');
   return 0;
@@ -508,6 +549,7 @@ async function cmdFiles(args, flags) {
   const entry = data.entry || '';
   const mode = data.entryMode || 'auto';
   console.log('kind     ' + (data.kind === 'collection' ? 'files' : data.kind));
+  console.log('space    ' + (data.space || '/'));
   console.log('folder   ' + (data.folder || '/'));
   console.log('landing  ' + (entry ? base + '/s/' + slug + '/' + entry : base + '/s/' + slug + '/?view=files'));
   console.log('mode     ' + mode);
@@ -567,16 +609,17 @@ async function cmdMvFolder(args, flags) {
   if (!from || target === undefined) {
     throw new Error('mv-folder needs a source folder and a destination (use / to move it to the root)');
   }
+  if (!flags.space) throw new Error('mv-folder needs --space <id>; folders never cross spaces');
   const base = baseUrl(flags.url);
   const token = await requireToken();
   const data = await apiJson(base + '/api/folders/move', {
     method: 'POST',
     token,
-    body: { from: from, to: target === '/' ? '' : target },
+    body: { space: flags.space, from: from, to: target === '/' ? '' : target },
   });
   console.log(
     'moved    ' + data.moved + ' stache' + (data.moved === 1 ? '' : 's') +
-      ' ' + from + '/ -> ' + (data.to ? data.to + '/' : '/'),
+      ' ' + from + '/ -> ' + (data.to ? data.to + '/' : '/') + '  in ' + data.space,
   );
   return 0;
 }
@@ -623,6 +666,7 @@ async function main() {
   else if (command === 'login') code = await cmdLogin(flags);
   else if (command === 'logout') code = await cmdLogout();
   else if (command === 'whoami') code = await cmdWhoami(flags);
+  else if (command === 'spaces') code = await cmdSpaces(flags);
   else if (command === 'ls') code = await cmdLs(flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);
