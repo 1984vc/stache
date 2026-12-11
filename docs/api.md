@@ -55,6 +55,7 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/` | none | Signed-in: space switcher and stache index. Anonymous: a sign-in page (markdown for `Accept: text/markdown`) |
 | `GET` | `/s/:name/` | view | Entry page in the shell |
 | `GET` | `/s/:name/*` | view | Any file in the stache |
+| `GET` | `/api/me` | none | `{ signedIn, viewer }` for standalone artifacts and clients |
 | `GET` | `/api/spaces` | session | Spaces you can see, with counts |
 | `POST` | `/api/spaces` | admin | Create a team space |
 | `PATCH` | `/api/spaces/:id` | admin | Name, access, `allowPublic`, search state |
@@ -65,7 +66,7 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/api/stashes` | session | Visible stashes and the folder tree as JSON (`?space=`) |
 | `POST` | `/api/stashes` | admin | Create a stache in a space (`space` defaults to `me`) |
 | `GET` | `/api/stashes/:name` | view | Metadata (includes `space`, `spaceName`) |
-| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, folder, access, state rules, landing page |
+| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, folder, access, state rules, CSP, landing page |
 | `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
 | `POST` | `/api/folders/move` | admin | Rename or move a folder inside one space (`space` required) |
 | `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
@@ -75,6 +76,7 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `PATCH` | `/api/stashes/:name/state` | write | RFC 7396 merge |
 | `DELETE` | `/api/stashes/:name/state` | write | Reset to `null` |
 | `GET` | `/api/stashes/:name/state/audit` | view | Recent writes |
+| `GET` | `/api/stashes/:name/state/ws` | view | WebSocket for real-time state updates (used by `Stache.subscribe()`) |
 | `GET` | `/api/stashes/:name/collab` | admin | WebSocket (sync + awareness) |
 | `POST` | `/api/stashes/:name/collab/flush` | admin | Flush the live editor to R2 |
 

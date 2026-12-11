@@ -237,6 +237,16 @@ export function renderStashFrame(options: FrameOptions): Response {
   ].join("; ");
 
   const accessJson = JSON.stringify(manifest.access);
+  const viewerJson = JSON.stringify(
+    options.session
+      ? {
+          email: options.session.email,
+          name: options.session.name ?? null,
+          picture: options.session.picture ?? null,
+          roles: options.session.roles ?? {},
+        }
+      : null,
+  );
   const origin = new URL(canonicalUrl).origin;
   const rawMdUrl = defaultMd
     ? `${origin}/s/${encodeURIComponent(manifest.name)}/${defaultMd.path
@@ -257,6 +267,7 @@ export function renderStashFrame(options: FrameOptions): Response {
 </head>
 <body
   data-stash="${escapeHtml(manifest.name)}"
+  data-space="${escapeHtml(manifest.space)}"
   data-folder="${escapeHtml(folder)}"
   data-title="${escapeHtml(title)}"
   data-description="${escapeHtml(manifest.description)}"
@@ -266,6 +277,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   data-frame-origin="${escapeHtml(frameOrigin)}"
   data-access="${escapeHtml(accessJson)}"
   data-access-summary="${escapeHtml(summary)}"
+  data-viewer="${escapeHtml(viewerJson)}"
   data-editor-hash="${escapeHtml(editable ? EDITOR_HASH : "")}"
   data-md-paths="${escapeHtml(JSON.stringify(mdFiles.map((file) => file.path)))}"
   data-entry="${escapeHtml(manifest.entry)}"
@@ -296,6 +308,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   <div class="right">
     ${editButton}
     <a class="btn" href="${escapeHtml(filesUrl)}" title="Browse every file in this stache">Files</a>
+    <button class="btn" type="button" id="copy-agent-btn" data-copy-prompt title="Copy a ready-to-paste prompt for Claude, Codex, OpenCode or Cursor">Copy for agent</button>
     <details class="menu" id="share-menu">
       <summary class="btn" id="share-summary">Share ▾</summary>
       <div class="menu-list">
@@ -330,20 +343,32 @@ ${deleteDialog}
 export const FRAME_JS = String.raw`(() => {
   const root = document.body;
   const stashName = root.dataset.stash || "";
+  const stashSpace = root.dataset.space || "";
   let stashTitle = root.dataset.title || stashName;
   const siteOrigin = root.dataset.origin || window.location.origin;
   const canonicalUrl = root.dataset.canonicalUrl || window.location.href;
   const rawMdUrl = root.dataset.rawMdUrl || "";
   const frameOrigin = root.dataset.frameOrigin || window.location.origin;
+  const viewer = (() => {
+    try { return JSON.parse(root.dataset.viewer || "null"); } catch (_) { return null; }
+  })();
   const iframe = document.getElementById("stash-frame");
   const shareMenu = document.getElementById("share-menu");
   const shareSummary = document.getElementById("share-summary");
+  const copyAgentBtn = document.getElementById("copy-agent-btn");
+  let currentFileRel = "";
+
+  function flashButtonLabel(el, label) {
+    if (!el) return;
+    const prev = el.dataset.origLabel || el.textContent;
+    el.dataset.origLabel = prev;
+    el.textContent = label;
+    clearTimeout(Number(el.dataset.flashTimer || "0"));
+    el.dataset.flashTimer = String(setTimeout(() => { el.textContent = prev; }, 1600));
+  }
 
   function flashShareLabel(label) {
-    if (!shareSummary) return;
-    const prev = shareSummary.textContent;
-    shareSummary.textContent = label;
-    setTimeout(() => { shareSummary.textContent = prev; }, 1600);
+    flashButtonLabel(shareSummary, label);
   }
 
   function closeShareMenu() {
@@ -363,20 +388,35 @@ export const FRAME_JS = String.raw`(() => {
     let access = { public: false };
     try { access = JSON.parse(root.dataset.access || "{}"); } catch (_) {}
     const summary = root.dataset.accessSummary || (access.public ? "public" : "members");
-    const target = rawMdUrl || canonicalUrl;
+    const activeFile = editorPath || currentFileRel;
+    const targetUrl = activeFile
+      ? siteOrigin + "/s/" + encodeURIComponent(stashName) + "/" + activeFile.split("/").map(encodeURIComponent).join("/")
+      : (rawMdUrl || canonicalUrl);
+    const getCmd = activeFile ? "stache get " + stashName + " " + activeFile : "stache get " + stashName;
+    const pushCmd = "stache push <file> --to " + stashName;
+    const header =
+      'Stache: "' + stashTitle + '" (slug: ' + stashName +
+      (stashSpace ? ', space: ' + stashSpace : '') +
+      (activeFile ? ', file: ' + activeFile : '') + ')\n' +
+      'URL: ' + targetUrl + (targetUrl !== canonicalUrl ? ' (web: ' + canonicalUrl + ')' : '');
     if (access.public) {
-      return 'Read the stache "' + stashTitle + '" at ' + target + ' (web view: ' + canonicalUrl + ').';
+      return (
+        header + '\n' +
+        'Read: fetch ' + targetUrl + ' or run "' + getCmd + '".\n' +
+        'Update: "' + pushCmd + '" (see ' + siteOrigin + '/llms.txt).'
+      );
     }
     return (
-      'Read the private stache "' + stashTitle + '" at ' + target +
-      ' (access: ' + summary + '). ' +
-      'Check $STACHE_TOKEN or ~/.config/stache/token first. ' +
-      'If not logged in, install the CLI (curl -fsSL ' + siteOrigin + '/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache), ' +
-      'run "stache login" (30-day token), then run "stache get ' + target + '" (or see ' + siteOrigin + '/llms.txt).'
+      header + '\n' +
+      'Access: ' + summary + ' (private).\n' +
+      'Read: "' + getCmd + '" · Update: "' + pushCmd + '".\n' +
+      'Auth: check $STACHE_TOKEN or ~/.config/stache/token first; if missing, install CLI ("curl -fsSL ' +
+      siteOrigin + '/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache"), run "stache login", or see ' +
+      siteOrigin + '/llms.txt.'
     );
   }
 
-  // 1. Copy link & Copy agent prompt
+  // 1. Copy link & Copy for agent
   const copyBtn = document.querySelector("[data-copy-link]");
   if (copyBtn) {
     copyBtn.addEventListener("click", () => {
@@ -391,20 +431,21 @@ export const FRAME_JS = String.raw`(() => {
     });
   }
 
-  const promptBtn = document.querySelector("[data-copy-prompt]");
-  if (promptBtn) {
+  for (const promptBtn of document.querySelectorAll("[data-copy-prompt]")) {
     promptBtn.addEventListener("click", () => {
       navigator.clipboard?.writeText(buildAgentPrompt()).then(
         () => {
           closeShareMenu();
-          flashShareLabel("Copied prompt");
+          if (promptBtn === copyAgentBtn) flashButtonLabel(copyAgentBtn, "Copied!");
+          else flashShareLabel("Copied prompt");
         },
         () => {},
       );
     });
   }
 
-  // 2. postMessage state bridge (Claude Artifacts pattern)
+  // 2. postMessage bridge: Stache.me(), Stache.get/put/patch/reset/audit,
+  //    and real-time Stache.subscribe() over a shell-owned WebSocket.
   const ALLOWED_METHODS = new Set(["GET", "PUT", "PATCH", "DELETE"]);
   function safeSuffix(raw) {
     if (!raw || typeof raw !== "string") return "";
@@ -412,11 +453,94 @@ export const FRAME_JS = String.raw`(() => {
     return null;
   }
 
+  let stateWs = null;
+  let stateSubscribed = false;
+  let stateReconnectTimer = null;
+  let stateReconnectDelay = 1000;
+
+  function stateWsUrl() {
+    const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+    return proto + window.location.host + "/api/stashes/" + encodeURIComponent(stashName) + "/state/ws";
+  }
+
+  function closeStateWs() {
+    stateSubscribed = false;
+    if (stateReconnectTimer) {
+      clearTimeout(stateReconnectTimer);
+      stateReconnectTimer = null;
+    }
+    if (stateWs) {
+      try { stateWs.close(); } catch (_) {}
+      stateWs = null;
+    }
+  }
+
+  function openStateWs() {
+    if (!stateSubscribed || stateWs) return;
+    try {
+      const ws = new WebSocket(stateWsUrl());
+      stateWs = ws;
+      ws.addEventListener("open", () => {
+        stateReconnectDelay = 1000;
+      });
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data !== "string") return;
+        let parsed = null;
+        try { parsed = JSON.parse(ev.data); } catch (_) { return; }
+        if (parsed && parsed.type === "state" && parsed.doc && iframe && iframe.contentWindow) {
+          try {
+            iframe.contentWindow.postMessage({ type: "stache:state:update", doc: parsed.doc }, frameOrigin);
+          } catch (_) {}
+        }
+      });
+      ws.addEventListener("close", () => {
+        if (stateWs === ws) stateWs = null;
+        if (!stateSubscribed) return;
+        const delay = stateReconnectDelay;
+        stateReconnectDelay = Math.min(stateReconnectDelay * 2, 10000);
+        stateReconnectTimer = setTimeout(() => {
+          stateReconnectTimer = null;
+          if (stateSubscribed && !document.hidden) openStateWs();
+        }, delay);
+      });
+      ws.addEventListener("error", () => {
+        try { ws.close(); } catch (_) {}
+      });
+    } catch (_) {
+      stateWs = null;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && stateSubscribed && !stateWs) openStateWs();
+  });
+  window.addEventListener("beforeunload", closeStateWs);
+
   window.addEventListener("message", async (event) => {
     if (!iframe || event.source !== iframe.contentWindow) return;
     if (event.origin !== frameOrigin) return;
     const msg = event.data;
-    if (!msg || msg.type !== "stache:state" || typeof msg.id !== "string") return;
+    if (!msg || typeof msg.type !== "string") return;
+
+    if (msg.type === "stache:me" && typeof msg.id === "string") {
+      try {
+        iframe.contentWindow.postMessage({ type: "stache:me:result", id: msg.id, ok: true, data: viewer }, frameOrigin);
+      } catch (_) {}
+      return;
+    }
+
+    if (msg.type === "stache:state:subscribe") {
+      stateSubscribed = true;
+      openStateWs();
+      return;
+    }
+
+    if (msg.type === "stache:state:unsubscribe") {
+      closeStateWs();
+      return;
+    }
+
+    if (msg.type !== "stache:state" || typeof msg.id !== "string") return;
 
     const reply = (payload) => {
       try {
@@ -580,6 +704,9 @@ export const FRAME_JS = String.raw`(() => {
     if (frameOrigin && event.origin !== frameOrigin) return;
     if (!event.data || event.data.type !== "stache:location") return;
     if (iframe && event.source !== iframe.contentWindow) return;
+    const decoded = decodePath(event.data.path);
+    if (decoded.indexOf(stashPrefix) === 0) currentFileRel = decoded.slice(stashPrefix.length);
+    else currentFileRel = "";
     const path = mdForLocation(event.data.path);
     setEditorPath(path);
     if (path && editOnLoad && !editing) {

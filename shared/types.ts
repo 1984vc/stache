@@ -4,7 +4,7 @@
  */
 
 export type StashKind = "app" | "markdown" | "static" | "file" | "collection";
-export type CspMode = "strict" | "relaxed" | "off";
+export type CspMode = "strict" | "artifact" | "relaxed" | "off";
 
 /**
  * How a stache picks the page at `/s/<name>/`. `auto` derives it from the file
