@@ -110,6 +110,35 @@ describe("renderStashFrame", () => {
     expect(html).toContain("data-editor-path=");
   });
 
+  it("offers a file picker for collections with several markdown docs", async () => {
+    const collection: StashManifest = {
+      ...SAMPLE_MANIFEST,
+      kind: "collection",
+      entry: "",
+      files: [
+        { path: "README.md", size: 10, sha256: "0".repeat(64), contentType: "text/markdown" },
+        { path: "README.html", size: 10, sha256: "0".repeat(64), contentType: "text/html" },
+        { path: "draft.md", size: 10, sha256: "0".repeat(64), contentType: "text/markdown" },
+        { path: "draft.html", size: 10, sha256: "0".repeat(64), contentType: "text/html" },
+      ],
+    };
+    const html = await renderStashFrame({
+      manifest: collection,
+      session: { sub: "u1", email: "mdp@example.com", roles: {} },
+      admin: true,
+      iframeSrc: "/s/q4-deck/",
+      frameOrigin: "https://stache.example.com",
+      directUrl: "/s/q4-deck/?raw=1",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
+    }).text();
+
+    expect(html).toContain('id="edit-toggle"');
+    expect(html).toContain('id="edit-file"');
+    expect(html).toContain('<option value="README.md" selected>README.md</option>');
+    expect(html).toContain('<option value="draft.md">draft.md</option>');
+    expect(html).toContain('data-editor-path="README.md"');
+  });
+
   it("hides the editor from non-admins and from non-markdown staches", async () => {
     const nonAdmin = await renderStashFrame({
       manifest: SAMPLE_MANIFEST,
