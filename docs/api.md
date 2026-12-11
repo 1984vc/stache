@@ -55,11 +55,12 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/` | none | Stache index (HTML for browsers, markdown for agents) |
 | `GET` | `/s/:name/` | view | Entry page in the shell |
 | `GET` | `/s/:name/*` | view | Any file in the stache |
-| `GET` | `/api/stashes` | none / view | Visible stashes as JSON |
+| `GET` | `/api/stashes` | none / view | Visible stashes and the folder tree as JSON |
 | `POST` | `/api/stashes` | admin | Create a stache |
 | `GET` | `/api/stashes/:name` | view | Metadata |
-| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, access, state rules, landing page |
+| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, folder, access, state rules, landing page |
 | `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
+| `POST` | `/api/folders/move` | admin | Rename or move a whole folder of staches |
 | `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
 | `DELETE` | `/api/stashes/:name/files/:path` | admin | Delete one file |
 | `GET` | `/api/stashes/:name/state` | view | Read state |
@@ -80,6 +81,8 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
       "title": "Q4 review",
       "description": "Numbers and next steps",
       "kind": "markdown",
+      "folder": "robots/vla",
+      "folderUrl": "/?folder=robots%2Fvla",
       "tags": [],
       "buildId": "abc123",
       "builtAt": "2026-12-10T00:00:00.000Z",
@@ -87,11 +90,21 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
       "visibility": "private"
     }
   ],
+  "folders": [
+    { "path": "robots", "count": 3 },
+    { "path": "robots/vla", "count": 2 }
+  ],
+  "folder": null,
   "signedIn": true,
   "admin": true,
   "viewer": { "email": "you@example.com", "name": "You", "admin": true }
 }
 ```
+
+`folders` only includes folders that hold at least one stache you may see, with a
+recursive count and ancestors included. `GET /api/stashes?folder=robots/vla`
+returns just that folder's staches (the `folders` tree is still complete). An
+invalid folder filter is a `400`.
 
 ## Creating and naming
 
@@ -102,6 +115,7 @@ POST /api/stashes
   "title": "Q4 review",
   "description": "Numbers and next steps",
   "tags": ["board"],
+  "folder": "team/robots/vla",
   "public": false,
   "exact": false,
   "access": { "members": true, "emails": ["*@example.com"] }
@@ -135,6 +149,28 @@ later push.
 A new stache is visible to members by default. The creator gets
 `state.write.emails = [their email]`; everyone else needs an explicit grant.
 Admin rights do not imply state-write rights.
+
+## Folders
+
+Folders organize staches in the index; they are never part of a stache's URL.
+Every stache keeps `/s/:name/` forever, so moving one never breaks a link,
+copies R2 objects, or changes its permissions or state document.
+
+- Paths nest up to **4** levels: `team/robots/vla`.
+- Paths are normalized: trimmed, lowercased, accents stripped, and spaces or
+  underscores become `-`. Empty string or `/` means the root.
+- A folder exists only because a stache is in it; there are no empty-folder
+  objects. A folder that only holds staches you may not see is invisible.
+- `PATCH /api/stashes/:name` with `{"folder":"robots/vla"}` moves one stache;
+  `{"folder":""}` moves it back to the root.
+- `POST /api/folders/move` with `{"from":"robots","to":"robotics"}` renames or
+  moves a whole subtree; `to: ""` moves it to the root. Every affected stache is
+  depth-checked before the first write, so a rename cannot half-apply.
+- Permissions and state stay with the stache and are never inherited from a
+  folder.
+
+The home page browses a folder with `/?folder=robots/vla`. The folder tree is
+derived from the manifests the caller may see, so it needs no separate storage.
 
 ## Uploading files
 

@@ -10,6 +10,7 @@ import {
   deviceLogin,
   getStash,
   listStashes,
+  moveFolder,
   patchStash,
   readStoredToken,
   uploadFile,
@@ -23,9 +24,11 @@ interface Flags {
   title?: string;
   as?: string;
   entry?: string;
+  folder?: string;
   public: boolean;
   exact: boolean;
   files: boolean;
+  folders: boolean;
   auto: boolean;
   json: boolean;
   ttl: number;
@@ -42,9 +45,12 @@ Commands:
   login                Approve a token in the browser and store it locally.
   logout               Forget the stored token.
   whoami               Show the account the stored token acts as.
+  ls                   List staches, or the folder tree with --folders.
   push <path...>       Create a stache (or --to one) and upload files or folders.
-  files <name>         List a stache's files and its landing page.
+  files <name>         List a stache's files, folder and landing page.
   entry <name>         Pin the landing page: --entry <path> | --files | --auto.
+  mv <name> <folder>   Move a stache into a folder; the URL stays the same.
+  mv-folder <from> <to>  Rename or move a whole folder of staches.
   rm <name>            Delete a stache and its files.
 
 Flags:
@@ -57,6 +63,8 @@ Flags:
   --entry <path>       Pin this file as the landing page (entry command).
   --files              Pin the folder view as the landing page (entry command).
   --auto               Derive the landing page from the files (entry command).
+  --folder <path>      Folder for a new stache, or the folder ls lists.
+  --folders            Print the folder tree.
   --url <origin>       stache origin (default http://localhost:8787; override with STACHE_URL).
   --ttl <duration>     Token lifetime for login: 24h, 7d, 30d (default 30d).
   --json               Machine-readable output.
@@ -70,6 +78,7 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
     public: false,
     exact: false,
     files: false,
+    folders: false,
     auto: false,
     json: false,
     ttl: DEFAULT_TTL_SECONDS,
@@ -87,10 +96,11 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
       case "--name":
       case "--title":
       case "--as":
-      case "--entry": {
+      case "--entry":
+      case "--folder": {
         const value = argv[index + 1];
         if (!value) throw new Error(`${arg} needs a value`);
-        const key = arg.slice(2) as "url" | "to" | "name" | "title" | "as" | "entry";
+        const key = arg.slice(2) as "url" | "to" | "name" | "title" | "as" | "entry" | "folder";
         flags[key] = value;
         index += 1;
         break;
@@ -103,6 +113,9 @@ function parse(argv: string[]): { command: string; names: string[]; flags: Flags
         break;
       case "--files":
         flags.files = true;
+        break;
+      case "--folders":
+        flags.folders = true;
         break;
       case "--auto":
         flags.auto = true;
@@ -184,7 +197,35 @@ async function whoami(flags: Flags): Promise<number> {
   console.log(`Signed in as ${result.viewer?.email ?? "unknown"}${result.admin ? " (admin)" : ""}`);
   console.log(`${result.stashes.length} stache${result.stashes.length === 1 ? "" : "s"} visible`);
   for (const stash of result.stashes.slice(0, 20)) {
-    console.log(`  ${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${stash.access.public ? "public" : "private"}`);
+    const folder = stash.folder ? `${stash.folder}/` : "/";
+    console.log(
+      `  ${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${folder}`,
+    );
+  }
+  return 0;
+}
+
+async function list(flags: Flags): Promise<number> {
+  const base = baseUrl(flags.url);
+  const token = await readStoredToken();
+  const result = await listStashes(base, token, flags.folder);
+
+  if (flags.folders) {
+    if (result.folders.length === 0) {
+      console.log("(no folders yet)");
+      return 0;
+    }
+    for (const folder of result.folders) {
+      console.log(`${String(folder.count).padStart(4)}  ${folder.path}/`);
+    }
+    return 0;
+  }
+
+  for (const stash of result.stashes) {
+    const folder = stash.folder ? `${stash.folder}/` : "/";
+    console.log(
+      `${stash.name.padEnd(24)} ${stash.kind.padEnd(9)} ${(stash.access.public ? "public" : "private").padEnd(8)} ${folder.padEnd(24)} ${base}/s/${encodeURIComponent(stash.name)}/`,
+    );
   }
   return 0;
 }
@@ -231,6 +272,9 @@ function htmlTitle(source: string): string {
 async function push(inputs: string[], flags: Flags): Promise<number> {
   if (inputs.length === 0) throw new Error("push needs at least one file or folder");
   if (flags.as && inputs.length > 1) throw new Error("--as only works with a single file");
+  if (flags.to && flags.folder !== undefined) {
+    throw new Error(`--folder only applies to a new stache; use \`npm run stache -- mv ${flags.to} <folder>\``);
+  }
 
   const base = baseUrl(flags.url);
   const token = await readStoredToken();
@@ -279,10 +323,11 @@ async function push(inputs: string[], flags: Flags): Promise<number> {
       seed: flags.name ? undefined : folderSeed || titleFromFilename(first.uploadPath) || undefined,
       exact: flags.exact,
       title,
+      folder: flags.folder,
       public: flags.public,
     });
     name = created.name;
-    console.log(`created  ${name}  ${base}${created.url}`);
+    console.log(`created  ${name}  ${base}${created.url}${created.folder ? `  folder ${created.folder}` : ""}`);
   }
 
   let landing = "";
@@ -302,6 +347,7 @@ async function push(inputs: string[], flags: Flags): Promise<number> {
 
   if (landing) console.log(`\nlanding  ${base}/s/${name}/${landing}`);
   else console.log(`\nlanding  ${base}/s/${name}/?view=files`);
+  if (flags.folder) console.log(`folder   ${flags.folder}`);
   console.log(`live at ${base}/s/${name}/`);
   return 0;
 }
@@ -313,6 +359,7 @@ async function files(name: string | undefined, flags: Flags): Promise<number> {
   const stash = await getStash(base, token, name);
   const entry = stash.entry;
   console.log(`kind     ${stash.kind === "collection" ? "files" : stash.kind}`);
+  console.log(`folder   ${stash.folder || "/"}`);
   console.log(`landing  ${entry ? `${base}/s/${name}/${entry}` : `${base}/s/${name}/?view=files`}`);
   console.log(`mode     ${stash.entryMode ?? "auto"}\n`);
   for (const file of stash.files) {
@@ -351,6 +398,32 @@ async function rm(name: string | undefined, flags: Flags): Promise<number> {
   return 0;
 }
 
+async function mv(name: string | undefined, folder: string | undefined, flags: Flags): Promise<number> {
+  if (!name || folder === undefined) {
+    throw new Error("mv needs a stache name and a folder (use / to move it back to the root)");
+  }
+  const token = await readStoredToken();
+  if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
+  const base = baseUrl(flags.url);
+  const stash = await patchStash(base, token, name, { folder: folder === "/" ? "" : folder });
+  console.log(`moved    ${stash.name} -> ${stash.folder || "/"}`);
+  console.log(`url      ${base}/s/${encodeURIComponent(stash.name)}/`);
+  return 0;
+}
+
+async function mvFolder(from: string | undefined, to: string | undefined, flags: Flags): Promise<number> {
+  if (!from || to === undefined) {
+    throw new Error("mv-folder needs a source folder and a destination (use / to move it to the root)");
+  }
+  const token = await readStoredToken();
+  if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
+  const result = await moveFolder(baseUrl(flags.url), token, from, to === "/" ? "" : to);
+  console.log(
+    `moved    ${result.moved} stache${result.moved === 1 ? "" : "s"} ${from}/ -> ${result.to ? `${result.to}/` : "/"}`,
+  );
+  return 0;
+}
+
 export async function runCli(argv: string[]): Promise<number> {
   const { command, names, flags } = parse(argv);
 
@@ -364,12 +437,18 @@ export async function runCli(argv: string[]): Promise<number> {
       return logout();
     case "whoami":
       return whoami(flags);
+    case "ls":
+      return list(flags);
     case "push":
       return push(names, flags);
     case "files":
       return files(names[0], flags);
     case "entry":
       return entry(names[0], flags);
+    case "mv":
+      return mv(names[0], names[1], flags);
+    case "mv-folder":
+      return mvFolder(names[0], names[1], flags);
     case "rm":
       return rm(names[0], flags);
     default:

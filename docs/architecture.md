@@ -54,6 +54,7 @@ A manifest is compiled at upload time:
   "name": "q4-review",
   "title": "Q4 review",
   "kind": "markdown",
+  "folder": "robots/vla",
   "entry": "index.html",
   "entryMode": "auto",
   "buildId": "abc123def456",
@@ -77,6 +78,18 @@ In `auto` mode the landing page is a pure function of the file set: root
 folder view (`kind: "collection"`). A pin is stored so later uploads cannot
 silently move a shared link. Manifests written before `entryMode` existed are
 read as `auto`.
+
+`folder` is where the stache appears in the home index, up to four levels
+(`team/robots/vla`); `""` is the root. It is deliberately **not** part of the
+URL: moving a stache rewrites one string on its manifest, leaving its R2
+objects, permissions, state document and `/s/<name>/` link untouched. Folders
+are projections of the manifests — the registry already caches every
+`IndexEntry`, so the tree is built without a second index, and a folder that
+holds nothing visible simply does not exist for that viewer.
+
+Inside a stache, subdirectories are ordinary upload paths (up to 8 segments) and
+are browsed with `?view=files`. That is a different layer: one packet with one
+URL and one ACL versus many independent staches that each keep their own.
 
 ## Durable Objects
 
@@ -240,11 +253,11 @@ identity shape, so the rest of the Worker does not care which one is active.
 src/index.ts            routing, shell/content hosts, assets
 src/serve.ts            file serving, path normalization, Range
 src/auth/               Google + broker auth, sessions, tokens, view grants
-src/api/                device flow, stashes, upload, state
+src/api/                device flow, stashes, folders, upload, state
 src/durable/             StashState, TokenStore, StashRegistry
 src/pages/               layout, home, frame, gate, tokens, activate, error
 src/markdown-publish.ts upload/save → markdown render → manifest
-shared/                 markdown, permissions, manifests, types
+shared/                 markdown, permissions, manifests, folders, types
 editor/                 TipTap + Yjs client and provider
 scripts/build-editor.mjs  esbuild bundle → src/generated/
 tests/                   vitest

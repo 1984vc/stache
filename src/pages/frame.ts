@@ -37,6 +37,8 @@ body{display:flex;flex-direction:column}
 .badge{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 9px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
 .badge.public{color:var(--ok);border-color:#1d3b2a}
 .badge.private{color:var(--warn);border-color:#3d3320}
+.badge.folder-badge{text-decoration:none;color:var(--muted)}
+.badge.folder-badge:hover{color:var(--text);border-color:#3c3c4c}
 .btn{display:inline-flex;align-items:center;gap:6px;background:transparent;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:5px 10px;font:inherit;font-size:12.5px;font-weight:500;text-decoration:none;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:#3c3c4c;background:var(--panel-2)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -83,6 +85,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   const summary = describeAccess(manifest.access);
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
+  const folder = manifest.folder ?? "";
   const mdFiles = manifest.files.filter((f) => /\.(md|markdown)$/i.test(f.path));
   const mdFile = mdFiles[0];
   const filesUrl = `${canonicalUrl}${canonicalUrl.includes("?") ? "&" : "?"}view=files`;
@@ -93,7 +96,7 @@ export function renderStashFrame(options: FrameOptions): Response {
     : "";
 
   const editDetailsItem = admin
-    ? `<button class="menu-item" type="button" data-open-details><span>Edit title &amp; description…</span></button>`
+    ? `<button class="menu-item" type="button" data-open-details><span>Edit details…</span></button>`
     : "";
 
   // For admins the title itself is the rename button; for everyone else it is
@@ -159,7 +162,11 @@ export function renderStashFrame(options: FrameOptions): Response {
         <label for="details-description">Description (optional)</label>
         <textarea id="details-description" name="description" maxlength="1000" placeholder="What is this stache?"></textarea>
       </div>
-      <p style="margin:0;font-size:12px;color:var(--muted)">The URL <code>/s/${escapeHtml(manifest.name)}/</code> does not change.</p>
+      <div class="field">
+        <label for="details-folder">Folder (optional)</label>
+        <input id="details-folder" type="text" name="folder" maxlength="256" placeholder="team/robots" autocomplete="off">
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--muted)">A folder only changes where this appears in the index; the URL <code>/s/${escapeHtml(manifest.name)}/</code> never changes.</p>
     </div>
     <div class="modal-foot">
       <span class="status" id="details-status"></span>
@@ -243,6 +250,7 @@ export function renderStashFrame(options: FrameOptions): Response {
 </head>
 <body
   data-stash="${escapeHtml(manifest.name)}"
+  data-folder="${escapeHtml(folder)}"
   data-title="${escapeHtml(title)}"
   data-description="${escapeHtml(manifest.description)}"
   data-origin="${escapeHtml(origin)}"
@@ -261,6 +269,12 @@ export function renderStashFrame(options: FrameOptions): Response {
   <div class="left">
     <a class="brand" href="/"><span class="dot"></span>stache</a>
     <span class="sep">/</span>
+    ${
+      folder
+        ? `<a class="badge folder-badge" href="/?folder=${encodeURIComponent(folder)}" title="Open this folder">${escapeHtml(folder)}</a>
+    <span class="sep">/</span>`
+        : ""
+    }
     ${titleMarkup}
     <span class="badge ${visibilityClass}" id="access-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
     <span class="edit-status" id="edit-status" role="status" aria-live="polite"></span>
@@ -624,12 +638,14 @@ export const FRAME_JS = String.raw`(() => {
   const detailsForm = document.getElementById("details-form");
   const detailsStatus = document.getElementById("details-status");
   const titleEl = document.getElementById("stash-title");
+  const currentFolder = root.dataset.folder || "";
   if (detailsDialog && detailsForm && titleEl) {
     const openDetails = () => {
       // An unnamed stache shows its slug; keep the field empty so the
       // placeholder keeps the slug visible until the admin types a title.
       detailsForm.elements.title.value = stashTitle === stashName ? "" : stashTitle;
       detailsForm.elements.description.value = root.dataset.description || "";
+      detailsForm.elements.folder.value = currentFolder;
       if (detailsStatus) {
         detailsStatus.textContent = "";
         detailsStatus.className = "status";
@@ -647,6 +663,7 @@ export const FRAME_JS = String.raw`(() => {
       event.preventDefault();
       const nextTitle = detailsForm.elements.title.value.trim();
       const nextDescription = detailsForm.elements.description.value.trim();
+      const nextFolder = detailsForm.elements.folder.value.trim();
       if (detailsStatus) {
         detailsStatus.textContent = "Saving…";
         detailsStatus.className = "status";
@@ -656,7 +673,7 @@ export const FRAME_JS = String.raw`(() => {
           method: "PATCH",
           credentials: "same-origin",
           headers: { "content-type": "application/json", "x-stache-csrf": "1" },
-          body: JSON.stringify({ title: nextTitle, description: nextDescription }),
+          body: JSON.stringify({ title: nextTitle, description: nextDescription, folder: nextFolder }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -664,6 +681,11 @@ export const FRAME_JS = String.raw`(() => {
             detailsStatus.textContent = data.message || ("Save failed (" + res.status + ")");
             detailsStatus.className = "status err";
           }
+          return;
+        }
+        // A folder change moves the breadcrumb, so re-render the shell.
+        if ((data.folder || "") !== currentFolder) {
+          window.location.reload();
           return;
         }
         stashTitle = data.title || data.name || stashName;

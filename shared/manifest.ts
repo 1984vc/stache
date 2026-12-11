@@ -14,6 +14,7 @@ export function isStashManifest(value: unknown): value is StashManifest {
   return (
     manifest.schemaVersion === MANIFEST_SCHEMA_VERSION &&
     typeof manifest.name === "string" &&
+    (manifest.folder === undefined || typeof manifest.folder === "string") &&
     typeof manifest.buildId === "string" &&
     typeof manifest.entry === "string" &&
     (manifest.entryMode === undefined || ENTRY_MODES.includes(manifest.entryMode)) &&
@@ -31,6 +32,7 @@ export function indexEntryFor(manifest: StashManifest): IndexEntry {
     title: manifest.title,
     description: manifest.description,
     kind: manifest.kind,
+    folder: manifest.folder ?? "",
     tags: manifest.tags,
     access: manifest.access,
     buildId: manifest.buildId,

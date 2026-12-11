@@ -41,10 +41,10 @@ import {
   withStashFile,
   writeStashManifest,
 } from "../markdown-publish";
+import { folderField, readJson, stringField } from "./body";
 
 const MAX_FILES = 500;
 const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
-const MAX_JSON_BYTES = 64 * 1024;
 
 function forbidden(message: string): Response {
   return json({ error: "forbidden", message }, { status: 403 });
@@ -59,36 +59,6 @@ function unauthorized(): Response {
 
 function badRequest(message: string): Response {
   return json({ error: "bad_request", message }, { status: 400 });
-}
-
-async function readJson(request: Request): Promise<Record<string, unknown>> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
-    throw new StashError("that request body is too large");
-  }
-  const text = await request.text();
-  if (text.trim() === "") return {};
-  if (new TextEncoder().encode(text).byteLength > MAX_JSON_BYTES) {
-    throw new StashError("that request body is too large");
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new StashError("the body is not valid JSON");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new StashError("the body must be a JSON object");
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function stringField(value: unknown, field: string, max = 300): string | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "string") throw new StashError(`${field} must be a string`);
-  const trimmed = value.trim();
-  if (trimmed.length > max) throw new StashError(`${field} is longer than ${max} characters`);
-  return trimmed;
 }
 
 async function sha256Base64(value: string): Promise<string> {
@@ -167,6 +137,7 @@ export async function handleCreateStash(
     const requestedSeed = stringField(body.seed, "seed", 64) ?? "";
     const title = stringField(body.title, "title") ?? "";
     const description = stringField(body.description, "description", 1000) ?? "";
+    const folder = folderField(body.folder) ?? "";
     if (body.exact !== undefined && typeof body.exact !== "boolean") {
       throw new StashError("exact must be true or false");
     }
@@ -193,6 +164,7 @@ export async function handleCreateStash(
       title,
       description,
       kind: "file",
+      folder,
       entry: "",
       entryMode: "auto",
       buildId: "",
@@ -215,6 +187,7 @@ export async function handleCreateStash(
       {
         name,
         title: manifest.title,
+        folder: manifest.folder ?? "",
         url: stashUrl(name),
         upload: { method: "PUT", path: `/api/stashes/${name}/files/<path>` },
         source: "upload",
@@ -389,6 +362,7 @@ export async function handleUpload(
   return json(
     {
       name: manifest.name,
+      folder: manifest.folder ?? "",
       url: stashUrl(manifest.name),
       buildId: manifest.buildId,
       kind: manifest.kind,
@@ -499,6 +473,7 @@ export async function handleUpdateStash(
   try {
     const title = stringField(body.title, "title");
     const description = stringField(body.description, "description", 1000);
+    const folder = folderField(body.folder);
     const tags = Array.isArray(body.tags)
       ? body.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean).slice(0, 12)
       : undefined;
@@ -516,6 +491,7 @@ export async function handleUpdateStash(
 
     if (title !== undefined) manifest.title = title;
     if (description !== undefined) manifest.description = description;
+    if (folder !== undefined) manifest.folder = folder;
     if (tags !== undefined) manifest.tags = tags;
     if (access) manifest.access = access;
     if (body.public === true) manifest.access = { ...manifest.access, public: true };
@@ -579,6 +555,7 @@ export async function handleUpdateStash(
     name: manifest.name,
     title: manifest.title,
     description: manifest.description,
+    folder: manifest.folder ?? "",
     tags: manifest.tags,
     entry: manifest.entry,
     entryMode: manifest.entryMode ?? "auto",

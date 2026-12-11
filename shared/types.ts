@@ -54,6 +54,12 @@ export interface StashManifest {
   title: string;
   description: string;
   kind: StashKind;
+  /**
+   * Virtual folder for the listing, e.g. `team/robots`. Empty (or missing, for
+   * manifests written before folders existed) means the root. It never appears
+   * in the stache's URL.
+   */
+  folder?: string;
   /** Path inside the build that a bare `/s/<name>/` serves. Empty means a listing. */
   entry: string;
   /** Defaults to `auto` for manifests written before this field existed. */
@@ -73,6 +79,8 @@ export interface IndexEntry {
   title: string;
   description: string;
   kind: StashKind;
+  /** Virtual folder; `""` is the root. */
+  folder: string;
   tags: string[];
   access: CompiledAccess;
   buildId: string;

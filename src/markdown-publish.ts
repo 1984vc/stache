@@ -46,6 +46,7 @@ function manifestIdentity(manifest: StashManifest): string {
     title: manifest.title,
     description: manifest.description,
     kind: manifest.kind,
+    folder: manifest.folder ?? "",
     entry: manifest.entry,
     entryMode: manifest.entryMode ?? "auto",
     access: manifest.access,

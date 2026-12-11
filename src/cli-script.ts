@@ -54,12 +54,14 @@ const USAGE = [
   '  login                    Approve a 30-day token in the browser (~/.config/stache/token).',
   '  logout                   Remove the stored token.',
   '  whoami                   Show the signed-in account and admin status.',
-  '  ls                       List staches visible to your account.',
+  '  ls [--folder <path>]     List staches; with --folders, print the folder tree.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
   '  push <path...>           Create a stache (or --to one) and upload files or folders.',
-  '  files <slug>             List a stache\'s files and its landing page.',
+  '  files <slug>             List a stache\'s files, folder and landing page.',
   '  entry <slug> [flag]      Pin the landing page: --entry <path> | --files | --auto.',
   '  title <slug> <title...>  Rename a stache; the URL stays the same.',
+  '  mv <slug> <folder>       Move a stache into a folder; the URL stays the same.',
+  '  mv-folder <from> <to>    Rename or move a whole folder of staches.',
   '  rm <slug>                Delete a stache and all its files.',
   '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
   '  token                    Print the stored bearer token.',
@@ -74,6 +76,8 @@ const USAGE = [
   '  --entry <path>           Pin this file as the landing page (entry command).',
   '  --files                  Pin the folder view as the landing page (entry command).',
   '  --auto                   Derive the landing page from the files (entry command).',
+  '  --folder <path>          Folder for a new stache, or the folder ls lists.',
+  '  --folders                Print the folder tree (ls).',
   '  --url <origin>           Server origin (default ' + DEFAULT_URL + ').',
   '  --ttl <duration>         Token lifetime for login: 24h, 7d, 30d (default 30d).',
   '  --label <name>           Token label for login (default "cli").',
@@ -198,16 +202,17 @@ function parseTtl(value) {
 }
 
 function parseArgs(argv) {
-  const flags = { public: false, exact: false, files: false, auto: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const flags = { public: false, exact: false, files: false, folders: false, auto: false, ttl: DEFAULT_TTL, label: 'cli' };
   const pos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--public') flags.public = true;
     else if (a === '--exact') flags.exact = true;
     else if (a === '--files') flags.files = true;
+    else if (a === '--folders') flags.folders = true;
     else if (a === '--auto') flags.auto = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
-    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry'].includes(a)) {
+    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder'].includes(a)) {
       const v = argv[++i];
       if (!v) throw new Error(a + ' needs a value');
       flags[a.slice(2)] = v;
@@ -308,17 +313,34 @@ async function cmdWhoami(flags) {
     return 1;
   }
   console.log('Signed in as ' + (data.viewer && data.viewer.email || 'unknown') + (data.admin ? ' (admin)' : ''));
-  console.log(data.stashes.length + ' stache' + (data.stashes.length === 1 ? '' : 's') + ' visible');
+  console.log(data.stashes.length + ' stache' + (data.stashes.length === 1 ? '' : 's') + ' visible in ' +
+    (data.folders ? data.folders.filter(function (f) { return f.path.indexOf('/') === -1; }).length : 0) + ' top-level folders');
   return 0;
 }
 
 async function cmdLs(flags) {
   const base = baseUrl(flags.url);
   const token = await readToken();
-  const data = await apiJson(base + '/api/stashes', { token });
+  const query = flags.folder !== undefined ? '?folder=' + encodeURIComponent(flags.folder) : '';
+  const data = await apiJson(base + '/api/stashes' + query, { token });
+
+  if (flags.folders) {
+    const folders = data.folders || [];
+    if (folders.length === 0) {
+      console.log('(no folders yet)');
+      return 0;
+    }
+    for (const folder of folders) {
+      console.log(String(folder.count).padStart(4) + '  ' + folder.path + '/');
+    }
+    return 0;
+  }
+
   for (const s of data.stashes) {
     const kind = s.kind === 'collection' ? 'files' : s.kind;
-    console.log(s.name.padEnd(28) + ' ' + kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' + base + s.url);
+    const where = s.folder ? s.folder + '/' : '/';
+    console.log(s.name.padEnd(28) + ' ' + kind.padEnd(9) + ' ' + s.visibility.padEnd(8) + ' ' +
+      where.padEnd(26) + ' ' + base + s.url);
   }
   return 0;
 }
@@ -359,6 +381,9 @@ async function cmdGet(args, flags) {
 async function cmdPush(inputs, flags) {
   if (inputs.length === 0) throw new Error('push needs at least one file or folder');
   if (flags.as && inputs.length > 1) throw new Error('--as only works with a single file');
+  if (flags.to && flags.folder !== undefined) {
+    throw new Error('--folder only applies to a new stache; use "stache mv ' + flags.to + ' <folder>" instead');
+  }
   const base = baseUrl(flags.url);
   const token = await requireToken();
 
@@ -413,10 +438,13 @@ async function cmdPush(inputs, flags) {
         exact: flags.exact,
         title: nextTitle || undefined,
         public: flags.public,
+        folder: flags.folder,
       },
     });
     slug = created.name;
-    console.log('created  ' + slug + '  ' + base + created.url);
+    console.log(
+      'created  ' + slug + '  ' + base + created.url + (created.folder ? '  folder ' + created.folder : ''),
+    );
     if (!nextTitle && !flags.name && !seed) {
       console.error('tip: pass --title "Robot sim report" (or --name robot-sim) so the stache is not named after the file.');
     }
@@ -441,6 +469,7 @@ async function cmdPush(inputs, flags) {
   console.log('');
   if (landing) console.log('landing  ' + base + '/s/' + slug + '/' + landing);
   else console.log('landing  ' + base + '/s/' + slug + '/?view=files');
+  if (flags.folder) console.log('folder   ' + flags.folder);
   console.log('live at ' + base + '/s/' + slug + '/');
   return 0;
 }
@@ -479,6 +508,7 @@ async function cmdFiles(args, flags) {
   const entry = data.entry || '';
   const mode = data.entryMode || 'auto';
   console.log('kind     ' + (data.kind === 'collection' ? 'files' : data.kind));
+  console.log('folder   ' + (data.folder || '/'));
   console.log('landing  ' + (entry ? base + '/s/' + slug + '/' + entry : base + '/s/' + slug + '/?view=files'));
   console.log('mode     ' + mode);
   console.log('');
@@ -509,6 +539,45 @@ async function cmdEntry(args, flags) {
   });
   if (data.entry) console.log('landing  ' + base + '/s/' + slug + '/' + data.entry);
   else console.log('landing  ' + base + '/s/' + slug + '/?view=files');
+  return 0;
+}
+
+async function cmdMv(args, flags) {
+  const slug = args[0];
+  const target = args[1];
+  if (!slug || target === undefined) {
+    throw new Error('mv needs a stache slug and a folder (use / to move it back to the root)');
+  }
+  const folder = target === '/' ? '' : target;
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), {
+    method: 'PATCH',
+    token,
+    body: { folder: folder },
+  });
+  console.log('moved    ' + data.name + ' -> ' + (data.folder || '/'));
+  console.log('url      ' + base + '/s/' + encodeURIComponent(data.name) + '/');
+  return 0;
+}
+
+async function cmdMvFolder(args, flags) {
+  const from = args[0];
+  const target = args[1];
+  if (!from || target === undefined) {
+    throw new Error('mv-folder needs a source folder and a destination (use / to move it to the root)');
+  }
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/folders/move', {
+    method: 'POST',
+    token,
+    body: { from: from, to: target === '/' ? '' : target },
+  });
+  console.log(
+    'moved    ' + data.moved + ' stache' + (data.moved === 1 ? '' : 's') +
+      ' ' + from + '/ -> ' + (data.to ? data.to + '/' : '/'),
+  );
   return 0;
 }
 
@@ -560,6 +629,8 @@ async function main() {
   else if (command === 'files') code = await cmdFiles(args, flags);
   else if (command === 'entry') code = await cmdEntry(args, flags);
   else if (command === 'title') code = await cmdTitle(args, flags);
+  else if (command === 'mv') code = await cmdMv(args, flags);
+  else if (command === 'mv-folder') code = await cmdMvFolder(args, flags);
   else if (command === 'rm') code = await cmdRm(args, flags);
   else if (command === 'state') code = await cmdState(args, flags);
   else if (command === 'token') code = await cmdToken();

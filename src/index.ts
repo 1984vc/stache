@@ -28,6 +28,7 @@ import {
 import { authenticate, createToken, listTokens, revokeToken } from "./auth/identity";
 import { loadIndex, loadManifest } from "./manifests";
 import { handleStashList, handleStashMeta } from "./api/stashes";
+import { handleMoveFolder } from "./api/folders";
 import { handleAudit, handleState } from "./api/state";
 import {
   handleCreateStash,
@@ -43,6 +44,7 @@ import { isAdmin } from "./admin";
 import { accessAllows } from "../shared/permissions";
 import type { TokenSummary } from "./durable/tokens";
 import type { Identity } from "../shared/types";
+import { normalizeFolderPath } from "../shared/folders";
 import { EDITOR_CSS, EDITOR_HASH, EDITOR_JS } from "./generated/editor-assets";
 import { markdownSourceFile } from "./markdown-publish";
 import { stateStub } from "./clients";
@@ -159,8 +161,13 @@ export default {
         // A bare curl/fetch should get the guide; a browser still gets the page.
         if (wantsMarkdown(request, url)) return agentGuideResponse(request, env, method, true);
         const session = await getSession(request, env);
+        const folderParam = url.searchParams.get("folder");
+        const folder = folderParam === null ? "" : normalizeFolderPath(folderParam);
+        if (folder === null) {
+          return errorPage(400, "Bad folder", "That folder path is not valid.", session);
+        }
         const index = await loadIndex(env);
-        const response = renderHome(index, session, isAdmin(env, session));
+        const response = renderHome(index, session, isAdmin(env, session), folder);
         response.headers.set("vary", "Accept");
         response.headers.set("link", `<${requestOrigin(request, env)}/llms.txt>; rel="llms"`);
         return response;
@@ -281,12 +288,17 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     return json({ error: "not_found" }, { status: 404 });
   }
 
-  if (parts[1] !== "stashes" && parts[1] !== "staches") return json({ error: "not_found" }, { status: 404 });
-
   const auth = await authenticate(request, env);
 
+  if (parts[1] !== "stashes" && parts[1] !== "staches") {
+    if (parts[1] === "folders" && parts.length === 3 && parts[2] === "move" && method === "POST") {
+      return handleMoveFolder(request, env, auth);
+    }
+    return json({ error: "not_found" }, { status: 404 });
+  }
+
   if (parts.length === 2) {
-    if (method === "GET") return handleStashList(env, auth.identity);
+    if (method === "GET") return handleStashList(env, auth.identity, url.searchParams.get("folder"));
     if (method === "POST") return handleCreateStash(request, env, auth);
     return methodNotAllowed("GET, POST");
   }

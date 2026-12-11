@@ -74,7 +74,8 @@ export class StashRegistry extends DurableObject<Env> {
       .toArray()
       .flatMap((row) => {
         try {
-          return [JSON.parse(row.json) as IndexEntry];
+          const parsed = JSON.parse(row.json) as IndexEntry;
+          return [{ ...parsed, folder: parsed.folder ?? "" }];
         } catch {
           return [];
         }

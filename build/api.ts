@@ -154,6 +154,8 @@ export interface CreateStashInput {
   exact?: boolean;
   title?: string;
   description?: string;
+  /** Virtual folder, e.g. `team/robots`; empty means the root. */
+  folder?: string;
   public?: boolean;
   access?: CompiledAccess;
 }
@@ -161,6 +163,7 @@ export interface CreateStashInput {
 export interface CreateStashResult {
   name: string;
   title: string;
+  folder?: string;
   url: string;
   visibility: string;
 }
@@ -209,13 +212,20 @@ export function deleteStash(base: string, token: string, name: string): Promise<
 
 export interface ListResult {
   stashes: IndexEntry[];
+  folders: { path: string; count: number }[];
+  folder: string | null;
   signedIn: boolean;
   admin: boolean;
   viewer: { email: string; name: string | null; admin: boolean } | null;
 }
 
-export function listStashes(base: string, token: string | null): Promise<ListResult> {
-  return jsonRequest(`${base}/api/stashes`, { token });
+export function listStashes(
+  base: string,
+  token: string | null,
+  folder?: string,
+): Promise<ListResult> {
+  const query = folder === undefined ? "" : `?folder=${encodeURIComponent(folder)}`;
+  return jsonRequest(`${base}/api/stashes${query}`, { token });
 }
 
 export interface StashMeta {
@@ -223,6 +233,7 @@ export interface StashMeta {
   title: string;
   description: string;
   kind: string;
+  folder?: string;
   entry: string;
   entryMode: "auto" | "pinned";
   files: { path: string; size: number; contentType: string }[];
@@ -242,5 +253,25 @@ export function patchStash(
     token,
     method: "PATCH",
     body,
+  });
+}
+
+export interface MoveFolderResult {
+  from: string;
+  to: string;
+  moved: number;
+  stashes: { name: string; folder: string }[];
+}
+
+export function moveFolder(
+  base: string,
+  token: string,
+  from: string,
+  to: string,
+): Promise<MoveFolderResult> {
+  return jsonRequest(`${base}/api/folders/move`, {
+    token,
+    method: "POST",
+    body: { from, to },
   });
 }
