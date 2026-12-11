@@ -107,10 +107,10 @@ describe("renderStashFrame", () => {
     expect(html).toContain('id="editor-stage"');
     expect(html).toContain('id="editor-root"');
     expect(html).toContain("data-editor-hash=");
-    expect(html).toContain("data-editor-path=");
+    expect(html).toContain("data-md-paths=");
   });
 
-  it("offers a file picker for collections with several markdown docs", async () => {
+  it("offers Edit for collections and exposes the markdown path list", async () => {
     const collection: StashManifest = {
       ...SAMPLE_MANIFEST,
       kind: "collection",
@@ -133,10 +133,9 @@ describe("renderStashFrame", () => {
     }).text();
 
     expect(html).toContain('id="edit-toggle"');
-    expect(html).toContain('id="edit-file"');
-    expect(html).toContain('<option value="README.md" selected>README.md</option>');
-    expect(html).toContain('<option value="draft.md">draft.md</option>');
-    expect(html).toContain('data-editor-path="README.md"');
+    expect(html).not.toContain('id="edit-file"');
+    expect(html).toContain('data-md-paths="[&quot;README.md&quot;,&quot;draft.md&quot;]"');
+    expect(html).toContain('data-entry=""');
   });
 
   it("hides the editor from non-admins and from non-markdown staches", async () => {
