@@ -529,7 +529,6 @@ export const FRAME_JS = String.raw`(() => {
     }
   })();
   const entryPath = root.dataset.entry || "";
-  const frameOrigin = root.dataset.frameOrigin || "";
   const stashPrefix = "/s/" + stashName + "/";
   let editorPath = "";
   let editOnLoad = false;
@@ -588,6 +587,22 @@ export const FRAME_JS = String.raw`(() => {
       setTimeout(enterEdit, 50);
     }
   });
+
+  // The iframe may finish loading before this deferred script runs. Ask it for
+  // its location once, and again after every navigation or editor reload.
+  function requestLocation() {
+    if (!iframe || !iframe.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage(
+        { type: "stache:request-location" },
+        frameOrigin || "*",
+      );
+    } catch (_) {}
+  }
+  if (iframe) {
+    iframe.addEventListener("load", requestLocation);
+    requestLocation();
+  }
 
   const editorEmail = root.dataset.editorEmail || "";
   const editorUser = root.dataset.editorUser || editorEmail;

@@ -97,6 +97,9 @@ export const LOCATION_JS = `(function () {
     send();
   }
   window.addEventListener("pageshow", send);
+  window.addEventListener("message", function (event) {
+    if (event.data && event.data.type === "stache:request-location") send();
+  });
 })();`;
 
 export interface ServeOptions {

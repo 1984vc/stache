@@ -228,9 +228,13 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
     if (panel.hidden) {
       panel.querySelector("textarea")!.value = manager.serialize((editor as Editor).getJSON());
       panel.hidden = false;
+      const scroll = document.querySelector(".ed-scroll");
+      if (scroll instanceof HTMLElement) scroll.hidden = true;
       raw.classList.add("on");
     } else {
       panel.hidden = true;
+      const scroll = document.querySelector(".ed-scroll");
+      if (scroll instanceof HTMLElement) scroll.hidden = false;
       raw.classList.remove("on");
     }
   });
