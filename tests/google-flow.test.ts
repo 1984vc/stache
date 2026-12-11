@@ -3,9 +3,11 @@ import type { Env } from "../src/env";
 import { b64urlEncode, __resetJwtCaches } from "../src/auth/jwt";
 import { GOOGLE_JWKS_URL, GOOGLE_TOKEN_URL } from "../src/auth/google";
 import { getSession, handleCallback, handleLogin } from "../src/auth/session";
+import type { Identity } from "../shared/types";
 
 const ORIGIN = "https://stache.example.com";
 const CLIENT_ID = "stache-test.apps.googleusercontent.com";
+const sessions = new Map<string, Identity>();
 
 function env(overrides: Partial<Env> = {}): Env {
   return {
@@ -15,6 +17,17 @@ function env(overrides: Partial<Env> = {}): Env {
     GOOGLE_CLIENT_SECRET: "shhh",
     PUBLIC_ORIGIN: ORIGIN,
     STACHE_BUCKET_NAME: "stache",
+    TOKENS: {
+      idFromName: () => "tokens",
+      get: () => ({
+        createWebSession: async (identity: Identity) => {
+          const id = `session-${sessions.size + 1}`;
+          sessions.set(id, identity);
+          return { id, expiresAt: new Date(Date.now() + 86_400_000).toISOString() };
+        },
+        getWebSession: async (id: string) => sessions.get(id) ?? null,
+      }),
+    },
     ...overrides,
   } as unknown as Env;
 }
@@ -82,6 +95,7 @@ describe("Google OAuth flow", () => {
 
   beforeEach(async () => {
     __resetJwtCaches();
+    sessions.clear();
     signer = await makeSigner();
   });
 

@@ -178,8 +178,9 @@ Three gates, in order:
    `access` and `state.write` rules.
 
 Removing an address from `ADMIN_EMAILS` takes effect on the next request; no
-token revocation is needed for admin rights. Google sessions last one hour and
-renew silently while the Google session is alive.
+token revocation is needed for admin rights. Browser sessions last 30 days:
+the cookie holds an opaque id in `TokenStore`, and logout revokes it. The
+provider token is used only during the callback and never reaches the browser.
 
 ## Continuous deploy
 

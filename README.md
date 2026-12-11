@@ -359,6 +359,8 @@ should use Google.
 ## Security model
 
 - Host-only, `HttpOnly`, `SameSite=Lax` session cookie; `Secure` in production.
+  It lasts 30 days and holds an opaque id backed by `TokenStore`; the provider
+  token never reaches the browser.
 - Google `id_token` is verified locally against Google's JWKS, with issuer,
   audience, expiry, verified-email, nonce and optional hosted-domain checks.
 - Strict CSP on HTML: no external scripts or fonts, inline scripts allowed only

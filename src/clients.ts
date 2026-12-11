@@ -1,5 +1,5 @@
 import type { Env } from "./env";
-import type { IndexEntry, Space, StateDocument } from "../shared/types";
+import type { Identity, IndexEntry, Space, StateDocument } from "../shared/types";
 import type { AuditEntry, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
 import type { DeviceApproval, DeviceInfo, DevicePoll, TokenIdentity, TokenSummary } from "./durable/tokens";
 
@@ -32,6 +32,9 @@ export interface TokenStub {
     expiresAt?: number | null;
   }): Promise<TokenSummary>;
   verify(id: string): Promise<TokenIdentity | null>;
+  createWebSession(identity: Identity, ttlSeconds: number): Promise<{ id: string; expiresAt: string }>;
+  getWebSession(id: string): Promise<Identity | null>;
+  revokeWebSession(id: string): Promise<boolean>;
   list(email: string): Promise<TokenSummary[]>;
   revoke(id: string, email: string): Promise<boolean>;
   startDevice(input: { name: string; ttlSeconds: number }): Promise<{
