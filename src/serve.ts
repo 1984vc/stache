@@ -80,6 +80,25 @@ function isDocument(contentType: string): boolean {
   );
 }
 
+/**
+ * Reports the current document path to the shell so the Edit button can act on
+ * the file being viewed. Served on both the shell and content origins; the
+ * shell validates the path against the stache manifest before using it.
+ */
+export const LOCATION_JS = `(function () {
+  function send() {
+    try {
+      parent.postMessage({ type: "stache:location", path: location.pathname }, "*");
+    } catch (error) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", send);
+  } else {
+    send();
+  }
+  window.addEventListener("pageshow", send);
+})();`;
+
 export interface ServeOptions {
   /** Allowed CSP `frame-ancestors` value (defaults to `'none'`). */
   frameAncestor?: string;
@@ -260,6 +279,11 @@ async function objectResponse(
     // Rewriting attributes changes byte length; let Workers stream chunked.
     headers.delete("content-length");
     return new HTMLRewriter()
+      .on("head", {
+        element(el) {
+          el.append('<script src="/assets/location.js"></script>', { html: true });
+        },
+      })
       .on("a[href]", {
         element(el) {
           const href = el.getAttribute("href");

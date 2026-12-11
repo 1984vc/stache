@@ -46,7 +46,7 @@ import {
   handleUpload,
 } from "./api/upload";
 import { handleActivate, handleDevicePoll, handleDeviceStart } from "./api/device";
-import { serveStash } from "./serve";
+import { LOCATION_JS, serveStash } from "./serve";
 import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
 import { canRead, canWrite } from "../shared/permissions";
@@ -115,6 +115,7 @@ export default {
 
       if (url.pathname === "/assets/app.js") return new Response(APP_JS, { headers: SCRIPT_HEADERS });
       if (url.pathname === "/assets/frame.js") return new Response(FRAME_JS, { headers: SCRIPT_HEADERS });
+      if (url.pathname === "/assets/location.js") return new Response(LOCATION_JS, { headers: SCRIPT_HEADERS });
       if (url.pathname === "/sdk/v1.js") return new Response(SDK_SOURCE, { headers: SCRIPT_HEADERS });
       if (url.pathname === `/assets/editor.${EDITOR_HASH}.js`) {
         return new Response(EDITOR_JS, { headers: MODULE_HEADERS });
@@ -646,6 +647,10 @@ async function handleContentHost(
 
   if (url.pathname === "/sdk/v1.js") {
     return new Response(SDK_SOURCE, { headers: SCRIPT_HEADERS });
+  }
+
+  if (url.pathname === "/assets/location.js") {
+    return new Response(LOCATION_JS, { headers: SCRIPT_HEADERS });
   }
 
   // Signed handoff from the shell: verifies the short-lived open grant, sets a
