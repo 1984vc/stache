@@ -102,6 +102,13 @@ details.panel[open] summary::before{content:"▾ "}
 details.panel[open] summary{margin-bottom:14px}
 td .mono{font-size:11px}
 input[type=checkbox]{accent-color:var(--accent)}
+.search-form{flex-wrap:wrap}
+.search-form input[type=search]{flex:1;min-width:280px}
+.search-form select{background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:10px 12px;font:inherit;font-size:13px;outline:none}
+.search-form select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.hits{display:flex;flex-direction:column;gap:12px}
+.hit h2{font-size:15px}
+.hit p{max-height:4.6em;overflow:hidden}
 @media (max-width:640px){main{padding:28px 18px 64px}.bar{padding:14px 18px}nav{gap:12px}.who{display:none}}
 `;
 

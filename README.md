@@ -41,6 +41,10 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
 - **Markdown that behaves like an app.** `.md` uploads are rendered with a doc
   template, TOC and typography. Admins can edit in a TipTap multiplayer editor
   backed by the stache's Durable Object.
+- **Admin-only AI Search.** Each space has its own Cloudflare AI Search index.
+  Admins can search passages across the staches they can read; every hit is
+  re-checked against the current manifest, so deletes and narrowed access apply
+  immediately.
 - **Agent-first discovery.** `/llms.txt`, `AGENTS.md`, a standalone `/cli`, and
   a `401` that explains how to authenticate instead of redirecting to a login
   page.
@@ -155,6 +159,8 @@ The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
   (markdown, admins), **Delete** (admins), **Open ↗**. **Files** opens the
   folder view; `?view=files` does the same from a link.
 - `/settings/tokens` — personal access tokens for terminals and agents.
+- `/search?q=…&space=…` — admin-only AI Search across passages. The home filter
+  still matches titles instantly; press Enter to run the index query.
 
 ![The multiplayer editor](docs/editor.png)
 
@@ -167,6 +173,7 @@ token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
 stache login                  # device flow: approve in the browser
 stache whoami                 # account and admin status
 stache spaces                 # spaces, kinds and counts
+stache search "vla calibration" --space 1984   # admin-only AI Search
 stache ls --space 1984        # staches in a space, with folders
 stache ls --space 1984 --folders           # the folder tree, with counts
 stache get <slug|url> [file]  # fetch to stdout
@@ -331,6 +338,8 @@ secrets.
 | `PUBLIC_ORIGIN` | var | Canonical origin for redirect URIs and links |
 | `CONTENT_ORIGIN` | var | Second origin for framed stache content (optional) |
 | `STACHE_BUCKET_NAME` | var | Human-readable bucket name for `/health` and docs |
+| `SEARCH_ENABLED` | var | `1` turns on admin-only AI Search (requires the `SEARCH` binding) |
+| `SEARCH_RATE` | binding | Optional Workers Rate Limiting binding for search queries |
 | `AUTH_URL`, `AUTH_ISSUER` | var | Broker mode only |
 | `EMBED_SECRET` | secret | Optional fixed HMAC key for view grants |
 

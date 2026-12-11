@@ -35,6 +35,21 @@
     }
   ],
 
+  // AI Search is optional and off until `SEARCH_ENABLED` is "1". Before you
+  // enable it, register a Cloudflare service API token for R2-backed instances
+  // (see docs/spaces.md). Then uncomment these bindings:
+  //
+  // "ai_search_namespaces": [
+  //   { "binding": "SEARCH", "namespace": "default" }
+  // ],
+  // "ratelimits": [
+  //   {
+  //     "name": "SEARCH_RATE",
+  //     "namespace_id": "1001",
+  //     "simple": { "limit": 30, "period": 60 }
+  //   }
+  // ],
+
   // One SQLite Durable Object per stache for state and the live editing
   // document, a singleton token store, and a singleton registry that
   // materialises the stash index from R2.
@@ -87,6 +102,9 @@
     // "SIGNIN_EMAILS": "*@example.com",
 
     "STACHE_BUCKET_NAME": "stache"
+
+    // Uncomment after adding the AI Search binding above.
+    // "SEARCH_ENABLED": "1"
 
     // Set these when serving content from a second origin. PUBLIC_ORIGIN is
     // used for redirect URIs and absolute links; when unset, the request origin

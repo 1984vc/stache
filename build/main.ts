@@ -14,6 +14,7 @@ import {
   moveFolder,
   patchStash,
   readStoredToken,
+  searchStashes,
   uploadFile,
   writeStoredToken,
 } from "./api";
@@ -48,6 +49,7 @@ Commands:
   logout               Forget the stored token.
   whoami               Show the account the stored token acts as.
   spaces               List spaces and their stache counts.
+  search <query>       Admin-only AI Search (--space <id>, --json).
   ls [--space <id>]    List staches, or the folder tree with --folders.
   push <path...>       Create a stache (or --to one) and upload files or folders.
   files <name>         List a stache's files, space and landing page.
@@ -231,8 +233,37 @@ async function spaces(flags: Flags): Promise<number> {
     console.log(
       `${space.id.padEnd(28)} ${space.kind.padEnd(9)} ${String(space.count).padStart(4)}  ${space.name}${
         space.kind === "personal" ? "  (personal)" : `  [${space.accessSummary}]`
-      }`,
+      }  search ${space.search?.enabled ? space.search.status : "off"}`,
     );
+  }
+  return 0;
+}
+
+async function search(query: string | undefined, flags: Flags): Promise<number> {
+  if (!query) throw new Error("search needs a query");
+  const token = await readStoredToken();
+  if (!token) throw new Error("Not signed in. Run `npm run stache -- login`, or set STACHE_TOKEN.");
+  const base = baseUrl(flags.url);
+  const result = await searchStashes(base, token, query, flags.space);
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (result.hits.length === 0) {
+    console.log("(no matches)");
+    return 0;
+  }
+  for (const hit of result.hits) {
+    console.log(
+      `${`${Math.round(hit.score * 100)}%`.padStart(4)}  ${hit.title}  ${base}${hit.url}`,
+    );
+    console.log(
+      `      ${[hit.spaceName, hit.folder ? `${hit.folder}/` : "/", hit.path].join(" ")}`,
+    );
+    if (hit.snippet) console.log(`      ${hit.snippet}`);
+  }
+  for (const error of result.errors) {
+    console.error(`warning: ${error.instanceId}: ${error.message}`);
   }
   return 0;
 }
@@ -478,6 +509,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return whoami(flags);
     case "spaces":
       return spaces(flags);
+    case "search":
+      return search(names.join(" ").trim(), flags);
     case "ls":
       return list(flags);
     case "push":
