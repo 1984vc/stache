@@ -300,17 +300,27 @@ dual-path code.
 - Old `doc.md` → `index.html` generated-doc cleanup in `src/markdown-publish.ts`
   and `src/api/upload.ts`
 
-### Production reset before Phase 1 deploy
+### Production reset before the combined Phase 1+2 deploy
 
 1. Add `STATE_GENERATION` (e.g. `"v2"`) to `stateStub` in `src/clients.ts`
    (`idFromName(`${gen}:${name}`)`) so reused exact names cannot inherit old
    `StashState` JSON, audit logs, or Yjs docs.
-2. Deploy the Phase 1 Worker.
-3. Empty the R2 bucket (`1984-stache`).
-4. `StashRegistry` self-heals on next scan; admin personal spaces provision on
-   next login or API call.
-5. Optionally reset `TokenStore` and re-authenticate CLI tokens.
-6. Old `/s/<slug>/` links return `404`; no redirects.
+2. Register the AI Search service API token once for the account (R2-backed
+   instances require it). `wrangler`/the dashboard creates it automatically on
+   the first R2-backed instance; verify with
+   `GET /accounts/<account>/ai-search/tokens`.
+3. Delete every AI Search instance in the bound namespace (at least every
+   `space-*` instance). A reused space id must not inherit old extracted text.
+4. Deploy the combined Phase 1+2 Worker with the `SEARCH` namespace binding and
+   `SEARCH_ENABLED=1`.
+5. Empty the R2 bucket (`1984-stache`).
+6. `StashRegistry` self-heals on next scan; admin personal spaces provision on
+   next login or API call with search `pending`, and the first upload provisions
+   the AI Search instance.
+7. Optionally reset `TokenStore` and re-authenticate CLI tokens.
+8. Old `/s/<slug>/` links return `404`; no redirects.
+9. Smoke test: sign in as an admin, create a stache, upload a Markdown file,
+   sync search, query it, and confirm a non-admin gets `403` from `/api/search`.
 
 ## Implementation phases
 
