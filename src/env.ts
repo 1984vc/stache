@@ -43,6 +43,12 @@ export interface Env {
   STACHE_BUCKET_NAME: string;
   /** When "1", spaces provision Cloudflare AI Search instances (Phase 2). */
   SEARCH_ENABLED?: string;
+  /** AI Search namespace binding (`ai_search_namespaces` in wrangler config). */
+  SEARCH?: import("./search").AiSearchNamespace;
+  /** Optional Workers Rate Limiting binding for search queries. */
+  SEARCH_RATE?: {
+    limit(input: { key: string }): Promise<{ success: boolean }>;
+  };
 
   /**
    * Comma-separated email globs that may create, rename and delete stashes.

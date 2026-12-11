@@ -24,6 +24,22 @@
       "bucket_name": "1984-stache"
     }
   ],
+  "ai_search_namespaces": [
+    {
+      "binding": "SEARCH",
+      "namespace": "default"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "SEARCH_RATE",
+      "namespace_id": "1984",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
@@ -57,6 +73,7 @@
     "AUTH_ISSUER": "https://auth.1984.vc",
     "PUBLIC_ORIGIN": "https://stache.1984-dev.workers.dev",
     "STACHE_BUCKET_NAME": "1984-stache",
+    "SEARCH_ENABLED": "1",
     "ADMIN_EMAILS": "*@1984.vc",
     "ADMIN_ROLES": ""
   }

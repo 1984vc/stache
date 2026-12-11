@@ -18,6 +18,17 @@ export const APP_JS = String.raw`(() => {
       }
     };
     filter.addEventListener("input", apply);
+    // The box filters titles instantly; Enter asks AI Search across passages.
+    filter.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      if (filter.dataset.search !== "1") return;
+      const query = filter.value.trim();
+      if (!query) return;
+      event.preventDefault();
+      const params = new URLSearchParams({ q: query });
+      if (filter.dataset.space) params.set("space", filter.dataset.space);
+      window.location.href = "/search?" + params.toString();
+    });
   }
 
   document.addEventListener("click", (event) => {
@@ -205,6 +216,54 @@ export const APP_JS = String.raw`(() => {
           window.location.href = "/";
         } catch (err) {
           button.disabled = false;
+          window.alert(err.message || String(err));
+        }
+      });
+    }
+
+    for (const button of spaceAdmin.querySelectorAll("[data-toggle-search]")) {
+      button.addEventListener("click", async () => {
+        const id = button.getAttribute("data-toggle-search") || "";
+        const enabled = button.getAttribute("data-search-enabled") === "1";
+        button.disabled = true;
+        try {
+          const res = await fetch("/api/spaces/" + encodeURIComponent(id), {
+            method: "PATCH",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-stache-csrf": "1" },
+            body: JSON.stringify({ search: { enabled: !enabled } }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.message || ("Search update failed (" + res.status + ")"));
+          window.location.reload();
+        } catch (err) {
+          button.disabled = false;
+          window.alert(err.message || String(err));
+        }
+      });
+    }
+
+    for (const button of spaceAdmin.querySelectorAll("[data-sync-search]")) {
+      button.addEventListener("click", async () => {
+        const id = button.getAttribute("data-sync-search") || "";
+        button.disabled = true;
+        const previous = button.textContent;
+        button.textContent = "Syncing…";
+        try {
+          const res = await fetch(
+            "/api/spaces/" + encodeURIComponent(id) + "/search/sync",
+            {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "x-stache-csrf": "1" },
+            },
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.message || ("Sync failed (" + res.status + ")"));
+          button.textContent = "Started";
+        } catch (err) {
+          button.disabled = false;
+          button.textContent = previous;
           window.alert(err.message || String(err));
         }
       });

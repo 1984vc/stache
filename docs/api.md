@@ -59,6 +59,9 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `POST` | `/api/spaces` | admin | Create a team space |
 | `PATCH` | `/api/spaces/:id` | admin | Name, access, `allowPublic`, search state |
 | `DELETE` | `/api/spaces/:id?force=1` | admin | Delete an empty team space, or all of its staches |
+| `GET` | `/api/spaces/:id/search` | admin | Search index status and counts |
+| `POST` | `/api/spaces/:id/search/sync` | admin + CSRF | Trigger a manual index sync (30s cooldown) |
+| `GET` | `/api/search?q=&space=&stash=&folder=&limit=` | admin | Permission-filtered AI Search passages |
 | `GET` | `/api/stashes` | session | Visible stashes and the folder tree as JSON (`?space=`) |
 | `POST` | `/api/stashes` | admin | Create a stache in a space (`space` defaults to `me`) |
 | `GET` | `/api/stashes/:name` | view | Metadata (includes `space`, `spaceName`) |
@@ -143,6 +146,36 @@ Response `201` includes `accessSummary`, `count`, `url` and `deletable`.
 `DELETE /api/spaces/:id` refuses a non-empty space (`409`) unless `?force=1`;
 the space record is deleted first so a partial failure fails closed. Personal
 spaces are never deletable.
+
+## Search (admins only)
+
+AI Search is deliberately **admin-only**: non-admins get `403`, and the UI/CLI
+hide it. An admin searches the staches they can read, including their own
+Personal space but never another admin's.
+
+```bash
+GET /api/search?q=vla+calibration&space=1984&limit=10
+GET /api/search?q=board+deck&folder=robots&stash=q4-review-a3f9
+```
+
+- `q` is required (max 500 characters); `limit` is 1–50 (default 10).
+- Omit `space` to search every space the admin can read (max 50 spaces); pass
+  `space=me` for Personal.
+- Results contain `space`, `spaceName`, `stash`, `title`, `folder`, `path`,
+  `url`, `score` and `snippet`.
+- A `.md` hit opens its rendered `.html` page, and the source/rendered pair is
+  deduplicated.
+- Each space has its own index. New uploads appear after the 15-minute sync or
+  `POST /api/spaces/:id/search/sync`; deletes and narrowed access apply
+  immediately because every hit is re-checked against the current manifest.
+- `GET /api/spaces/:id/search` returns index status/counts; `POST
+  …/search/sync` accepts one manual sync per 30 seconds.
+- Disabling `search.enabled` on a space deletes its instance so extracted text
+  is purged.
+
+Search is off unless the deployment sets `SEARCH_ENABLED=1` and binds an AI
+Search namespace (`ai_search_namespaces`). Anonymous callers get `401`; an
+admin on a deployment without search gets `503`.
 
 ## Folders
 

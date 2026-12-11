@@ -4,6 +4,7 @@ import { isSameOrigin, json } from "../http";
 import { describeAccess, canWrite } from "../../shared/permissions";
 import { invalidateManifest, loadManifest } from "../manifests";
 import { loadSpace, resolveSpace } from "../spaces";
+import { ensureSearchInstance } from "../search";
 import { registryStub, stateStub } from "../clients";
 import { isAdmin } from "../admin";
 import { contentTypeFor } from "../../shared/content-types";
@@ -344,6 +345,15 @@ export async function handleUpload(
   manifest.description = description;
   manifest.csp = { ...manifest.csp, scriptHashes: [...scriptHashes] };
   await writeStashManifest(env, manifest);
+
+  // First upload in a space provisions its AI Search instance. Failures are
+  // recorded on the space and never block the upload itself.
+  try {
+    const space = await loadSpace(env, manifest.space);
+    if (space) await ensureSearchInstance(env, space);
+  } catch (error) {
+    console.error("search provision failed", error instanceof Error ? error.message : error);
+  }
 
   if (isMarkdownPath(path)) {
     // A CLI/API push replaced the source under a live editor. Drop the Yjs

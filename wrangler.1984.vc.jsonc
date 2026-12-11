@@ -26,6 +26,25 @@
       "bucket_name": "1984-stache"
     }
   ],
+  // One AI Search instance per searchable space, created lazily by the Worker.
+  // Bindings require compatibility_date >= 2026-03-27.
+  "ai_search_namespaces": [
+    {
+      "binding": "SEARCH",
+      "namespace": "default"
+    }
+  ],
+  // Admin-only search query budget, per identity.
+  "ratelimits": [
+    {
+      "name": "SEARCH_RATE",
+      "namespace_id": "1984",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
@@ -63,6 +82,7 @@
     "PUBLIC_ORIGIN": "https://stache.1984.vc",
     "CONTENT_ORIGIN": "https://staches.1984.vc",
     "STACHE_BUCKET_NAME": "1984-stache",
+    "SEARCH_ENABLED": "1",
     "ADMIN_EMAILS": "*@1984.vc",
     "ADMIN_ROLES": ""
   }

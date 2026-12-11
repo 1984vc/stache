@@ -103,7 +103,7 @@ export async function deleteSpaceRecord(env: Env, id: string): Promise<void> {
 
 /** Search is on only when the Worker has the binding and the env var asks for it. */
 export function searchEnabled(env: Env): boolean {
-  return env.SEARCH_ENABLED === "1";
+  return env.SEARCH_ENABLED === "1" && Boolean(env.SEARCH);
 }
 
 export async function personalSpaceId(email: string): Promise<string> {

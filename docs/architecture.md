@@ -249,6 +249,32 @@ inside the content iframe.
 - **Scheme** — the browser builds the socket URL from `window.location.protocol`,
   so an https page gets `wss:`. A plain `ws:` would be blocked as mixed content.
 
+## AI Search
+
+Search is **admin-only**. Each searchable space maps to one Cloudflare AI Search
+instance over `spaces/<space>/` in the bound namespace
+(`ai_search_namespaces`, binding `SEARCH`). Instances are provisioned lazily on
+the first upload or search in a space and are idempotent under concurrent
+writes.
+
+- `SEARCH_ENABLED=1` plus the binding turns search on. Without both, spaces work
+  normally and `/api/search` returns `503`.
+- Creation uses `sync_interval: 900`, `cache: false` (mandatory: per-stache ACLs
+  differ per caller), hybrid vector + keyword indexing, and optional OCR.
+- `/api/search` batches at most 10 `instance_ids` per Cloudflare call, over-fetches
+  (`limit * 3`, capped at 50), then re-checks every chunk against the current
+  manifest (`space`, file still present, `canRead`) before returning it.
+- Markdown sources and their rendered `.html` sibling are deduplicated into one
+  hit that opens the rendered page.
+- New uploads are eventually consistent (15-minute scheduled sync or a manual
+  sync); deleted or narrowed staches disappear immediately via post-filtering.
+- Disabling search, or deleting the space, deletes the AI Search instance so the
+  extracted text is purged. No public AI Search endpoint is configured.
+
+R2-backed instances need a Cloudflare service API token registered once per
+account before runtime `create()` succeeds. Search queries are rate-limited per
+identity with an optional Workers Rate Limiting binding (`SEARCH_RATE`).
+
 ## Authentication
 
 Two modes, chosen by `AUTH_MODE` or inferred from credentials:

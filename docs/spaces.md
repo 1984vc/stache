@@ -145,6 +145,10 @@ behavior). If `space.json` is missing or unreadable, access fails closed.
 
 ## Cloudflare AI Search
 
+AI Search is an **admin-only** feature. It searches passages across the staches
+the admin can read (including their own Personal space, never another admin's).
+Non-admins get `403` from `/api/search`; search is not exposed to space members.
+
 Cloudflare AI Search indexes an R2 bucket by prefix. Each searchable space gets
 its own AI Search instance over `spaces/<space>/` in a single namespace.
 
@@ -183,7 +187,7 @@ SEARCH.create({
 
 ### Query flow (`GET /api/search`)
 
-1. Authenticate (`401` if anonymous).
+1. Authenticate (`401` if anonymous) and require an admin (`403` otherwise).
 2. Resolve target space(s):
    - If `space` is provided, verify the caller can see it (`404` otherwise) and
      that search is enabled/ready.
@@ -204,7 +208,6 @@ SEARCH.create({
    `(stash, path stem)` and map hits to the served URL
    (`notes/plan.md` → `/s/<name>/notes/plan.html`).
 6. Sort merged hits by score and slice to `limit`.
-
 ### Sync, purge, limits, and privacy
 
 - **Eventual consistency:** New uploads appear after the 15-minute scheduled
@@ -225,7 +228,7 @@ SEARCH.create({
   Free plans allow 100 instances.
 - **Rate limiting:** Protect `GET /api/search` and `POST /api/spaces/:id/search/sync`
   with a Cloudflare Workers Rate Limiting binding (or per-user DO counter) in
-  Phase 2.
+  Phase 2. Search is admin-only, which is the first line of cost control.
 
 ## API, UI, CLI, and agent guide
 
@@ -243,7 +246,7 @@ GET    /api/stashes[?space=<id>&folder=]   401 anon; stashes + folders (scoped t
 POST   /api/stashes { ..., space }         admin creates stache; defaults to "me" (personal)
 POST   /api/folders/move { space, from, to } admin moves folder within one space
 
-GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; permission-filtered passages (Phase 2)
+GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; 403 non-admin; filtered passages (Phase 2)
 ```
 
 - Unknown or invisible spaces return `404`, not `403`.
@@ -262,9 +265,9 @@ GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; permission-filter
   doc"; "All spaces" groups cards by space and filters titles across all.
 - **Frame header:** `Space / folder` breadcrumb with space chip linking back to
   that space on `/`.
-- **Search (Phase 2):** Keep instant client-side title filter; pressing Enter
-  opens `/search?q=…&space=…` for AI Search passages with space, folder, file,
-  snippet, and score. Never fire AI Search on keystrokes.
+- **Search (Phase 2):** Admin-only. Keep instant client-side title filter;
+  pressing Enter opens `/search?q=…&space=…` for AI Search passages with space,
+  folder, file, snippet, and score. Never fire AI Search on keystrokes.
 
 ### CLI
 
@@ -275,14 +278,14 @@ stache push report.pdf --space 1984 --folder robots/vla
 stache push notes.md                            # defaults to --space me (personal)
 stache mv <name> <folder>                       # moves folder within the stache's space
 stache mv-folder --space 1984 <from> <to>       # moves folder subtree within one space
-stache search "vla calibration" [--space 1984] [--json]   # Phase 2
+stache search "vla calibration" [--space 1984] [--json]   # Phase 2, admin-only
 ```
 
 ### Agent guide
 
 Update `src/agent-guide.ts` to lead with spaces before folders:
 `GET /api/spaces` → `GET /api/stashes?space=<id>` → `push --space <id>`. Document
-search as permission-aware and eventually consistent (up to 15 minutes for new
+search as admin-only and eventually consistent (up to 15 minutes for new
 uploads, immediate for deletes/ACL changes).
 
 ## Legacy removal and reset checklist
@@ -297,17 +300,27 @@ dual-path code.
 - Old `doc.md` → `index.html` generated-doc cleanup in `src/markdown-publish.ts`
   and `src/api/upload.ts`
 
-### Production reset before Phase 1 deploy
+### Production reset before the combined Phase 1+2 deploy
 
 1. Add `STATE_GENERATION` (e.g. `"v2"`) to `stateStub` in `src/clients.ts`
    (`idFromName(`${gen}:${name}`)`) so reused exact names cannot inherit old
    `StashState` JSON, audit logs, or Yjs docs.
-2. Deploy the Phase 1 Worker.
-3. Empty the R2 bucket (`1984-stache`).
-4. `StashRegistry` self-heals on next scan; admin personal spaces provision on
-   next login or API call.
-5. Optionally reset `TokenStore` and re-authenticate CLI tokens.
-6. Old `/s/<slug>/` links return `404`; no redirects.
+2. Register the AI Search service API token once for the account (R2-backed
+   instances require it). `wrangler`/the dashboard creates it automatically on
+   the first R2-backed instance; verify with
+   `GET /accounts/<account>/ai-search/tokens`.
+3. Delete every AI Search instance in the bound namespace (at least every
+   `space-*` instance). A reused space id must not inherit old extracted text.
+4. Deploy the combined Phase 1+2 Worker with the `SEARCH` namespace binding and
+   `SEARCH_ENABLED=1`.
+5. Empty the R2 bucket (`1984-stache`).
+6. `StashRegistry` self-heals on next scan; admin personal spaces provision on
+   next login or API call with search `pending`, and the first upload provisions
+   the AI Search instance.
+7. Optionally reset `TokenStore` and re-authenticate CLI tokens.
+8. Old `/s/<slug>/` links return `404`; no redirects.
+9. Smoke test: sign in as an admin, create a stache, upload a Markdown file,
+   sync search, query it, and confirm a non-admin gets `403` from `/api/search`.
 
 ## Implementation phases
 
@@ -333,10 +346,11 @@ dual-path code.
   tests), `SEARCH` binding and `SEARCH_ENABLED` env var
 - Lazy idempotent instance provisioning on first upload/search, delete instance
   on disable or space deletion
-- `GET /api/search` (10-instance batching, over-fetch, post-filter, markdown
-  dedupe), `GET /api/spaces/:id/search`, `POST /api/spaces/:id/search/sync`
-- Search page UI, CLI `stache search`, rate limiting, ops/cost/privacy docs,
-  prod smoke test
+- `GET /api/search` (admin-only, 10-instance batching, over-fetch, post-filter,
+  markdown dedupe), `GET /api/spaces/:id/search`,
+  `POST /api/spaces/:id/search/sync`
+- Search page UI (admin-only), CLI `stache search`, rate limiting, ops/cost/privacy
+  docs, prod smoke test
 
 ### Phase 3 — Optional polish
 
@@ -355,6 +369,7 @@ dual-path code.
   `/api/search` return `401`; public staches still serve at `/s/<slug>/`.
 - Setting `allowPublic: false` on a space immediately blocks public links in
   that space.
+- A non-admin gets `403` from `/api/search` even inside a space they belong to.
 - A narrowed stache never appears in search results even when AI Search returns
   its chunk.
 - A deleted stache disappears from search results immediately via post-filter.
