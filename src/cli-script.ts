@@ -67,6 +67,11 @@ const USAGE = [
   '  mv-folder --space <id> <from> <to>',
   '                           Rename or move a whole folder within one space.',
   '  rm <slug>                Delete a stache and all its files.',
+  '  versions <slug>          List saved versions (newest first); --json for machines.',
+  '  restore <slug> [version] Restore a version (default: the newest snapshot).',
+  '  comments <slug>          List review notes; --all includes resolved ones.',
+  '  comment <slug> <text...> Add a review note (--file <path> to scope it).',
+  '  resolve <slug> <id>      Mark a review note resolved.',
   '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
   '  token                    Print the stored bearer token.',
   '',
@@ -84,6 +89,9 @@ const USAGE = [
   '  --auto                   Derive the landing page from the files (entry command).',
   '  --folder <path>          Folder for a new stache, or the folder ls lists.',
   '  --folders                Print the folder tree (ls).',
+  '  --if-match <buildId>     Only overwrite if the stache is still this build (push).',
+  '  --file <path>            File a review note points at (comment).',
+  '  --all                    Include resolved notes (comments).',
   '  --url <origin>           Server origin (default ' + DEFAULT_URL + ').',
   '  --ttl <duration>         Token lifetime for login: 24h, 7d, 30d (default 30d).',
   '  --label <name>           Token label for login (default "cli").',
@@ -208,7 +216,7 @@ function parseTtl(value) {
 }
 
 function parseArgs(argv) {
-  const flags = { public: false, exact: false, files: false, folders: false, auto: false, json: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const flags = { public: false, exact: false, files: false, folders: false, auto: false, json: false, all: false, ttl: DEFAULT_TTL, label: 'cli' };
   const pos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -217,9 +225,10 @@ function parseArgs(argv) {
     else if (a === '--files') flags.files = true;
     else if (a === '--folders') flags.folders = true;
     else if (a === '--json') flags.json = true;
+    else if (a === '--all') flags.all = true;
     else if (a === '--auto') flags.auto = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
-    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder', '--space'].includes(a)) {
+    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder', '--space', '--if-match', '--file'].includes(a)) {
       const v = argv[++i];
       if (!v) throw new Error(a + ' needs a value');
       flags[a.slice(2)] = v;
@@ -530,11 +539,20 @@ async function cmdPush(inputs, flags) {
       headers: {
         authorization: 'Bearer ' + token,
         'content-type': contentTypeFor(upload.uploadPath),
+        ...(flags['if-match'] ? { 'if-match': '"' + flags['if-match'] + '"' } : {}),
       },
       body: upload.bytes,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    if (!res.ok) {
+      if (res.status === 409 && data.buildId) {
+        throw new Error(
+          (data.message || 'conflict') +
+            ' (current build ' + data.buildId + '); re-read, then push with --if-match ' + data.buildId,
+        );
+      }
+      throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    }
     if (data.entry !== undefined) landing = data.entry;
     console.log('uploaded ' + upload.uploadPath + '  ' + formatBytes(upload.bytes.byteLength));
   }
@@ -685,6 +703,113 @@ async function cmdState(args, flags) {
   throw new Error('unknown state op "' + op + '" (expected get, patch, put, reset)');
 }
 
+async function cmdVersions(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('versions needs a stache slug');
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug) + '/versions', { token });
+  const versions = data.versions || [];
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  if (versions.length === 0) {
+    console.log('no saved versions');
+    return 0;
+  }
+  for (const version of versions) {
+    const when = String(version.createdAt || '').replace('T', ' ').slice(0, 19);
+    const files = (version.files || []).map((file) => file.path).join(', ');
+    console.log(
+      version.id + '  ' + when + '  ' + version.reason.padEnd(9) + '  ' +
+        (version.label ? version.label + '  ' : '') + files,
+    );
+  }
+  console.log('\nrestore with: stache restore ' + slug + ' <version>');
+  return 0;
+}
+
+async function cmdRestore(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('restore needs a stache slug');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  let id = args[1];
+  if (!id) {
+    const listed = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug) + '/versions', { token });
+    id = listed.versions && listed.versions[0] && listed.versions[0].id;
+    if (!id) throw new Error('no saved versions to restore');
+  }
+  const data = await apiJson(
+    base + '/api/stashes/' + encodeURIComponent(slug) + '/versions/' + encodeURIComponent(id) + '/restore',
+    { method: 'POST', token, body: {} },
+  );
+  console.log('restored ' + id + '  build ' + data.buildId);
+  for (const file of data.files || []) console.log('  ' + file);
+  return 0;
+}
+
+async function cmdComments(args, flags) {
+  const slug = args[0];
+  if (!slug) throw new Error('comments needs a stache slug');
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug) + '/comments', { token });
+  const all = data.comments || [];
+  const shown = flags.all ? all : all.filter((comment) => !comment.resolvedAt);
+  if (flags.json) {
+    console.log(JSON.stringify({ ...data, comments: shown }, null, 2));
+    return 0;
+  }
+  if (shown.length === 0) {
+    console.log(flags.all ? 'no review notes' : 'no open review notes');
+    return 0;
+  }
+  for (const comment of shown) {
+    const status = comment.resolvedAt ? 'resolved' : 'open';
+    console.log(
+      comment.id.slice(0, 8) + '  ' + status.padEnd(8) + '  ' +
+        (comment.file || '(stache)') + '  ' + comment.authorName + '  ' +
+        String(comment.createdAt || '').slice(0, 10),
+    );
+    for (const line of String(comment.body || '').split('\n')) console.log('    ' + line);
+  }
+  if (data.open > shown.length) {
+    console.log('\n' + data.open + ' open; run with --all to include resolved notes');
+  }
+  return 0;
+}
+
+async function cmdComment(args, flags) {
+  const slug = args[0];
+  const body = args.slice(1).join(' ').trim();
+  if (!slug || !body) throw new Error('comment needs a slug and some text');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/stashes/' + encodeURIComponent(slug) + '/comments', {
+    method: 'POST',
+    token,
+    body: { body: body, file: flags.file || '' },
+  });
+  console.log('added ' + String(data.comment.id).slice(0, 8) + '  (' + data.open + ' open)');
+  return 0;
+}
+
+async function cmdResolve(args, flags) {
+  const slug = args[0];
+  const id = args[1];
+  if (!slug || !id) throw new Error('resolve needs a slug and a comment id');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(
+    base + '/api/stashes/' + encodeURIComponent(slug) + '/comments/' + encodeURIComponent(id),
+    { method: 'PATCH', token, body: { resolved: true } },
+  );
+  console.log('resolved ' + String(data.comment.id).slice(0, 8) + '  (' + data.open + ' open)');
+  return 0;
+}
+
 async function cmdToken() {
   const token = await requireToken();
   process.stdout.write(token + '\n');
@@ -709,6 +834,11 @@ async function main() {
   else if (command === 'mv') code = await cmdMv(args, flags);
   else if (command === 'mv-folder') code = await cmdMvFolder(args, flags);
   else if (command === 'rm') code = await cmdRm(args, flags);
+  else if (command === 'versions') code = await cmdVersions(args, flags);
+  else if (command === 'restore') code = await cmdRestore(args, flags);
+  else if (command === 'comments') code = await cmdComments(args, flags);
+  else if (command === 'comment') code = await cmdComment(args, flags);
+  else if (command === 'resolve') code = await cmdResolve(args, flags);
   else if (command === 'state') code = await cmdState(args, flags);
   else if (command === 'token') code = await cmdToken();
   else {

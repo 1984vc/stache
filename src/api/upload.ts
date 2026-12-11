@@ -45,6 +45,8 @@ import {
   writeStashManifest,
 } from "../markdown-publish";
 import { folderField, readJson, stringField } from "./body";
+import { createVersion } from "../versions";
+import { parseIfMatch } from "../../shared/versions";
 
 const MAX_FILES = 500;
 const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
@@ -87,7 +89,7 @@ function normalizeContentType(header: string | null, path: string): string {
 }
 
 
-function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Response | null {
+export function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Response | null {
   if (!auth.identity) return unauthorized();
   if (!isAdmin(env, auth.identity)) {
     return forbidden("Only stache admins can create, update or delete staches.");
@@ -99,7 +101,7 @@ function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Res
  * Stache writes are admin-only *and* scoped to a space, so an admin cannot
  * touch another account's personal space.
  */
-async function requireWritableSpace(
+export async function requireWritableSpace(
   env: Env,
   manifest: StashManifest,
   auth: AuthContext,
@@ -259,6 +261,21 @@ export async function handleUpload(
   const path = decodeUploadPath(rawPathname);
   if (!path) return badRequest("That file path is not valid.");
 
+  // Optional compare-and-swap: an agent can say "only overwrite the build I
+  // read" and get a 409 instead of silently clobbering a newer human edit.
+  const ifMatch = parseIfMatch(request.headers.get("if-match"));
+  if (ifMatch && ifMatch !== manifest.buildId) {
+    return json(
+      {
+        error: "conflict",
+        message: "This stache changed since you read it.",
+        buildId: manifest.buildId,
+        updatedAt: manifest.builtAt,
+      },
+      { status: 409 },
+    );
+  }
+
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
     return json({ error: "too_large", maxBytes: MAX_UPLOAD_BYTES }, { status: 413 });
@@ -334,6 +351,19 @@ export async function handleUpload(
     return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
   }
 
+  // History: an overwrite snapshots the bytes it replaces, so a bad iteration
+  // is always one click away from the previous good version. Bounded at 10;
+  // never triggered by editor keystrokes.
+  let versionId: string | null = null;
+  if (manifest.files.some((file) => file.path === path)) {
+    const version = await createVersion(env, manifest, {
+      paths: [path],
+      createdBy: auth.identity.email,
+      reason: "overwrite",
+    });
+    versionId = version?.id ?? null;
+  }
+
   for (const write of writes) {
     await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
@@ -387,6 +417,7 @@ export async function handleUpload(
         size: file.size,
         contentType: file.contentType,
       })),
+      versionId,
     },
     { status: 200 },
   );
@@ -423,6 +454,12 @@ export async function handleDeleteFile(
     if (manifest.files.some((file) => file.path === rendered)) removedPaths.push(rendered);
   }
 
+  const version = await createVersion(env, manifest, {
+    paths: removedPaths,
+    createdBy: auth.identity.email,
+    reason: "delete",
+  });
+
   for (const removed of removedPaths) {
     await env.STACHE_BUCKET.delete(`${base}/${removed}`);
   }
@@ -442,6 +479,7 @@ export async function handleDeleteFile(
     entry: manifest.entry,
     entryMode: manifest.entryMode ?? "auto",
     removed: removedPaths,
+    versionId: version?.id ?? null,
     files: manifest.files.map((file) => ({ path: file.path, size: file.size })),
   });
 }
