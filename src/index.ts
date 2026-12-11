@@ -30,6 +30,12 @@ import { loadIndex, loadManifest } from "./manifests";
 import { ensurePersonalSpace, loadSpace, visibleSpaces } from "./spaces";
 import { handleStashList, handleStashMeta } from "./api/stashes";
 import { handleCreateSpace, handleDeleteSpace, handleSpaceList, handleUpdateSpace } from "./api/spaces";
+import {
+  handleSearch,
+  handleSearchPage,
+  handleSearchStatus,
+  handleSearchSync,
+} from "./api/search";
 import { handleMoveFolder } from "./api/folders";
 import { handleAudit, handleState } from "./api/state";
 import {
@@ -158,6 +164,19 @@ export default {
           return await handleStashFrame(request, env, url, name, auth.identity);
         }
         return serveStash(request, env, name, auth.identity, { frameAncestor: "'self'" });
+      }
+
+      if (url.pathname === "/search" && (method === "GET" || method === "HEAD")) {
+        const session = await getSession(request, env);
+        if (!session) {
+          return redirect(`/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`);
+        }
+        if (!isAdmin(env, session)) {
+          return errorPage(403, "Not allowed", "Search is available to admins only.", session);
+        }
+        const response = await handleSearchPage(request, env, session);
+        response.headers.set("vary", "Accept");
+        return response;
       }
 
       if (url.pathname === "/" && (method === "GET" || method === "HEAD")) {
@@ -318,11 +337,24 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
   const auth = await authenticate(request, env);
 
+  if (parts[1] === "search" && parts.length === 2) {
+    if (method === "GET") return handleSearch(request, env, auth);
+    return methodNotAllowed("GET");
+  }
+
   if (parts[1] === "spaces") {
     if (parts.length === 2) {
       if (method === "GET") return handleSpaceList(env, auth);
       if (method === "POST") return handleCreateSpace(request, env, auth);
       return methodNotAllowed("GET, POST");
+    }
+    if (parts.length === 4 && parts[3] === "search") {
+      if (method === "GET") return handleSearchStatus(request, env, parts[2] as string, auth);
+      return methodNotAllowed("GET");
+    }
+    if (parts.length === 5 && parts[3] === "search" && parts[4] === "sync") {
+      if (method === "POST") return handleSearchSync(request, env, parts[2] as string, auth);
+      return methodNotAllowed("POST");
     }
     if (parts.length === 3) {
       if (method === "PATCH") return handleUpdateSpace(request, env, parts[2] as string, auth);

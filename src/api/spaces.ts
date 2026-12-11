@@ -21,6 +21,7 @@ import {
   isPersonalSpaceId,
   spaceSummary,
 } from "../../shared/spaces";
+import { deleteSearchInstance } from "../search";
 import { compileAccessInput, StashError } from "../../shared/config";
 import { readJson } from "./body";
 
@@ -189,6 +190,7 @@ export async function handleUpdateSpace(
   const space = await loadSpace(env, id);
   if (!space) return json({ error: "not_found" }, { status: 404 });
   if (space.kind === "personal") return forbidden("Personal spaces are managed by their owner's login.");
+  const wasSearchEnabled = space.search.enabled;
 
   let body: Record<string, unknown>;
   try {
@@ -198,6 +200,7 @@ export async function handleUpdateSpace(
     throw error;
   }
 
+  const previousInstanceId = space.search.instanceId;
   try {
     if (body.name !== undefined) {
       if (typeof body.name !== "string" || !body.name.trim()) {
@@ -227,7 +230,13 @@ export async function handleUpdateSpace(
         return badRequest("search.ocr must be true or false");
       }
       if (raw.enabled === false) {
-        space.search = { ...space.search, enabled: false, status: "disabled" };
+        space.search = {
+          ...space.search,
+          enabled: false,
+          status: "disabled",
+          instanceId: undefined,
+          lastSyncAt: undefined,
+        };
       } else if (raw.enabled === true) {
         if (!searchEnabled(env)) {
           return badRequest("search is not configured on this server");
@@ -244,6 +253,14 @@ export async function handleUpdateSpace(
   } catch (error) {
     if (error instanceof StashError) return badRequest(error.message);
     throw error;
+  }
+
+  // Disabling search deletes the instance so extracted text is purged.
+  if (wasSearchEnabled && !space.search.enabled) {
+    await deleteSearchInstance(env, {
+      ...space,
+      search: { ...space.search, instanceId: previousInstanceId },
+    });
   }
 
   await writeSpace(env, space);
@@ -292,6 +309,9 @@ export async function handleDeleteSpace(
   }
 
   await deleteSpaceRecord(env, space.id);
+  if (space.search.enabled) {
+    await deleteSearchInstance(env, space);
+  }
   const removed = await deleteSpaceContents(env, space);
   return json({ deleted: true, id: space.id, ...removed });
 }

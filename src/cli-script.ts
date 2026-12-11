@@ -55,6 +55,7 @@ const USAGE = [
   '  logout                   Remove the stored token.',
   '  whoami                   Show the signed-in account and admin status.',
   '  spaces                   List spaces you can see, with stache counts.',
+  '  search <query>           Admin-only AI Search across passages (--space <id>, --json).',
   '  ls [--space <id>] [--folder <path>]',
   '                           List staches; with --folders, print the folder tree.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
@@ -71,6 +72,7 @@ const USAGE = [
   '',
   'Flags:',
   '  --space <id>             Space for a new stache, ls, search, or mv-folder ("me" = Personal).',
+  '  --json                   Machine-readable output (search).',
   '  --to <slug>              Push into an existing stache.',
   '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
   '  --exact                  Keep --name verbatim when valid and free.',
@@ -206,7 +208,7 @@ function parseTtl(value) {
 }
 
 function parseArgs(argv) {
-  const flags = { public: false, exact: false, files: false, folders: false, auto: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const flags = { public: false, exact: false, files: false, folders: false, auto: false, json: false, ttl: DEFAULT_TTL, label: 'cli' };
   const pos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -214,6 +216,7 @@ function parseArgs(argv) {
     else if (a === '--exact') flags.exact = true;
     else if (a === '--files') flags.files = true;
     else if (a === '--folders') flags.folders = true;
+    else if (a === '--json') flags.json = true;
     else if (a === '--auto') flags.auto = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
     else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder', '--space'].includes(a)) {
@@ -343,8 +346,37 @@ async function cmdSpaces(flags) {
   for (const space of spaces) {
     console.log(
       space.id.padEnd(28) + ' ' + space.kind.padEnd(9) + ' ' + String(space.count).padStart(4) + '  ' +
-        space.name + (space.kind === 'personal' ? '  (personal)' : '  [' + space.accessSummary + ']'),
+        space.name + (space.kind === 'personal' ? '  (personal)' : '  [' + space.accessSummary + ']') +
+        '  search ' + (space.search && space.search.enabled ? space.search.status : 'off'),
     );
+  }
+  return 0;
+}
+
+async function cmdSearch(args, flags) {
+  const query = args.join(' ').trim();
+  if (!query) throw new Error('search needs a query');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const params = new URLSearchParams({ q: query });
+  if (flags.space) params.set('space', flags.space);
+  const data = await apiJson(base + '/api/search?' + params.toString(), { token });
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  if (!data.hits || data.hits.length === 0) {
+    console.log('(no matches)');
+    return 0;
+  }
+  for (const hit of data.hits) {
+    const where = [hit.spaceName, hit.folder ? hit.folder + '/' : '/', hit.path].join(' ');
+    console.log((Math.round(hit.score * 100) + '%').padStart(4) + '  ' + hit.title + '  ' + base + hit.url);
+    console.log('      ' + where);
+    if (hit.snippet) console.log('      ' + hit.snippet);
+  }
+  if (data.errors && data.errors.length) {
+    for (const error of data.errors) console.error('warning: ' + error.instanceId + ': ' + error.message);
   }
   return 0;
 }
@@ -667,6 +699,7 @@ async function main() {
   else if (command === 'logout') code = await cmdLogout();
   else if (command === 'whoami') code = await cmdWhoami(flags);
   else if (command === 'spaces') code = await cmdSpaces(flags);
+  else if (command === 'search') code = await cmdSearch(args, flags);
   else if (command === 'ls') code = await cmdLs(flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);

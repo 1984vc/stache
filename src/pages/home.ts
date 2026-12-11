@@ -233,14 +233,16 @@ export function renderHome(
 
   const filter =
     visible.length > 3
-      ? `<input type="search" placeholder="Filter all staches, any folder…" data-filter aria-label="Filter staches">`
+      ? `<input type="search" placeholder="Filter all staches, any folder…" data-filter data-search="${admin ? "1" : "0"}" data-space="${escapeHtml(scope ?? "")}" aria-label="Filter staches">`
       : "";
 
   const newDoc = admin
     ? `<button class="btn" type="button" data-new-doc data-space="${escapeHtml(scope ?? "me")}" data-folder="${escapeHtml(folder)}">New doc</button>`
     : "";
 
-  const toolbar = newDoc || filter ? `<div class="toolbar">${newDoc}${filter}</div>` : "";
+  const searchLink = admin ? `<a class="btn ghost" href="/search${scope ? `?space=${encodeURIComponent(scope)}` : ""}">AI Search</a>` : "";
+
+  const toolbar = newDoc || filter || searchLink ? `<div class="toolbar">${newDoc}${filter}${searchLink}</div>` : "";
 
   const spaceAdmin = admin ? renderSpaceAdmin(spaces, counts) : "";
 
@@ -291,15 +293,22 @@ function renderSpaceAdmin(spaces: Space[], counts: Map<string, number>): string 
   if (spaces.length === 0) return "";
   const rows = spaces
     .map(
-      (space) => `<tr data-space-row data-id="${escapeHtml(space.id)}" data-name="${escapeHtml(space.name)}" data-emails="${escapeHtml(space.access.emails.join(","))}" data-roles="${escapeHtml(space.access.roles.join(","))}" data-allow-public="${space.allowPublic ? "1" : "0"}">
+      (space) => `<tr data-space-row data-id="${escapeHtml(space.id)}" data-name="${escapeHtml(space.name)}" data-emails="${escapeHtml(space.access.emails.join(","))}" data-roles="${escapeHtml(space.access.roles.join(","))}" data-allow-public="${space.allowPublic ? "1" : "0"}" data-search-enabled="${space.search.enabled ? "1" : "0"}" data-search-status="${escapeHtml(space.search.status)}">
   <td><a href="${escapeHtml(spaceHref(space.id))}">${escapeHtml(space.name)}</a><br><span class="mono">${escapeHtml(space.id)}</span></td>
   <td>${escapeHtml(space.kind)}</td>
   <td>${escapeHtml(spaceSummary(space))}</td>
   <td style="text-align:right">${counts.get(space.id) ?? 0}</td>
+  <td>${escapeHtml(space.search.enabled ? space.search.status : "off")}</td>
   <td style="text-align:right;white-space:nowrap">${
     space.kind === "personal"
       ? ""
-      : `<button class="btn ghost" type="button" data-edit-space="${escapeHtml(space.id)}">Edit</button>
+      : `<button class="btn ghost" type="button" data-toggle-search="${escapeHtml(space.id)}" data-search-enabled="${space.search.enabled ? "1" : "0"}">${space.search.enabled ? "Disable search" : "Enable search"}</button>
+         ${
+           space.search.enabled
+             ? `<button class="btn ghost" type="button" data-sync-search="${escapeHtml(space.id)}">Sync</button>`
+             : ""
+         }
+         <button class="btn ghost" type="button" data-edit-space="${escapeHtml(space.id)}">Edit</button>
          <button class="btn danger" type="button" data-delete-space="${escapeHtml(space.id)}" data-count="${counts.get(space.id) ?? 0}">Delete</button>`
   }</td>
 </tr>`,
@@ -309,7 +318,7 @@ function renderSpaceAdmin(spaces: Space[], counts: Map<string, number>): string 
   return `<details class="panel" data-space-admin>
   <summary>Manage spaces</summary>
   <table>
-    <thead><tr><th>Space</th><th>Kind</th><th>Access</th><th style="text-align:right">Staches</th><th></th></tr></thead>
+    <thead><tr><th>Space</th><th>Kind</th><th>Access</th><th style="text-align:right">Staches</th><th>Search</th><th></th></tr></thead>
     <tbody>${rows}</tbody>
   </table>
   <form class="row" data-space-create style="margin-top:16px;align-items:flex-end">

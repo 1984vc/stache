@@ -285,6 +285,37 @@ export function deleteSpace(base: string, token: string, id: string): Promise<un
   });
 }
 
+export interface SearchHit {
+  space: string;
+  spaceName: string;
+  stash: string;
+  title: string;
+  folder: string;
+  path: string;
+  url: string;
+  score: number;
+  snippet: string;
+}
+
+export interface SearchResult {
+  query: string;
+  hits: SearchHit[];
+  count: number;
+  spaces: { id: string; name: string }[];
+  errors: { instanceId: string; message: string }[];
+}
+
+export function searchStashes(
+  base: string,
+  token: string,
+  query: string,
+  space?: string,
+): Promise<SearchResult> {
+  const params = new URLSearchParams({ q: query });
+  if (space) params.set("space", space);
+  return jsonRequest(`${base}/api/search?${params.toString()}`, { token });
+}
+
 export interface StashMeta {
   name: string;
   space: string;
