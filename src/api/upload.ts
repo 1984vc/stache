@@ -28,6 +28,7 @@ import {
   MEMBERS_ONLY,
   StashError,
   compileAccessInput,
+  compileCspInput,
 } from "../../shared/config";
 import {
   DEFAULT_MAX_STATE_BYTES,
@@ -186,6 +187,8 @@ export async function handleCreateStash(
     const seed = requestedName || requestedSeed || title || "stache";
     const name = await allocateName(env, seed, exact);
 
+    const csp = compileCspInput(body.csp, { mode: "artifact", connect: [], images: [] });
+
     const manifest: StashManifest = {
       schemaVersion: MANIFEST_SCHEMA_VERSION,
       name,
@@ -207,7 +210,7 @@ export async function handleCreateStash(
         // The creator may write state; everyone else must be granted it.
         write: { public: false, members: false, emails: [identity.email], roles: [] },
       },
-      csp: { mode: "strict", scriptHashes: [], connect: [], images: [] },
+      csp: { ...csp, scriptHashes: [] },
     };
 
     await writeStashManifest(env, manifest);
@@ -544,6 +547,15 @@ export async function handleUpdateStash(
       }
       const enabled = typeof raw.enabled === "boolean" ? raw.enabled : manifest.state.enabled;
       manifest.state = { ...manifest.state, enabled, write: enabled ? write : null };
+    }
+
+    if (body.csp !== undefined) {
+      const nextCsp = compileCspInput(body.csp, {
+        mode: manifest.csp.mode,
+        connect: manifest.csp.connect,
+        images: manifest.csp.images,
+      });
+      manifest.csp = { ...manifest.csp, ...nextCsp };
     }
 
     await writeStashManifest(env, manifest);

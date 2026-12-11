@@ -165,3 +165,36 @@ export async function handleAudit(
   const stub = stateStub(env, name);
   return json({ entries: await stub.audit(Number.isFinite(limit) ? limit : 50) });
 }
+
+/**
+ * GET /api/stashes/<name>/state/ws — real-time read-only state subscription
+ * socket. Anyone who can read the stache can subscribe; writes still go
+ * through PUT/PATCH with full CSRF/CAS/rate-limit checks.
+ */
+export async function handleStateWebSocket(
+  request: Request,
+  env: Env,
+  name: string,
+  identity: MaybeIdentity,
+): Promise<Response> {
+  if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+    return json({ error: "upgrade_required", message: "Expected a WebSocket upgrade." }, { status: 426 });
+  }
+  if (!originAllowed(request, env)) {
+    return json({ error: "forbidden", message: "Cross-origin WebSocket connections are not allowed." }, { status: 403 });
+  }
+  const manifest = await loadManifest(env, name);
+  if (!manifest) return json({ error: "not_found" }, { status: 404 });
+  const space = await loadSpace(env, manifest.space);
+  if (!space) return json({ error: "not_found" }, { status: 404 });
+  if (!canRead(manifest, space, identity, isAdmin(env, identity))) {
+    return json({ error: "forbidden" }, { status: identity ? 403 : 401 });
+  }
+  if (!manifest.state.enabled) {
+    return json({ error: "state_disabled", message: "This stache does not have state enabled." }, { status: 404 });
+  }
+
+  const headers = new Headers(request.headers);
+  headers.set("x-stache-ws-kind", "state");
+  return stateStub(env, name).fetch(new Request(request.url, { headers }));
+}

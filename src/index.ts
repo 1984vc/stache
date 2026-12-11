@@ -37,7 +37,7 @@ import {
   handleSearchSync,
 } from "./api/search";
 import { handleMoveFolder } from "./api/folders";
-import { handleAudit, handleState } from "./api/state";
+import { handleAudit, handleState, handleStateWebSocket } from "./api/state";
 import {
   handleCreateStash,
   handleDeleteFile,
@@ -338,6 +338,22 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 
   const auth = await authenticate(request, env);
 
+  if (parts[1] === "me" && parts.length === 2) {
+    if (method !== "GET") return methodNotAllowed("GET");
+    const identity = auth.identity;
+    return json({
+      signedIn: Boolean(identity),
+      viewer: identity
+        ? {
+            email: identity.email,
+            name: identity.name ?? null,
+            picture: identity.picture ?? null,
+            roles: identity.roles ?? {},
+          }
+        : null,
+    });
+  }
+
   if (parts[1] === "search" && parts.length === 2) {
     if (method === "GET") return handleSearch(request, env, auth);
     return methodNotAllowed("GET");
@@ -426,6 +442,10 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   if (parts.length === 5 && parts[4] === "audit") {
     if (method !== "GET") return methodNotAllowed("GET");
     return handleAudit(request, env, name, auth.identity);
+  }
+  if (parts.length === 5 && parts[4] === "ws") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleStateWebSocket(request, env, name, auth.identity);
   }
 
   return json({ error: "not_found" }, { status: 404 });

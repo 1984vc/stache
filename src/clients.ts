@@ -19,6 +19,8 @@ export interface StateStub {
   flushCollab(): Promise<FlushResult>;
   /** Reset the Yjs document after a `.md` was replaced outside the editor. */
   onExternalMarkdownUpdate(sha256: string): Promise<void>;
+  /** Upgrade a WebSocket connection (collab or real-time state subscription). */
+  fetch(request: Request): Promise<Response>;
 }
 
 export interface TokenStub {

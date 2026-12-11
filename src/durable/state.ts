@@ -79,6 +79,7 @@ interface CollabRow {
 }
 
 interface SocketAttachment {
+  kind?: "collab" | "state";
   email: string;
   name: string;
   color: string;
@@ -293,10 +294,14 @@ export class StashState extends DurableObject<Env> {
       input.actor,
     );
     this.record(input.actor, now, version, "put", bytes);
-    return {
-      ok: true,
-      doc: { value: JSON.parse(input.json), version, updatedAt: new Date(now).toISOString(), updatedBy: input.actor },
+    const doc: StateDocument = {
+      value: JSON.parse(input.json),
+      version,
+      updatedAt: new Date(now).toISOString(),
+      updatedBy: input.actor,
     };
+    this.broadcastState(doc);
+    return { ok: true, doc };
   }
 
   patch(input: WriteInput): WriteOutcome {
@@ -335,10 +340,14 @@ export class StashState extends DurableObject<Env> {
       input.actor,
     );
     this.record(input.actor, now, version, "patch", bytes);
-    return {
-      ok: true,
-      doc: { value: merged, version, updatedAt: new Date(now).toISOString(), updatedBy: input.actor },
+    const doc: StateDocument = {
+      value: merged,
+      version,
+      updatedAt: new Date(now).toISOString(),
+      updatedBy: input.actor,
     };
+    this.broadcastState(doc);
+    return { ok: true, doc };
   }
 
   reset(actor: string): StateDocument {
@@ -453,8 +462,27 @@ export class StashState extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM collab_updates");
   }
 
+  private collabSockets(): WebSocket[] {
+    return this.ctx
+      .getWebSockets()
+      .filter((socket) => this.attachmentOf(socket)?.kind !== "state");
+  }
+
+  private broadcastState(doc: StateDocument): void {
+    const sockets = this.ctx.getWebSockets("state");
+    if (sockets.length === 0) return;
+    const payload = JSON.stringify({ type: "state", doc });
+    for (const socket of sockets) {
+      try {
+        socket.send(payload);
+      } catch {
+        /* the socket is already gone */
+      }
+    }
+  }
+
   private broadcast(payload: string | Uint8Array, except?: WebSocket): void {
-    for (const socket of this.ctx.getWebSockets()) {
+    for (const socket of this.collabSockets()) {
       if (socket === except) continue;
       try {
         socket.send(payload);
@@ -473,7 +501,7 @@ export class StashState extends DurableObject<Env> {
   }
 
   private seeder(): WebSocket | null {
-    for (const socket of this.ctx.getWebSockets()) {
+    for (const socket of this.collabSockets()) {
       if (this.attachmentOf(socket)?.seeder) return socket;
     }
     return null;
@@ -506,6 +534,22 @@ export class StashState extends DurableObject<Env> {
       return new Response("Expected a WebSocket upgrade.", { status: 426 });
     }
 
+    if (request.headers.get("x-stache-ws-kind") === "state") {
+      const pair = new WebSocketPair();
+      const client = pair[0] as WebSocket;
+      const server = pair[1] as WebSocket;
+      this.ctx.acceptWebSocket(server, ["state"]);
+      server.serializeAttachment({
+        kind: "state",
+        email: "",
+        name: "",
+        color: "",
+        clients: {},
+      } satisfies SocketAttachment);
+      server.send(JSON.stringify({ type: "state", doc: this.get() }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
     const stash = request.headers.get("x-stache-name") ?? "";
     const path = request.headers.get("x-stache-source-path") ?? "";
     const sha256 = request.headers.get("x-stache-source-sha") ?? "";
@@ -522,9 +566,10 @@ export class StashState extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const client = pair[0] as WebSocket;
     const server = pair[1] as WebSocket;
-    this.ctx.acceptWebSocket(server);
+    this.ctx.acceptWebSocket(server, ["collab"]);
 
     const attachment: SocketAttachment = {
+      kind: "collab",
       email,
       name,
       color: colorFor(email),
@@ -570,6 +615,16 @@ export class StashState extends DurableObject<Env> {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.attachmentOf(socket)?.kind === "state") {
+      if (message === "ping") {
+        try {
+          socket.send("pong");
+        } catch {
+          /* closed */
+        }
+      }
+      return;
+    }
     if (typeof message === "string") {
       await this.handleControl(socket, message);
       return;
@@ -707,7 +762,7 @@ export class StashState extends DurableObject<Env> {
       socket.serializeAttachment(attachment);
     }
 
-    for (const other of this.ctx.getWebSockets()) {
+    for (const other of this.collabSockets()) {
       if (other === socket) continue;
       try {
         other.send(encodeUpdate(update));
@@ -841,18 +896,21 @@ export class StashState extends DurableObject<Env> {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    if (this.attachmentOf(socket)?.kind === "state") return;
     this.retireSocket(socket);
-    if (this.ctx.getWebSockets().length === 0) {
+    if (this.collabSockets().length === 0) {
       await this.flushCollab();
     }
   }
 
   async webSocketError(socket: WebSocket): Promise<void> {
+    if (this.attachmentOf(socket)?.kind === "state") return;
     this.retireSocket(socket);
   }
 
   private retireSocket(socket: WebSocket): void {
     const attachment = this.attachmentOf(socket);
+    if (attachment?.kind === "state") return;
     const ids = Object.keys(attachment?.clients ?? {}).map(Number);
     if (ids.length > 0) {
       // Publish a removal so peers drop this user's carets immediately.
@@ -875,7 +933,7 @@ export class StashState extends DurableObject<Env> {
     // The seeder left before producing the document: hand the job to the next
     // connection so the room does not stay empty forever.
     if (attachment?.seeder) {
-      const next = this.ctx.getWebSockets().find((other) => other !== socket);
+      const next = this.collabSockets().find((other) => other !== socket);
       if (next) {
         const nextAttachment = this.attachmentOf(next) ?? { email: "", name: "", color: "", clients: {} };
         nextAttachment.seeder = true;

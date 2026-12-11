@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { signViewGrant, verifyViewGrant, type ViewGrant } from "../shared/view-grant";
+import { compileCspInput } from "../shared/config";
 import { cspFor } from "../src/csp";
 import { renderStashFrame } from "../src/pages/frame";
 import { unauthorizedStashResponse } from "../src/pages/gate";
@@ -66,6 +67,33 @@ describe("cspFor", () => {
       "frame-ancestors https://stache.example.com",
     );
   });
+
+  it("allows curated static CDNs in artifact mode without opening arbitrary connect-src", () => {
+    const artifactManifest: StashManifest = {
+      ...SAMPLE_MANIFEST,
+      csp: { mode: "artifact", scriptHashes: [], connect: ["https://api.example.com"], images: [] },
+    };
+    const header = cspFor(artifactManifest, "https://stache.example.com") ?? "";
+    expect(header).toContain("script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com https://cdn.tailwindcss.com");
+    expect(header).toContain("style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com https://fonts.googleapis.com");
+    expect(header).toContain("font-src 'self' data: https://fonts.gstatic.com");
+    expect(header).toContain("img-src 'self' data: blob: https:");
+    expect(header).toContain("connect-src 'self' https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com https://api.example.com");
+    expect(header).not.toMatch(/connect-src [^;]* https:(\s|;|$)/);
+    expect(header).toContain("frame-ancestors https://stache.example.com");
+  });
+
+  it("validates API csp inputs", () => {
+    const base = { mode: "artifact" as const, connect: [], images: [] };
+    expect(compileCspInput("strict", base)).toEqual({ mode: "strict", connect: [], images: [] });
+    expect(compileCspInput({ mode: "artifact", connect: ["https://api.example.com"] }, base)).toEqual({
+      mode: "artifact",
+      connect: ["https://api.example.com"],
+      images: [],
+    });
+    expect(() => compileCspInput("bogus", base)).toThrow();
+    expect(() => compileCspInput({ connect: ["javascript:alert(1)"] }, base)).toThrow();
+  });
 });
 
 describe("renderStashFrame", () => {
@@ -87,6 +115,9 @@ describe("renderStashFrame", () => {
 
     const html = await res.text();
     expect(html).toContain('id="stash-frame"');
+    expect(html).toContain('id="copy-agent-btn"');
+    expect(html).toContain('data-viewer=');
+    expect(html).toContain('data-space="1984"');
     expect(html).toContain('id="share-menu"');
     expect(html).toContain('data-copy-link="https://stache.example.com/s/q4-deck/"');
     expect(html).toContain("data-copy-prompt");

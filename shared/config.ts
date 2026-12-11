@@ -51,7 +51,7 @@ export class StashError extends Error {
 }
 
 export const STASH_KINDS: StashKind[] = ["app", "markdown", "static", "file", "collection"];
-export const CSP_MODES: CspMode[] = ["strict", "relaxed", "off"];
+export const CSP_MODES: CspMode[] = ["strict", "artifact", "relaxed", "off"];
 
 export const MEMBERS_ONLY: CompiledAccess = { public: false, members: true, emails: [], roles: [] };
 
@@ -135,20 +135,62 @@ export function compileViewAccess(config: StashYaml): CompiledAccess {
   return compileAccess(config.access, "access", true);
 }
 
+function validateOrigins(values: unknown, field: string): string[] {
+  const list = asStringArray(values, field) ?? [];
+  for (const origin of list) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new StashError(`${field} entry “${origin}” must use http or https`);
+      }
+    } catch (error) {
+      if (error instanceof StashError) throw error;
+      throw new StashError(`${field} entry “${origin}” is not a URL`);
+    }
+  }
+  return list;
+}
+
 export function compileCsp(config: StashYaml): { mode: CspMode; connect: string[]; images: string[] } {
   const mode = config.security?.csp ?? "strict";
-  const validate = (values: string[] | undefined, field: string): string[] =>
-    (values ?? []).filter((origin) => {
-      try {
-        new URL(origin);
-        return true;
-      } catch {
-        throw new StashError(`security.${field} entry “${origin}” is not a URL`);
-      }
-    });
+  if (!CSP_MODES.includes(mode)) {
+    throw new StashError(`security.csp must be one of ${CSP_MODES.join(", ")}`);
+  }
   return {
     mode,
-    connect: validate(config.security?.connect, "connect"),
-    images: validate(config.security?.images, "images"),
+    connect: validateOrigins(config.security?.connect, "security.connect"),
+    images: validateOrigins(config.security?.images, "security.images"),
   };
+}
+
+/**
+ * Parse a `csp` field from an API create/patch body. Accepts either a mode
+ * string ("artifact" | "strict" | "relaxed" | "off") or a partial object
+ * `{ mode?, connect?, images? }`.
+ */
+export function compileCspInput(
+  raw: unknown,
+  current: { mode: CspMode; connect: string[]; images: string[] },
+): { mode: CspMode; connect: string[]; images: string[] } {
+  if (raw === undefined) return current;
+  if (typeof raw === "string") {
+    if (!CSP_MODES.includes(raw as CspMode)) {
+      throw new StashError(`csp must be one of ${CSP_MODES.join(", ")}`);
+    }
+    return { ...current, mode: raw as CspMode };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new StashError("csp must be a mode string or an object");
+  }
+  const obj = raw as { mode?: unknown; connect?: unknown; images?: unknown };
+  let mode = current.mode;
+  if (obj.mode !== undefined) {
+    if (typeof obj.mode !== "string" || !CSP_MODES.includes(obj.mode as CspMode)) {
+      throw new StashError(`csp.mode must be one of ${CSP_MODES.join(", ")}`);
+    }
+    mode = obj.mode as CspMode;
+  }
+  const connect = obj.connect !== undefined ? validateOrigins(obj.connect, "csp.connect") : current.connect;
+  const images = obj.images !== undefined ? validateOrigins(obj.images, "csp.images") : current.images;
+  return { mode, connect, images };
 }
