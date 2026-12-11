@@ -46,6 +46,19 @@ import {
   handleUpload,
 } from "./api/upload";
 import { handleActivate, handleDevicePoll, handleDeviceStart } from "./api/device";
+import {
+  handleCommentCreate,
+  handleCommentDelete,
+  handleCommentList,
+  handleCommentUpdate,
+} from "./api/comments";
+import {
+  handleVersionCreate,
+  handleVersionDelete,
+  handleVersionFile,
+  handleVersionList,
+  handleVersionRestore,
+} from "./api/versions";
 import { LOCATION_JS, serveStash } from "./serve";
 import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
@@ -418,6 +431,48 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (method === "PUT") return handleUpload(request, env, name, pathname, auth);
     if (method === "DELETE") return handleDeleteFile(request, env, name, pathname, auth);
     return methodNotAllowed("PUT, DELETE");
+  }
+
+  if (parts[3] === "comments") {
+    if (parts.length === 4) {
+      if (method === "GET") return handleCommentList(request, env, name, auth.identity);
+      if (method === "POST") return handleCommentCreate(request, env, name, auth);
+      return methodNotAllowed("GET, POST");
+    }
+    if (parts.length === 5) {
+      if (method === "PATCH") return handleCommentUpdate(request, env, name, parts[4] as string, auth);
+      if (method === "DELETE") return handleCommentDelete(request, env, name, parts[4] as string, auth);
+      return methodNotAllowed("PATCH, DELETE");
+    }
+    return json({ error: "not_found" }, { status: 404 });
+  }
+
+  if (parts[3] === "versions") {
+    if (parts.length === 4) {
+      if (method === "GET") return handleVersionList(request, env, name, auth.identity);
+      if (method === "POST") return handleVersionCreate(request, env, name, auth);
+      return methodNotAllowed("GET, POST");
+    }
+    if (parts.length === 6 && parts[5] === "restore") {
+      if (method !== "POST") return methodNotAllowed("POST");
+      return handleVersionRestore(request, env, name, parts[4] as string, auth);
+    }
+    if (parts.length >= 7 && parts[5] === "files") {
+      if (method !== "GET") return methodNotAllowed("GET");
+      return handleVersionFile(
+        request,
+        env,
+        name,
+        parts[4] as string,
+        parts.slice(6).join("/"),
+        auth.identity,
+      );
+    }
+    if (parts.length === 5) {
+      if (method !== "DELETE") return methodNotAllowed("DELETE");
+      return handleVersionDelete(request, env, name, parts[4] as string, auth);
+    }
+    return json({ error: "not_found" }, { status: 404 });
   }
 
   const manifest = await loadManifest(env, name);

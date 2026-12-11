@@ -79,6 +79,15 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/api/stashes/:name/state/ws` | view | WebSocket for real-time state updates (used by `Stache.subscribe()`) |
 | `GET` | `/api/stashes/:name/collab` | admin | WebSocket (sync + awareness) |
 | `POST` | `/api/stashes/:name/collab/flush` | admin | Flush the live editor to R2 |
+| `GET` | `/api/stashes/:name/versions` | signed-in + view | Saved versions, newest first |
+| `POST` | `/api/stashes/:name/versions` | admin + CSRF | Snapshot one file (`path`) or the whole stache |
+| `POST` | `/api/stashes/:name/versions/:id/restore` | admin + CSRF | Restore a version (current bytes are snapshotted first) |
+| `GET` | `/api/stashes/:name/versions/:id/files/:path` | signed-in + view | Read one file from a saved version |
+| `DELETE` | `/api/stashes/:name/versions/:id` | admin + CSRF | Forget one saved version |
+| `GET` | `/api/stashes/:name/comments` | signed-in + view | Review notes and `{ total, open }` |
+| `POST` | `/api/stashes/:name/comments` | view + CSRF | Add a note (`{ body, file?, anchor? }`) |
+| `PATCH` | `/api/stashes/:name/comments/:id` | view + CSRF | `{ resolved: true \| false }` |
+| `DELETE` | `/api/stashes/:name/comments/:id` | author or admin | Delete a note |
 
 `GET /api/stashes` returns:
 
@@ -276,6 +285,54 @@ Authorization: Bearer …
 - Uploading a `.md` into a stache that already has a live editor document resets
   that document and reloads open editors.
 - Deleting a `.md` also deletes the page rendered from it.
+
+Overwrites take an optional compare-and-swap precondition:
+
+```bash
+PUT /api/stashes/:name/files/notes.md
+If-Match: "abc123def456"
+```
+
+`If-Match` accepts the manifest `buildId` (quoted, weak `W/"…"`, or bare). A
+stale value returns `409` with the current `buildId` and `builtAt`, so an agent
+can re-read instead of clobbering a newer human edit. Uploads without the
+header keep the old last-write-wins behaviour.
+
+### Versions
+
+The 10 most recent snapshots are kept per stache, under
+`spaces/<space>/stashes/<name>/versions/<id>/` (one `meta.json` plus the
+snapshotted files). They are bounded and cheap:
+
+- A snapshot is taken automatically **only when an existing file is replaced or
+  deleted** through `PUT`/`DELETE /api/stashes/:name/files/…`, plus an explicit
+  `POST /api/stashes/:name/versions` (the browser's **Save version** button).
+- The editor never snapshots per keystroke or per debounced save.
+- Restoring a version snapshots the current bytes first (reason `restore`), so a
+  restore is itself undoable.
+- Pruning happens on write; the manifest stays the only stache index.
+
+```bash
+GET  /api/stashes/q4-review/versions
+POST /api/stashes/q4-review/versions           {"path":"notes.md","label":"before rewrite"}
+POST /api/stashes/q4-review/versions/<id>/restore
+```
+
+### Comments
+
+Review notes live in the stache's `StashState` Durable Object, not in R2: they
+are discussion, not published content. Signed-in readers can read the notes and
+add one (never anonymous, even for a public stache); a note may point at a file
+(`file`) and a heading or text quote (`anchor`). Resolving/reopening is open to
+readers, deleting is limited to the author or an admin. The frame shows a
+`Comments (N)` drawer and “Copy for agent” appends the open-note count, so an
+agent can pick up review feedback:
+
+```bash
+GET   /api/stashes/q4-review/comments
+POST  /api/stashes/q4-review/comments  {"body":"Check the ARR chart","file":"notes.md"}
+PATCH /api/stashes/q4-review/comments/<id>  {"resolved":true}
+```
 
 ### Landing page and folder view
 

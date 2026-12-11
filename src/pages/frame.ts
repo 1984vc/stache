@@ -78,6 +78,31 @@ dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
 .status{font-size:12.5px;color:var(--muted);min-height:18px}
 .status.err{color:var(--err)}
 .status.ok{color:var(--ok)}
+.drawer{position:fixed;top:46px;right:0;bottom:0;width:min(360px,100vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);box-shadow:-18px 0 48px rgba(0,0,0,.4);z-index:25}
+.drawer[hidden]{display:none}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.drawer-head h2{margin:0;font-size:13.5px;font-weight:600}
+.drawer-body{flex:1 1 auto;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.drawer-empty{margin:0;color:var(--muted);font-size:12.5px}
+.comment{border:1px solid var(--line);border-radius:9px;padding:9px 10px;background:var(--panel-2);display:flex;flex-direction:column;gap:6px}
+.comment.resolved{opacity:.62}
+.comment-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted)}
+.comment-author{color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.comment-file{font-family:var(--mono);font-size:10.5px;border:1px solid var(--line);border-radius:999px;padding:1px 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}
+.comment-body{margin:0;font-size:12.5px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.comment-actions{display:flex;gap:6px;justify-content:flex-end}
+.comment-actions .btn{padding:2px 8px;font-size:11.5px}
+.drawer-form{flex:0 0 auto;border-top:1px solid var(--line);padding:10px 14px 12px;display:flex;flex-direction:column;gap:8px}
+.drawer-form textarea{width:100%;min-height:64px;max-height:180px;resize:vertical;background:#0b0b10;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font:inherit;font-size:12.5px;outline:none}
+.drawer-form textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.drawer-form-foot{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.history-list{display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto}
+.history-item{border:1px solid var(--line);border-radius:9px;padding:9px 10px;background:var(--panel-2);display:flex;flex-direction:column;gap:4px}
+.history-item .top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.history-meta{color:var(--muted);font-size:11.5px;overflow-wrap:anywhere}
+.history-item .btn{padding:2px 8px;font-size:11.5px}
+@keyframes drawer-in{from{transform:translateX(12px);opacity:0}to{transform:none;opacity:1}}
+.drawer:not([hidden]){animation:drawer-in .16s ease-out}
 @media (max-width:640px){.title{max-width:140px}.badge{display:none}}
 `;
 
@@ -124,6 +149,52 @@ export function renderStashFrame(options: FrameOptions): Response {
 
   const editButton = editable
     ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle disabled title="Open a Markdown page to edit">Edit</button>`
+    : "";
+
+  // Review notes are for signed-in readers; the drawer is empty and closed
+  // until someone opens it, so reading is unchanged.
+  const commentsButton = options.session
+    ? `<button class="btn" type="button" id="comments-btn" aria-expanded="false" aria-controls="comments-drawer" title="Review notes on this stache">Comments</button>`
+    : "";
+
+  const historyButton = admin
+    ? `<button class="btn" type="button" id="history-btn" title="Saved versions of this stache">History</button>`
+    : "";
+
+  const commentsDrawer = options.session
+    ? `<aside class="drawer" id="comments-drawer" hidden aria-label="Review notes">
+  <div class="drawer-head">
+    <h2>Comments</h2>
+    <button class="btn" type="button" data-close-comments>Close</button>
+  </div>
+  <div class="drawer-body" id="comments-list"></div>
+  <form class="drawer-form" id="comment-form">
+    <textarea id="comment-body" maxlength="4000" placeholder="Add a review note for this page…" aria-label="Add a review note" required></textarea>
+    <div class="drawer-form-foot">
+      <span class="status" id="comment-status"></span>
+      <button class="btn primary" type="submit">Add note</button>
+    </div>
+  </form>
+</aside>`
+    : "";
+
+  const historyDialog = admin
+    ? `<dialog id="history-dialog">
+  <div class="modal-head">
+    <h2>Version history</h2>
+    <button class="btn" type="button" data-close-history>Close</button>
+  </div>
+  <div class="modal-body">
+    <div class="history-list" id="history-list"></div>
+  </div>
+  <div class="modal-foot">
+    <span class="status" id="history-status"></span>
+    <div style="display:flex;gap:8px">
+      <button class="btn" type="button" id="snapshot-btn" title="Snapshot the current file (never per keystroke)">Save version</button>
+      <button class="btn" type="button" data-close-history>Close</button>
+    </div>
+  </div>
+</dialog>`
     : "";
 
   const editorStage = editable
@@ -307,7 +378,9 @@ export function renderStashFrame(options: FrameOptions): Response {
   </div>
   <div class="right">
     ${editButton}
+    ${historyButton}
     <a class="btn" href="${escapeHtml(filesUrl)}" title="Browse every file in this stache">Files</a>
+    ${commentsButton}
     <button class="btn" type="button" id="copy-agent-btn" data-copy-prompt title="Copy a ready-to-paste prompt for Claude, Codex, OpenCode or Cursor">Copy for agent</button>
     <details class="menu" id="share-menu">
       <summary class="btn" id="share-summary">Share ▾</summary>
@@ -324,6 +397,8 @@ export function renderStashFrame(options: FrameOptions): Response {
 </header>
 <iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
 ${editorStage}
+${commentsDrawer}
+${historyDialog}
 ${detailsDialog}
 ${sharingDialog}
 ${deleteDialog}
@@ -357,6 +432,7 @@ export const FRAME_JS = String.raw`(() => {
   const shareSummary = document.getElementById("share-summary");
   const copyAgentBtn = document.getElementById("copy-agent-btn");
   let currentFileRel = "";
+  let openCommentCount = 0;
 
   function flashButtonLabel(el, label) {
     if (!el) return;
@@ -399,11 +475,15 @@ export const FRAME_JS = String.raw`(() => {
       (stashSpace ? ', space: ' + stashSpace : '') +
       (activeFile ? ', file: ' + activeFile : '') + ')\n' +
       'URL: ' + targetUrl + (targetUrl !== canonicalUrl ? ' (web: ' + canonicalUrl + ')' : '');
+    const commentsLine = openCommentCount > 0
+      ? '\nOpen comments: ' + openCommentCount + ' (run "stache comments ' + stashName + '")'
+      : '';
     if (access.public) {
       return (
         header + '\n' +
         'Read: fetch ' + targetUrl + ' or run "' + getCmd + '".\n' +
-        'Update: "' + pushCmd + '" (see ' + siteOrigin + '/llms.txt).'
+        'Update: "' + pushCmd + '" (see ' + siteOrigin + '/llms.txt).' +
+        commentsLine
       );
     }
     return (
@@ -412,7 +492,8 @@ export const FRAME_JS = String.raw`(() => {
       'Read: "' + getCmd + '" · Update: "' + pushCmd + '".\n' +
       'Auth: check $STACHE_TOKEN or ~/.config/stache/token first; if missing, install CLI ("curl -fsSL ' +
       siteOrigin + '/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache"), run "stache login", or see ' +
-      siteOrigin + '/llms.txt.'
+      siteOrigin + '/llms.txt.' +
+      commentsLine
     );
   }
 
@@ -933,7 +1014,358 @@ export const FRAME_JS = String.raw`(() => {
     });
   }
 
-  // 6. Admin sharing modal
+  // 6. Review notes (comments) — a slim drawer, closed until asked for.
+  const commentsBtn = document.getElementById("comments-btn");
+  const commentsDrawer = document.getElementById("comments-drawer");
+  const commentsList = document.getElementById("comments-list");
+  const commentForm = document.getElementById("comment-form");
+  const commentBody = document.getElementById("comment-body");
+  const commentStatus = document.getElementById("comment-status");
+
+  function commentRequest(suffix, options) {
+    options = options || {};
+    const method = options.method || "GET";
+    const headers = { accept: "application/json" };
+    if (method !== "GET") headers["x-stache-csrf"] = "1";
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    return fetch("/api/stashes/" + encodeURIComponent(stashName) + "/comments" + (suffix || ""), {
+      method: method,
+      credentials: "same-origin",
+      headers: headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  }
+
+  let allComments = [];
+
+  function renderComments() {
+    if (!commentsList) return;
+    commentsList.textContent = "";
+    if (allComments.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "drawer-empty";
+      empty.textContent = "No notes yet. Add one below to start a review thread.";
+      commentsList.appendChild(empty);
+      return;
+    }
+    for (const comment of allComments) {
+      const item = document.createElement("article");
+      item.className = "comment" + (comment.resolvedAt ? " resolved" : "");
+
+      const head = document.createElement("div");
+      head.className = "comment-head";
+      const author = document.createElement("span");
+      author.className = "comment-author";
+      author.textContent = comment.authorName || comment.authorEmail || "someone";
+      head.appendChild(author);
+      const when = document.createElement("span");
+      when.textContent = String(comment.createdAt || "").slice(0, 10);
+      head.appendChild(when);
+      item.appendChild(head);
+
+      if (comment.file) {
+        const file = document.createElement("span");
+        file.className = "comment-file";
+        file.textContent = comment.file;
+        file.title = comment.anchor || comment.file;
+        item.appendChild(file);
+      }
+
+      const body = document.createElement("p");
+      body.className = "comment-body";
+      body.textContent = comment.body;
+      item.appendChild(body);
+
+      const actions = document.createElement("div");
+      actions.className = "comment-actions";
+      const toggle = document.createElement("button");
+      toggle.className = "btn";
+      toggle.type = "button";
+      toggle.textContent = comment.resolvedAt ? "Reopen" : "Resolve";
+      toggle.addEventListener("click", () => toggleComment(comment));
+      actions.appendChild(toggle);
+      if (viewer && (viewer.email === comment.authorEmail || (viewer.roles && viewer.roles.isAdmin))) {
+        const remove = document.createElement("button");
+        remove.className = "btn danger";
+        remove.type = "button";
+        remove.textContent = "Delete";
+        remove.addEventListener("click", () => removeComment(comment));
+        actions.appendChild(remove);
+      }
+      item.appendChild(actions);
+      commentsList.appendChild(item);
+    }
+  }
+
+  function applyComments(data) {
+    allComments = data && Array.isArray(data.comments) ? data.comments : [];
+    const open = data && typeof data.open === "number"
+      ? data.open
+      : allComments.filter((comment) => !comment.resolvedAt).length;
+    openCommentCount = open;
+    if (commentsBtn) commentsBtn.textContent = open > 0 ? "Comments (" + open + ")" : "Comments";
+    renderComments();
+  }
+
+  async function loadComments() {
+    if (!commentsBtn) return;
+    try {
+      const res = await commentRequest("");
+      if (res.status === 401 || res.status === 403) {
+        commentsBtn.hidden = true;
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) applyComments(data);
+    } catch (_) {}
+  }
+
+  async function toggleComment(comment) {
+    try {
+      const res = await commentRequest("/" + encodeURIComponent(comment.id), {
+        method: "PATCH",
+        body: { resolved: !comment.resolvedAt },
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) applyComments(data);
+    } catch (_) {}
+  }
+
+  async function removeComment(comment) {
+    try {
+      const res = await commentRequest("/" + encodeURIComponent(comment.id), { method: "DELETE" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) applyComments(data);
+    } catch (_) {}
+  }
+
+  function setCommentsOpen(open) {
+    if (!commentsDrawer || !commentsBtn) return;
+    commentsDrawer.hidden = !open;
+    commentsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open && commentBody) commentBody.focus();
+  }
+
+  if (commentsBtn && commentsDrawer) {
+    commentsBtn.addEventListener("click", () => {
+      const open = commentsDrawer.hidden;
+      setCommentsOpen(open);
+      if (open) loadComments();
+    });
+    for (const closeBtn of commentsDrawer.querySelectorAll("[data-close-comments]")) {
+      closeBtn.addEventListener("click", () => setCommentsOpen(false));
+    }
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !commentsDrawer.hidden) setCommentsOpen(false);
+    });
+    loadComments();
+  }
+
+  if (commentForm && commentBody) {
+    commentForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const body = commentBody.value.trim();
+      if (!body) return;
+      if (commentStatus) {
+        commentStatus.textContent = "Adding…";
+        commentStatus.className = "status";
+      }
+      try {
+        const res = await commentRequest("", {
+          method: "POST",
+          body: { body: body, file: currentFileRel || editorPath || "" },
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          if (commentStatus) {
+            commentStatus.textContent = (data && data.message) || ("Could not add the note (" + res.status + ")");
+            commentStatus.className = "status err";
+          }
+          return;
+        }
+        commentBody.value = "";
+        applyComments(data);
+        if (commentStatus) {
+          commentStatus.textContent = "Added";
+          commentStatus.className = "status ok";
+          setTimeout(() => {
+            commentStatus.textContent = "";
+            commentStatus.className = "status";
+          }, 1800);
+        }
+      } catch (_) {
+        if (commentStatus) {
+          commentStatus.textContent = "Network error while adding the note.";
+          commentStatus.className = "status err";
+        }
+      }
+    });
+  }
+
+  // 7. Version history (admins) — bounded snapshots, never per keystroke.
+  const historyBtn = document.getElementById("history-btn");
+  const historyDialog = document.getElementById("history-dialog");
+  const historyList = document.getElementById("history-list");
+  const historyStatus = document.getElementById("history-status");
+  const snapshotBtn = document.getElementById("snapshot-btn");
+
+  function versionRequest(suffix, options) {
+    options = options || {};
+    const method = options.method || "GET";
+    const headers = { accept: "application/json" };
+    if (method !== "GET") headers["x-stache-csrf"] = "1";
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    return fetch("/api/stashes/" + encodeURIComponent(stashName) + "/versions" + (suffix || ""), {
+      method: method,
+      credentials: "same-origin",
+      headers: headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  }
+
+  const REASON_TEXT = {
+    overwrite: "before overwrite",
+    delete: "before delete",
+    manual: "saved",
+    restore: "before restore",
+  };
+
+  function renderVersions(versions) {
+    if (!historyList) return;
+    historyList.textContent = "";
+    if (!versions || versions.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "drawer-empty";
+      empty.textContent = "No versions yet. They appear automatically before an overwrite or delete, or when you click Save version.";
+      historyList.appendChild(empty);
+      return;
+    }
+    for (const version of versions) {
+      const item = document.createElement("div");
+      item.className = "history-item";
+      const top = document.createElement("div");
+      top.className = "top";
+      const when = document.createElement("span");
+      when.textContent = String(version.createdAt || "").replace("T", " ").slice(0, 19);
+      top.appendChild(when);
+      const restore = document.createElement("button");
+      restore.className = "btn";
+      restore.type = "button";
+      restore.textContent = "Restore";
+      restore.addEventListener("click", () => restoreVersion(version));
+      top.appendChild(restore);
+      item.appendChild(top);
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      const files = (version.files || []).map((file) => file.path).join(", ");
+      meta.textContent =
+        (version.label || REASON_TEXT[version.reason] || version.reason || "snapshot") +
+        " · " + (version.createdBy || "someone") +
+        (files ? " · " + files : "");
+      item.appendChild(meta);
+      historyList.appendChild(item);
+    }
+  }
+
+  async function loadVersions() {
+    if (!historyList) return;
+    try {
+      const res = await versionRequest("");
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        if (historyStatus) {
+          historyStatus.textContent = (data && data.message) || ("Could not load versions (" + res.status + ")");
+          historyStatus.className = "status err";
+        }
+        return;
+      }
+      renderVersions(data.versions || []);
+    } catch (_) {}
+  }
+
+  async function restoreVersion(version) {
+    if (historyStatus) {
+      historyStatus.textContent = "Restoring…";
+      historyStatus.className = "status";
+    }
+    try {
+      const res = await versionRequest("/" + encodeURIComponent(version.id) + "/restore", {
+        method: "POST",
+        body: {},
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        if (historyStatus) {
+          historyStatus.textContent = (data && data.message) || ("Restore failed (" + res.status + ")");
+          historyStatus.className = "status err";
+        }
+        return;
+      }
+      if (historyStatus) {
+        historyStatus.textContent = "Restored — reloading…";
+        historyStatus.className = "status ok";
+      }
+      setTimeout(() => window.location.reload(), 500);
+    } catch (_) {
+      if (historyStatus) {
+        historyStatus.textContent = "Network error while restoring.";
+        historyStatus.className = "status err";
+      }
+    }
+  }
+
+  if (historyBtn && historyDialog) {
+    historyBtn.addEventListener("click", () => {
+      if (historyStatus) {
+        historyStatus.textContent = "";
+        historyStatus.className = "status";
+      }
+      renderVersions([]);
+      if (!historyDialog.open) historyDialog.showModal();
+      loadVersions();
+    });
+    for (const closeBtn of historyDialog.querySelectorAll("[data-close-history]")) {
+      closeBtn.addEventListener("click", () => historyDialog.close());
+    }
+    if (snapshotBtn) {
+      snapshotBtn.addEventListener("click", async () => {
+        snapshotBtn.disabled = true;
+        if (historyStatus) {
+          historyStatus.textContent = "Saving version…";
+          historyStatus.className = "status";
+        }
+        try {
+          const path = editorPath || currentFileRel || "";
+          const res = await versionRequest("", {
+            method: "POST",
+            body: { path: path || undefined, label: "Browser checkpoint" },
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            if (historyStatus) {
+              historyStatus.textContent = (data && data.message) || ("Could not save a version (" + res.status + ")");
+              historyStatus.className = "status err";
+            }
+            return;
+          }
+          renderVersions((data && data.versions) || []);
+          if (historyStatus) {
+            historyStatus.textContent = "Saved";
+            historyStatus.className = "status ok";
+          }
+        } catch (_) {
+          if (historyStatus) {
+            historyStatus.textContent = "Network error while saving the version.";
+            historyStatus.className = "status err";
+          }
+        } finally {
+          snapshotBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  // 8. Admin sharing modal
   const dialog = document.getElementById("share-dialog");
   const openBtn = document.querySelector("[data-open-share]");
   const form = document.getElementById("share-form");

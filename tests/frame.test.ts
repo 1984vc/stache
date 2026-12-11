@@ -139,6 +139,13 @@ describe("renderStashFrame", () => {
     expect(html).toContain('id="editor-root"');
     expect(html).toContain("data-editor-hash=");
     expect(html).toContain("data-md-paths=");
+    expect(html).toContain('id="comments-btn"');
+    expect(html).toContain('id="comments-drawer"');
+    expect(html).toContain('id="comment-form"');
+    expect(html).toContain('id="history-btn"');
+    expect(html).toContain('id="history-dialog"');
+    expect(html).toContain('id="snapshot-btn"');
+    expect(html).toContain('id="history-list"');
   });
 
   it("offers Edit for collections and exposes the markdown path list", async () => {
@@ -214,6 +221,11 @@ describe("renderStashFrame", () => {
     expect(html).toContain('<span class="title"');
     expect(html).not.toContain("data-open-delete");
     expect(html).not.toContain('id="delete-dialog"');
+    // Notes are for readers; version history needs write access.
+    expect(html).toContain('id="comments-btn"');
+    expect(html).toContain('id="comments-drawer"');
+    expect(html).not.toContain('id="history-btn"');
+    expect(html).not.toContain('id="history-dialog"');
     expect(html).toContain('href="/s/q4-deck/?raw=1"');
   });
 });

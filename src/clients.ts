@@ -1,6 +1,6 @@
 import type { Env } from "./env";
 import type { Identity, IndexEntry, Space, StateDocument } from "../shared/types";
-import type { AuditEntry, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
+import type { AuditEntry, CommentInput, CommentRecord, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
 import type { DeviceApproval, DeviceInfo, DevicePoll, TokenIdentity, TokenSummary } from "./durable/tokens";
 
 /**
@@ -21,6 +21,10 @@ export interface StateStub {
   onExternalMarkdownUpdate(sha256: string): Promise<void>;
   /** Upgrade a WebSocket connection (collab or real-time state subscription). */
   fetch(request: Request): Promise<Response>;
+  listComments(): Promise<CommentRecord[]>;
+  addComment(input: CommentInput): Promise<CommentRecord | null>;
+  setCommentResolved(id: string, resolved: boolean, actor: string): Promise<CommentRecord | null>;
+  deleteComment(id: string): Promise<boolean>;
 }
 
 export interface TokenStub {

@@ -45,12 +45,17 @@ export function indexEntryFor(manifest: StashManifest): IndexEntry {
   };
 }
 
-/** R2 prefix that holds this manifest's files, scoped to its space. */
-export function manifestBase(manifest: StashManifest): string {
+/** R2 prefix for everything this stache owns, scoped to its space. */
+export function manifestRoot(manifest: StashManifest): string {
   if (!isValidSpaceId(manifest.space) || !STASH_NAME_RE.test(manifest.name)) {
     throw new Error("manifest has an invalid space or name");
   }
-  return `spaces/${manifest.space}/stashes/${manifest.name}/files`;
+  return `spaces/${manifest.space}/stashes/${manifest.name}`;
+}
+
+/** R2 prefix that holds this manifest's files, scoped to its space. */
+export function manifestBase(manifest: StashManifest): string {
+  return `${manifestRoot(manifest)}/files`;
 }
 
 /** The manifest catalog key is flat and name-addressed, so `/s/<name>/` stays O(1). */

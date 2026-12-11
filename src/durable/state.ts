@@ -24,6 +24,7 @@ import {
   publishMarkdownBody,
 } from "../markdown-publish";
 import { splitSimpleFrontMatter } from "../../shared/markdown";
+import { MAX_COMMENTS_PER_STACHE } from "../../shared/comments";
 
 interface DocRow {
   version: number;
@@ -55,6 +56,55 @@ export interface AuditEntry {
   version: number;
   action: string;
   bytes: number;
+}
+
+/** A review note attached to a stache (or one of its files). */
+export interface CommentRecord {
+  id: string;
+  file: string;
+  anchor: string;
+  body: string;
+  authorEmail: string;
+  authorName: string;
+  createdAt: string;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+}
+
+export interface CommentInput {
+  id: string;
+  file: string;
+  anchor: string;
+  body: string;
+  authorEmail: string;
+  authorName: string;
+}
+
+interface CommentRow {
+  id: string;
+  file: string;
+  anchor: string;
+  body: string;
+  author_email: string;
+  author_name: string;
+  created_at: number;
+  resolved_at: number | null;
+  resolved_by: string | null;
+  [key: string]: SqlStorageValue;
+}
+
+function toComment(row: CommentRow): CommentRecord {
+  return {
+    id: row.id,
+    file: row.file,
+    anchor: row.anchor,
+    body: row.body,
+    authorEmail: row.author_email,
+    authorName: row.author_name,
+    createdAt: new Date(row.created_at).toISOString(),
+    resolvedAt: row.resolved_at === null ? null : new Date(row.resolved_at).toISOString(),
+    resolvedBy: row.resolved_by,
+  };
 }
 
 const WRITE_LIMIT_PER_MINUTE = 120;
@@ -232,6 +282,23 @@ export class StashState extends DurableObject<Env> {
           updated_by TEXT NOT NULL
         );
       `);
+
+      // Review notes. Discussion lives in the DO, never in R2: it is not part
+      // of the published artifact.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS comments (
+          id TEXT PRIMARY KEY,
+          file TEXT NOT NULL,
+          anchor TEXT NOT NULL,
+          body TEXT NOT NULL,
+          author_email TEXT NOT NULL,
+          author_name TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          resolved_at INTEGER,
+          resolved_by TEXT
+        );
+      `);
+      sql.exec(`CREATE INDEX IF NOT EXISTS comments_created ON comments(created_at);`);
     });
   }
 
@@ -369,6 +436,85 @@ export class StashState extends DurableObject<Env> {
       action: row.action,
       bytes: row.bytes,
     }));
+  }
+
+  // ---------------------------------------------------------------------
+  // Review notes (comments)
+  // ---------------------------------------------------------------------
+
+  listComments(): CommentRecord[] {
+    return this.ctx.storage.sql
+      .exec<CommentRow>(
+        "SELECT id, file, anchor, body, author_email, author_name, created_at, resolved_at, resolved_by FROM comments ORDER BY created_at ASC",
+      )
+      .toArray()
+      .map(toComment);
+  }
+
+  /** Returns null when the stache has reached its comment cap. */
+  addComment(input: CommentInput): CommentRecord | null {
+    const sql = this.ctx.storage.sql;
+    const count =
+      sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM comments").toArray()[0]?.n ?? 0;
+    if (count >= MAX_COMMENTS_PER_STACHE) return null;
+
+    const now = Date.now();
+    sql.exec(
+      `INSERT INTO comments (id, file, anchor, body, author_email, author_name, created_at, resolved_at, resolved_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      input.id,
+      input.file,
+      input.anchor,
+      input.body,
+      input.authorEmail,
+      input.authorName,
+      now,
+    );
+    return {
+      id: input.id,
+      file: input.file,
+      anchor: input.anchor,
+      body: input.body,
+      authorEmail: input.authorEmail,
+      authorName: input.authorName,
+      createdAt: new Date(now).toISOString(),
+      resolvedAt: null,
+      resolvedBy: null,
+    };
+  }
+
+  setCommentResolved(id: string, resolved: boolean, actor: string): CommentRecord | null {
+    const sql = this.ctx.storage.sql;
+    const existing = sql
+      .exec<CommentRow>(
+        "SELECT id, file, anchor, body, author_email, author_name, created_at, resolved_at, resolved_by FROM comments WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!existing) return null;
+    sql.exec(
+      "UPDATE comments SET resolved_at = ?, resolved_by = ? WHERE id = ?",
+      resolved ? Date.now() : null,
+      resolved ? actor : null,
+      id,
+    );
+    const row = sql
+      .exec<CommentRow>(
+        "SELECT id, file, anchor, body, author_email, author_name, created_at, resolved_at, resolved_by FROM comments WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    return row ? toComment(row) : null;
+  }
+
+  deleteComment(id: string): boolean {
+    const existing =
+      this.ctx.storage.sql
+        .exec<{ id: string }>("SELECT id FROM comments WHERE id = ?", id)
+        .toArray()[0];
+    if (!existing) return false;
+    this.ctx.storage.sql.exec("DELETE FROM comments WHERE id = ?", id);
+    return true;
   }
 
   // ---------------------------------------------------------------------
