@@ -117,7 +117,7 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
   let lastMarkdown = "";
 
   const provider = new StacheCollabProvider({
-    url: `/api/staches/${encodeURIComponent(stash)}/collab`,
+    url: `/api/staches/${encodeURIComponent(stash)}/collab?path=${encodeURIComponent(path)}`,
     doc,
     awareness,
     onStatus: (status, detail) => options.onStatus?.(status, detail),

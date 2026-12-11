@@ -48,6 +48,8 @@ body{display:flex;flex-direction:column}
 .btn.danger:hover{background:#241114;border-color:#743139}
 .btn.danger.solid{background:#b91c1c;border-color:#b91c1c;color:#fff}
 .btn.danger.solid:hover{filter:brightness(1.1);background:#b91c1c}
+.file-select{background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:7px;padding:4px 8px;font:inherit;font-size:12px;max-width:260px;outline:none}
+.file-select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .menu{position:relative}
 .menu>summary{list-style:none}
 .menu>summary::-webkit-details-marker{display:none}
@@ -92,7 +94,8 @@ export function renderStashFrame(options: FrameOptions): Response {
     ? `/?space=${encodeURIComponent(space.id)}${folder ? `&folder=${encodeURIComponent(folder)}` : ""}`
     : `/?${folder ? `folder=${encodeURIComponent(folder)}` : ""}`;
   const mdFiles = manifest.files.filter((f) => /\.(md|markdown)$/i.test(f.path));
-  const mdFile = mdFiles[0];
+  const defaultMd =
+    mdFiles.find((file) => /^(readme|index)\.(md|markdown)$/i.test(file.path)) ?? mdFiles[0];
   const filesUrl = `${canonicalUrl}${canonicalUrl.includes("?") ? "&" : "?"}view=files`;
 
   const manageShareItem = admin
@@ -117,8 +120,18 @@ export function renderStashFrame(options: FrameOptions): Response {
   // One source is unambiguous to edit before the editor can follow the page
   // being viewed. Collections with several docs stay read-only in the shell.
   const editable = Boolean(
-    admin && mdFiles.length === 1 && mdFile && (manifest.kind === "markdown" || manifest.kind === "collection"),
+    admin && mdFiles.length > 0 && defaultMd && (manifest.kind === "markdown" || manifest.kind === "collection"),
   );
+
+  const editPicker =
+    editable && mdFiles.length > 1
+      ? `<select id="edit-file" class="file-select" aria-label="Markdown file to edit">${mdFiles
+          .map(
+            (file) =>
+              `<option value="${escapeHtml(file.path)}"${file.path === defaultMd?.path ? " selected" : ""}>${escapeHtml(file.path)}</option>`,
+          )
+          .join("")}</select>`
+      : "";
 
   const editButton = editable
     ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle>Edit</button>`
@@ -236,8 +249,8 @@ export function renderStashFrame(options: FrameOptions): Response {
 
   const accessJson = JSON.stringify(manifest.access);
   const origin = new URL(canonicalUrl).origin;
-  const rawMdUrl = mdFile
-    ? `${origin}/s/${encodeURIComponent(manifest.name)}/${mdFile.path
+  const rawMdUrl = defaultMd
+    ? `${origin}/s/${encodeURIComponent(manifest.name)}/${defaultMd.path
         .split("/")
         .map(encodeURIComponent)
         .join("/")}`
@@ -265,7 +278,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   data-access="${escapeHtml(accessJson)}"
   data-access-summary="${escapeHtml(summary)}"
   data-editor-hash="${escapeHtml(editable ? EDITOR_HASH : "")}"
-  data-editor-path="${escapeHtml(editable && mdFile ? mdFile.path : "")}"
+  data-editor-path="${escapeHtml(editable && defaultMd ? defaultMd.path : "")}"
   data-editor-email="${escapeHtml(options.session?.email ?? "")}"
   data-editor-user="${escapeHtml(options.session?.name || options.session?.email || "")}"
   data-iframe-src="${escapeHtml(iframeSrc)}"
@@ -291,6 +304,7 @@ export function renderStashFrame(options: FrameOptions): Response {
     <span class="edit-status" id="edit-status" role="status" aria-live="polite"></span>
   </div>
   <div class="right">
+    ${editPicker}
     ${editButton}
     <a class="btn" href="${escapeHtml(filesUrl)}" title="Browse every file in this stache">Files</a>
     <details class="menu" id="share-menu">
@@ -517,7 +531,14 @@ export const FRAME_JS = String.raw`(() => {
   const editorToolbar = document.getElementById("ed-toolbar");
   const editStatus = document.getElementById("edit-status");
   const editorHash = root.dataset.editorHash || "";
-  const editorPath = root.dataset.editorPath || "";
+  let editorPath = root.dataset.editorPath || "";
+  const editorSelect = document.getElementById("edit-file");
+  if (editorSelect) {
+    editorSelect.addEventListener("change", () => {
+      editorPath = editorSelect.value;
+      root.dataset.editorPath = editorPath;
+    });
+  }
   const editorEmail = root.dataset.editorEmail || "";
   const editorUser = root.dataset.editorUser || editorEmail;
   const originalSrc = root.dataset.iframeSrc || (iframe ? iframe.src : "");
@@ -556,6 +577,7 @@ export const FRAME_JS = String.raw`(() => {
   async function enterEdit() {
     if (editing || !editBtn) return;
     editBtn.disabled = true;
+    if (editorSelect) editorSelect.disabled = true;
     setEditStatus("Starting editor…");
     try {
       const mod = await loadEditorModule();
@@ -584,6 +606,7 @@ export const FRAME_JS = String.raw`(() => {
       );
     } finally {
       editBtn.disabled = false;
+      if (editorSelect) editorSelect.disabled = !!editing;
     }
   }
 
@@ -617,6 +640,7 @@ export const FRAME_JS = String.raw`(() => {
     editBtn.textContent = "Edit";
     editBtn.title = "Edit this markdown stache";
     editBtn.disabled = false;
+    if (editorSelect) editorSelect.disabled = false;
     setEditStatus("Saved", "ok");
     setTimeout(() => setEditStatus(""), 2500);
   }

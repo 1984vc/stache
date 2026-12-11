@@ -478,13 +478,20 @@ async function handleCollab(
     return json({ error: "forbidden", message: "You cannot edit staches in this space." }, { status: 403 });
   }
   const markdownFiles = manifest.files.filter((file) => /\.(md|markdown)$/i.test(file.path));
-  if (manifest.kind !== "markdown" && !(manifest.kind === "collection" && markdownFiles.length === 1)) {
+  if (manifest.kind !== "markdown" && manifest.kind !== "collection") {
     return json(
       { error: "unsupported", message: "Only markdown staches have an editor." },
       { status: 400 },
     );
   }
-  const source = markdownSourceFile(manifest);
+  // Collections may hold several docs. The shell can request a specific source
+  // path; otherwise fall back to the single unambiguous source.
+  const requestedPath = new URL(request.url).searchParams.get("path") ?? "";
+  const requested =
+    requestedPath && markdownFiles.some((file) => file.path === requestedPath)
+      ? markdownFiles.find((file) => file.path === requestedPath)
+      : undefined;
+  const source = requested ?? markdownSourceFile(manifest);
   if (!source) {
     return json(
       { error: "unsupported", message: "This stache has no markdown source file." },
