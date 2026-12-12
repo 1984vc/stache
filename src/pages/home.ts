@@ -115,9 +115,12 @@ export function renderHome(
       .join(" ")
       .toLowerCase();
     const spaceLink = `<a class="badge space-badge" href="${escapeHtml(spaceHref(stash.space))}">${escapeHtml(spaceName(stash.space))}</a>`;
-    return `<a class="card" href="/s/${encodeURIComponent(stash.name)}/" data-stash data-space="${escapeHtml(stash.space)}" data-folder="${escapeHtml(stashFolder)}" data-search="${escapeHtml(search)}" data-near="${nearby ? "1" : "0"}"${nearby ? "" : " hidden"}>
+    // A card is a div with one stretched title link, never an <a> wrapping
+    // another <a>: the space badge is a link too, and nested anchors make the
+    // HTML parser split the card into stray boxes (very visible on phones).
+    return `<div class="card" data-stash data-space="${escapeHtml(stash.space)}" data-folder="${escapeHtml(stashFolder)}" data-search="${escapeHtml(search)}" data-near="${nearby ? "1" : "0"}"${nearby ? "" : " hidden"}>
   <div class="card-top">
-    <h2>${escapeHtml(stash.title || stash.name)}</h2>
+    <h2><a class="card-link" href="/s/${encodeURIComponent(stash.name)}/">${escapeHtml(stash.title || stash.name)}</a></h2>
     <div class="badges">
       <span class="badge ${stash.access.public ? "public" : "private"}">${stash.access.public ? "public" : "private"}</span>
       ${spaceLink}
@@ -130,7 +133,7 @@ export function renderHome(
     <span class="sep"></span>
     <span>updated ${escapeHtml(relativeTime(stash.builtAt))}</span>
   </div>
-</a>`;
+</div>`;
   };
 
   let cards = "";
