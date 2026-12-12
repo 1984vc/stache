@@ -12,6 +12,8 @@ export interface FrameOptions {
   frameOrigin: string;
   directUrl: string;
   canonicalUrl: string;
+  /** The iframe opens on the generated folder view, not a document. */
+  listing?: boolean;
 }
 
 const FRAME_STYLE = `
@@ -41,6 +43,7 @@ body{display:flex;flex-direction:column}
 .badge.folder-badge{text-decoration:none;color:var(--muted)}
 .badge.folder-badge:hover{color:var(--text);border-color:#3c3c4c}
 .btn{display:inline-flex;align-items:center;gap:6px;background:transparent;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:5px 10px;font:inherit;font-size:12.5px;font-weight:500;text-decoration:none;cursor:pointer;white-space:nowrap}
+.btn[hidden]{display:none}
 .btn:hover{border-color:#3c3c4c;background:var(--panel-2)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.primary:hover{filter:brightness(1.08);background:var(--accent)}
@@ -118,6 +121,9 @@ dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
 
 export function renderStashFrame(options: FrameOptions): Response {
   const { manifest, space, admin, iframeSrc, frameOrigin, directUrl, canonicalUrl } = options;
+  // Edit, History and Files only make sense on a document. On the folder
+  // view they are hidden (also by the client when the iframe navigates).
+  const listing = Boolean(options.listing);
   const summary = describeAccess(manifest.access);
   const visibilityClass = manifest.access.public ? "public" : "private";
   const title = manifest.title || manifest.name;
@@ -173,7 +179,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   );
 
   const editButton = editable
-    ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle disabled title="Open a Markdown page to edit">Edit</button>`
+    ? `<button class="btn" type="button" id="edit-toggle" data-edit-toggle disabled title="Open a Markdown page to edit"${listing ? " hidden" : ""}>Edit</button>`
     : "";
 
   // Review notes are for signed-in readers; the drawer is empty and closed
@@ -183,8 +189,10 @@ export function renderStashFrame(options: FrameOptions): Response {
     : "";
 
   const historyButton = admin
-    ? `<button class="btn" type="button" id="history-btn" title="Saved versions of this stache">History</button>`
+    ? `<button class="btn" type="button" id="history-btn" title="Saved versions of this stache"${listing ? " hidden" : ""}>History</button>`
     : "";
+
+  const filesButton = `<a class="btn" data-files-link href="${escapeHtml(filesUrl)}" title="Browse every file in this stache"${listing ? " hidden" : ""}>Files</a>`;
 
   const commentsDrawer = options.session
     ? `<aside class="drawer" id="comments-drawer" hidden aria-label="Review notes">
@@ -404,7 +412,7 @@ export function renderStashFrame(options: FrameOptions): Response {
   <div class="right">
     ${editButton}
     ${historyButton}
-    <a class="btn" href="${escapeHtml(filesUrl)}" title="Browse every file in this stache">Files</a>
+    ${filesButton}
     ${commentsButton}
     <button class="btn" type="button" id="copy-agent-btn" data-copy-prompt title="Copy a ready-to-paste prompt for Claude, Codex, OpenCode or Cursor">Copy for agent</button>
     <details class="menu" id="share-menu">
@@ -805,12 +813,34 @@ export const FRAME_JS = String.raw`(() => {
 
   setEditorPath("");
 
+  // Edit, History and Files are document actions. The folder view hides them;
+  // a file replacing the folder view (even a PDF, which runs no script) brings
+  // them back.
+  function setListingView(listing) {
+    for (const selector of ["[data-edit-toggle]", "[data-files-link]", "#history-btn"]) {
+      const node = document.querySelector(selector);
+      if (node) node.hidden = Boolean(listing);
+    }
+  }
+
   // The served document reports its own path; the shell validates it against
   // this stache's file list before enabling Edit.
   window.addEventListener("message", (event) => {
     if (frameOrigin && event.origin !== frameOrigin) return;
-    if (!event.data || event.data.type !== "stache:location") return;
+    if (!event.data) return;
+    if (event.data.type === "stache:listing-end") {
+      setListingView(false);
+      return;
+    }
+    if (event.data.type !== "stache:location") return;
     if (iframe && event.source !== iframe.contentWindow) return;
+    const listing = Boolean(event.data.listing);
+    setListingView(listing);
+    if (listing) {
+      currentFileRel = "";
+      setEditorPath("");
+      return;
+    }
     const decoded = decodePath(event.data.path);
     if (decoded.indexOf(stashPrefix) === 0) currentFileRel = decoded.slice(stashPrefix.length);
     else currentFileRel = "";

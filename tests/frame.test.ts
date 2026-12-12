@@ -236,6 +236,27 @@ describe("renderStashFrame", () => {
     expect(html).toContain('id="account-menu"');
   });
 
+  it("hides document actions on the folder view", async () => {
+    const html = await renderStashFrame({
+      manifest: SAMPLE_MANIFEST,
+      session: { sub: "u1", email: "mdp@example.com", roles: {} },
+      admin: true,
+      iframeSrc: "/s/q4-deck/?view=files",
+      frameOrigin: "https://stache.example.com",
+      directUrl: "/s/q4-deck/?raw=1",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
+      listing: true,
+    }).text();
+
+    expect(html).toMatch(/id="edit-toggle"[^>]* hidden/);
+    expect(html).toMatch(/id="history-btn"[^>]* hidden/);
+    expect(html).toMatch(/data-files-link[^>]* hidden/);
+    // Notes, sharing and copy-for-agent still apply to the stache as a whole.
+    expect(html).toContain('id="comments-btn"');
+    expect(html).toContain('id="share-menu"');
+    expect(html).toContain('id="copy-agent-btn"');
+  });
+
   it("offers sign in instead of the account menu to anonymous viewers", async () => {
     const html = await renderStashFrame({
       manifest: { ...SAMPLE_MANIFEST, access: { public: true, members: false, emails: [], roles: [] } },

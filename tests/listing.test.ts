@@ -73,5 +73,6 @@ describe("folder view", () => {
     expect(html).not.toContain("<footer>");
     expect(html).toContain("main data-embedded");
     expect(html).toContain("Robot packet");
+    expect(html).toContain('src="/assets/location.js?listing=1"');
   });
 });

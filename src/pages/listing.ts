@@ -129,7 +129,8 @@ ${landing}
     <tbody>${rows || `<tr><td colspan="3" style="color:var(--muted)">No files${normalized ? " in this folder" : ""} yet.</td></tr>`}</tbody>
   </table>
 </div>
-<p style="color:var(--muted);font-size:13px">Admins upload a folder with <code>stache push &lt;folder&gt; --to ${escapeHtml(manifest.name)}</code>.</p>`;
+<p style="color:var(--muted);font-size:13px">Admins upload a folder with <code>stache push &lt;folder&gt; --to ${escapeHtml(manifest.name)}</code>.</p>
+<script src="/assets/location.js?listing=1" defer></script>`;
 
   const csp = frameAncestor
     ? PAGE_CSP.replace("frame-ancestors 'none'", `frame-ancestors ${frameAncestor}`)
