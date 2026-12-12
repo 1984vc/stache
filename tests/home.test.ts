@@ -85,4 +85,35 @@ describe("home folder browsing", () => {
     expect(html).toContain('data-search-results');
     expect(html).toContain('data-folder="robots"');
   });
+
+  it("never nests a link inside a card link", async () => {
+    // The card carries a space link in its badge row. Wrapping the whole card
+    // in an <a> nests anchors, and the HTML parser then splits the card into
+    // loose boxes — the mobile bug where the title, badges and description
+    // each became their own panel.
+    const html = await renderHome(INDEX, SESSION, true, "", {
+      spaces: [
+        {
+          schemaVersion: 1,
+          id: "1984",
+          name: "1984",
+          kind: "team",
+          access: { public: false, members: true, emails: ["*@example.com"], roles: [] },
+          allowPublic: true,
+          search: { enabled: false, status: "disabled", syncInterval: 15, ocr: false },
+          createdAt: "2026-12-01T00:00:00.000Z",
+          createdBy: "me@example.com",
+        },
+      ],
+      space: null,
+    }).text();
+
+    let depth = 0;
+    for (const tag of html.matchAll(/<\/?a\b[^>]*>/g)) {
+      depth += tag[0].startsWith("</") ? -1 : 1;
+      expect(depth).toBeLessThanOrEqual(1);
+    }
+    expect(html).toContain('<div class="card"');
+    expect(html).toContain('class="card-link"');
+  });
 });
