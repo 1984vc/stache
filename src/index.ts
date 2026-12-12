@@ -59,7 +59,7 @@ import {
   handleVersionList,
   handleVersionRestore,
 } from "./api/versions";
-import { LOCATION_JS, serveStash } from "./serve";
+import { LOCATION_JS, opensFolderView, serveStash } from "./serve";
 import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
 import { canRead, canWrite } from "../shared/permissions";
@@ -705,6 +705,7 @@ async function handleStashFrame(
     frameOrigin,
     directUrl,
     canonicalUrl,
+    listing: opensFolderView(manifest, url.pathname, url.search),
   });
 }
 

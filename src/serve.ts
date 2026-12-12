@@ -86,9 +86,28 @@ function isDocument(contentType: string): boolean {
  * shell validates the path against the stache manifest before using it.
  */
 export const LOCATION_JS = `(function () {
+  var listing = false;
+  try {
+    var scripts = document.getElementsByTagName("script");
+    for (var i = 0; i < scripts.length; i++) {
+      if (/[?&]listing=1(&|$)/.test(scripts[i].src || "")) {
+        listing = true;
+        break;
+      }
+    }
+  } catch (error) {}
   function send() {
     try {
-      parent.postMessage({ type: "stache:location", path: location.pathname }, "*");
+      parent.postMessage({ type: "stache:location", path: location.pathname, listing: listing }, "*");
+    } catch (error) {}
+  }
+  // The folder view is the only listing document. When it is replaced by a
+  // file inside the iframe (a PDF runs no script of its own) tell the shell
+  // to bring the document actions back.
+  function endListing() {
+    if (!listing) return;
+    try {
+      parent.postMessage({ type: "stache:listing-end" }, "*");
     } catch (error) {}
   }
   if (document.readyState === "loading") {
@@ -97,10 +116,57 @@ export const LOCATION_JS = `(function () {
     send();
   }
   window.addEventListener("pageshow", send);
+  window.addEventListener("pagehide", endListing);
   window.addEventListener("message", function (event) {
     if (event.data && event.data.type === "stache:request-location") send();
   });
 })();`;
+
+/**
+ * Whether a stache URL opens the generated folder view rather than a file.
+ * Mirrors the landing rules in serveStash. The frame shell renders Edit,
+ * History and Files hidden on a first-paint folder view; LOCATION_JS reports
+ * later in-iframe navigation.
+ */
+export function opensFolderView(
+  manifest: StashManifest,
+  pathname: string,
+  search: string,
+): boolean {
+  if (new URLSearchParams(search).get("view") === "files") return true;
+  const base = `/s/${manifest.name}`;
+  let raw: string;
+  if (pathname === base) raw = "";
+  else if (pathname.startsWith(`${base}/`)) raw = pathname.slice(base.length + 1);
+  else return false;
+  const segments: string[] = [];
+  for (const part of raw.split("/")) {
+    if (part === "") continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(part);
+    } catch {
+      return false;
+    }
+    if (decoded === "." || decoded === ".." || /[/\\\u0000]/.test(decoded)) return false;
+    segments.push(decoded);
+  }
+  const files = new Set(manifest.files.map((file) => file.path));
+  if (segments.length === 0) {
+    if (manifest.entry && files.has(manifest.entry)) return false;
+    // A pinned empty entry means "show the folder view"; do not resurrect
+    // index.html behind the admin's back.
+    if ((manifest.entryMode ?? "auto") === "auto" && files.has("index.html")) return false;
+    return true;
+  }
+  const joined = segments.join("/");
+  if ([joined, `${joined}/index.html`, `${joined}.html`].some((file) => files.has(file))) {
+    return false;
+  }
+  // Single-page apps route unknown extension-less paths to their entry.
+  if (manifest.kind === "app" && !(segments[segments.length - 1] ?? "").includes(".")) return false;
+  return manifest.files.some((file) => file.path.startsWith(`${joined}/`));
+}
 
 export interface ServeOptions {
   /** Allowed CSP `frame-ancestors` value (defaults to `'none'`). */
