@@ -37,7 +37,11 @@ describe("folder view", () => {
     expect(html).toContain('href="/s/packet/notes/?view=files"');
     expect(html).toContain('href="/s/packet/report.pdf"');
     expect(html).toContain('href="/s/packet/notes.html"');
-    expect(html).toContain("→ notes.html");
+    expect(html).toContain(">notes.md</a>");
+    // The generated `.html` path is in the href only; echoing it next to the
+    // markdown name made the list look like it had two copies of every doc.
+    expect(html).not.toContain("→ notes.html");
+    expect(html.match(/notes\.html/g)).toHaveLength(1);
     // The generated page is listed through its markdown source, not twice.
     expect(html).not.toContain('<a href="/s/packet/notes.html">notes.html</a>');
   });
@@ -55,5 +59,19 @@ describe("folder view", () => {
     const res = renderStashListing(SAMPLE, null, "'self'");
     expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
     expect(res.headers.get("x-frame-options")).toBeNull();
+  });
+
+  it("leaves the header and footer to the shell frame", async () => {
+    const framed = await renderStashListing(SAMPLE, null, "'self'");
+    const html = await framed.text();
+    const standalone = await renderStashListing(SAMPLE, null).text();
+
+    expect(standalone).toContain('class="bar"');
+    expect(standalone).toContain("/auth/login");
+    expect(html).not.toContain('class="bar"');
+    expect(html).not.toContain("/auth/login");
+    expect(html).not.toContain("<footer>");
+    expect(html).toContain("main data-embedded");
+    expect(html).toContain("Robot packet");
   });
 });

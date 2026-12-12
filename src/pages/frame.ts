@@ -51,6 +51,7 @@ body{display:flex;flex-direction:column}
 .menu{position:relative}
 .menu>summary{list-style:none}
 .menu>summary::-webkit-details-marker{display:none}
+.account-email{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 .menu-list{position:absolute;right:0;top:calc(100% + 6px);min-width:210px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:5px;box-shadow:0 16px 40px rgba(0,0,0,.55);z-index:30;display:flex;flex-direction:column;gap:2px}
 .menu-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;background:transparent;border:0;color:var(--text);border-radius:7px;padding:7px 10px;font:inherit;font-size:12.5px;cursor:pointer;text-decoration:none}
 .menu-item:hover{background:var(--panel-2)}
@@ -103,7 +104,16 @@ dialog::backdrop{background:rgba(4,4,8,.68);backdrop-filter:blur(4px)}
 .history-item .btn{padding:2px 8px;font-size:11.5px}
 @keyframes drawer-in{from{transform:translateX(12px);opacity:0}to{transform:none;opacity:1}}
 .drawer:not([hidden]){animation:drawer-in .16s ease-out}
-@media (max-width:640px){.title{max-width:140px}.badge{display:none}}
+@media (max-width:640px){
+  .bar{height:auto;min-height:46px;flex-wrap:wrap;gap:8px;padding:8px 12px}
+  .left{flex:1 1 100%;min-width:0}
+  .right{flex:1 1 100%;flex-wrap:wrap;justify-content:flex-end;gap:6px;min-width:0}
+  .title{max-width:none}
+  .badge{display:none}
+  .btn{padding:4px 8px;font-size:12px}
+  .account-email{max-width:110px}
+  .drawer{top:0}
+}
 `;
 
 export function renderStashFrame(options: FrameOptions): Response {
@@ -139,6 +149,21 @@ export function renderStashFrame(options: FrameOptions): Response {
   const deleteButton = admin
     ? `<button class="btn danger" type="button" data-open-delete>Delete</button>`
     : "";
+
+  // The account links live in the shell's own bar. This is the top-right
+  // corner of every /s/... page, so it replaces the separate "api / tokens /
+  // email / sign out" row the framed listing used to draw underneath it.
+  const accountMenu = options.session
+    ? `<details class="menu account" id="account-menu">
+      <summary class="btn" title="${escapeHtml(options.session.email)}"><span class="account-email">${escapeHtml(options.session.email)}</span> ▾</summary>
+      <div class="menu-list">
+        <a class="menu-item" href="/api/stashes"><span>api</span><small>stashes</small></a>
+        <a class="menu-item" href="/settings/tokens"><span>tokens</span><small>CLI</small></a>
+        <div class="menu-sep"></div>
+        <a class="menu-item" href="/auth/logout"><span>sign out</span></a>
+      </div>
+    </details>`
+    : `<a class="btn" href="/auth/login">Sign in</a>`;
 
   // Admins can edit any Markdown file. The shell learns which file the iframe
   // is showing from a small script injected into served HTML, then maps the
@@ -393,6 +418,7 @@ export function renderStashFrame(options: FrameOptions): Response {
     </details>
     ${deleteButton}
     <a class="btn" href="${escapeHtml(directUrl)}" target="_blank" rel="noopener">Open ↗</a>
+    ${accountMenu}
   </div>
 </header>
 <iframe class="stage" id="stash-frame" src="${escapeHtml(iframeSrc)}" title="${escapeHtml(title)}"></iframe>
