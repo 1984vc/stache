@@ -146,6 +146,12 @@ describe("renderStashFrame", () => {
     expect(html).toContain('id="history-dialog"');
     expect(html).toContain('id="snapshot-btn"');
     expect(html).toContain('id="history-list"');
+    // Account links sit in the shell bar, top right, not in a second row.
+    expect(html).toContain('id="account-menu"');
+    expect(html).toContain('href="/api/stashes"');
+    expect(html).toContain('href="/settings/tokens"');
+    expect(html).toContain('href="/auth/logout"');
+    expect(html).toContain("mdp@example.com");
   });
 
   it("offers Edit for collections and exposes the markdown path list", async () => {
@@ -227,6 +233,22 @@ describe("renderStashFrame", () => {
     expect(html).not.toContain('id="history-btn"');
     expect(html).not.toContain('id="history-dialog"');
     expect(html).toContain('href="/s/q4-deck/?raw=1"');
+    expect(html).toContain('id="account-menu"');
+  });
+
+  it("offers sign in instead of the account menu to anonymous viewers", async () => {
+    const html = await renderStashFrame({
+      manifest: { ...SAMPLE_MANIFEST, access: { public: true, members: false, emails: [], roles: [] } },
+      session: null,
+      admin: false,
+      iframeSrc: "/s/q4-deck/",
+      frameOrigin: "https://stache.example.com",
+      directUrl: "/s/q4-deck/?raw=1",
+      canonicalUrl: "https://stache.example.com/s/q4-deck/",
+    }).text();
+
+    expect(html).not.toContain('id="account-menu"');
+    expect(html).toContain('href="/auth/login"');
   });
 });
 

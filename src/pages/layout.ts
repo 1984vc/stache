@@ -22,6 +22,7 @@ nav a{text-decoration:none;color:var(--muted)}
 nav a:hover{color:var(--text)}
 .who{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
 main{width:100%;max-width:1080px;margin:0 auto;padding:44px 28px 96px;flex:1}
+main[data-embedded]{padding:28px 24px 64px}
 h1{font-size:30px;letter-spacing:-.03em;margin:0 0 10px}
 .lede{color:var(--muted);margin:0 0 28px;max-width:64ch;line-height:1.55}
 .agent-hint{margin:-14px 0 28px;color:#71717f;font-size:12.5px}
@@ -139,9 +140,21 @@ export interface PageOptions {
   body: string;
   session: Identity | null;
   wide?: boolean;
+  /**
+   * Render the shared site header and footer. Documents shown inside the
+   * frame shell turn this off: the shell already has the bar, and a second
+   * "stache / api / tokens / sign out" row under it is just noise.
+   */
+  chrome?: boolean;
 }
 
-export function page({ title, body, session, wide = false }: PageOptions): string {
+export function page({
+  title,
+  body,
+  session,
+  wide = false,
+  chrome = true,
+}: PageOptions): string {
   const nav = session
     ? `<a href="/api/stashes">api</a>
        <a href="/settings/tokens">tokens</a>
@@ -149,6 +162,18 @@ export function page({ title, body, session, wide = false }: PageOptions): strin
        <a href="/auth/logout">sign out</a>`
     : `<a href="/api/stashes">api</a>
        <a class="btn" href="/auth/login">Sign in</a>`;
+
+  const header = chrome
+    ? `<header class="bar">
+  <a class="brand" href="/"><span class="dot"></span>stache</a>
+  <nav>${nav}</nav>
+</header>
+`
+    : "";
+  const footer = chrome
+    ? `
+<footer><span>stache</span><span>artifacts, docs and decks</span></footer>`
+    : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -162,12 +187,7 @@ export function page({ title, body, session, wide = false }: PageOptions): strin
 <script src="/assets/app.js" defer></script>
 </head>
 <body>
-<header class="bar">
-  <a class="brand" href="/"><span class="dot"></span>stache</a>
-  <nav>${nav}</nav>
-</header>
-<main${wide ? ' style="max-width:1320px"' : ""}>${body}</main>
-<footer><span>stache</span><span>artifacts, docs and decks</span></footer>
+${header}<main${wide ? ' style="max-width:1320px"' : ""}${chrome ? "" : " data-embedded"}>${body}</main>${footer}
 </body>
 </html>`;
 }

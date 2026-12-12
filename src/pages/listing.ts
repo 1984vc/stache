@@ -94,11 +94,12 @@ export function renderStashListing(
     .sort((a, b) => a.path.localeCompare(b.path))
     .map((file) => {
       const label = file.path.slice(prefix.length);
-      const rendered = isMarkdownPath(file.path)
-        ? ` <span style="color:var(--muted)">→ ${escapeHtml(htmlPathForMarkdown(label))}</span>`
-        : "";
+      // Markdown rows open the rendered page. The row keeps the `.md` name —
+      // showing the generated `.html` path next to it only confused people —
+      // and the Type column already says Markdown.
+      const renderedHint = isMarkdownPath(file.path) ? ' title="Opens the rendered page"' : "";
       return `<tr>
-  <td><a href="${escapeHtml(fileHref(manifest, file))}">${escapeHtml(label)}</a>${rendered}</td>
+  <td><a href="${escapeHtml(fileHref(manifest, file))}"${renderedHint}>${escapeHtml(label)}</a></td>
   <td class="mono">${escapeHtml(typeLabel(file))}</td>
   <td style="text-align:right;color:var(--muted)">${escapeHtml(size(file.size))}</td>
 </tr>`;
@@ -135,7 +136,10 @@ ${landing}
     : PAGE_CSP;
 
   return html(
-    page({ title: `${manifest.title || manifest.name} · files · stache`, body, session }),
+    // Inside the frame the shell already draws the header, nav and footer.
+    // Rendering this page's own bar again put a second "stache / api / tokens
+    // / sign out" row right under the shell bar.
+    page({ title: `${manifest.title || manifest.name} · files · stache`, body, session, chrome: !frameAncestor }),
     { headers: { "content-security-policy": csp } },
     { frameable: Boolean(frameAncestor) },
   );
