@@ -17,11 +17,15 @@ export function isValidStashName(name: string): boolean {
   return STASH_NAME_RE.test(name);
 }
 
-export async function loadManifest(env: Env, name: string): Promise<StashManifest | null> {
+export async function loadManifest(
+  env: Env,
+  name: string,
+  options: { fresh?: boolean } = {},
+): Promise<StashManifest | null> {
   if (!isValidStashName(name)) return null;
 
   const cached = manifestCache.get(name);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
+  if (!options.fresh && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
 
   try {
     const object = await env.STACHE_BUCKET.get(manifestKey(name));

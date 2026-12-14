@@ -1,13 +1,19 @@
 import type { Env } from "../env";
-import type { Identity, Space, StashManifest } from "../../shared/types";
+import type { Identity, IndexEntry, IndexFile, Space, StashManifest } from "../../shared/types";
 import { hasScope, type AuthContext } from "../auth/identity";
 import { isAdmin } from "../admin";
 import { canRead, canSeeSpace, canWrite, canWriteState, describeAccess } from "../../shared/permissions";
 import { loadIndex, loadManifest } from "../manifests";
 import { loadSpace, resolveSpace, visibleSpaces } from "../spaces";
-import { normalizeFolderPath, summarizeFolders } from "../../shared/folders";
+import { folderIsWithin, normalizeFolderPath, summarizeFolders } from "../../shared/folders";
 import { manifestBase } from "../../shared/manifest";
-import { isMarkdownPath, sanitizeUploadPath } from "../../shared/upload";
+import {
+  isGeneratedMarkdownPath,
+  isMarkdownPath,
+  markdownOutputPaths,
+  markdownSourceFor,
+  sanitizeUploadPath,
+} from "../../shared/upload";
 import { stateStub } from "../clients";
 import { runSearch } from "../api/search";
 import {
@@ -15,22 +21,39 @@ import {
   fileExistsForComment,
   normalizeCommentInput,
 } from "../../shared/comments";
-import { isVersionId } from "../../shared/versions";
+import { isVersionId, parseIfMatch } from "../../shared/versions";
 import { listVersions, restoreVersion } from "../versions";
 import {
   applyFileChanges,
   applyMetadataPatch,
   createAndPublishStash,
   deleteStashObjects,
+  type FileChangeOutcome,
   type PublishFileInput,
 } from "../publish";
 import { writeStashManifest } from "../markdown-publish";
 import { StashError } from "../../shared/config";
 import { renderAgentGuide } from "../agent-guide";
+import { matchGlob } from "../../shared/glob";
+import { applyTextEdits, splitTextLines } from "../../shared/edit";
+import { editCsv, parseCsv, queryCsv, serializeCsv } from "../../shared/csv";
+import {
+  MAX_CSV_BYTES,
+  MAX_EDIT_FILE_BYTES,
+  MAX_GREP_FILES,
+  MAX_GREP_FILE_BYTES,
+  MAX_GREP_LINE_CHARS,
+  MAX_READ_SLICE_BYTES,
+  MAX_READ_TEXT_BYTES,
+  MAX_SLICE_SOURCE_BYTES,
+  isTextContentType,
+} from "../../shared/text-files";
 
 const MAX_MCP_FILES = 50;
 const MAX_MCP_TOTAL_BYTES = 10 * 1024 * 1024;
-const MAX_READ_TEXT_BYTES = 256 * 1024;
+const MAX_READ_LINES = 2000;
+const DEFAULT_READ_LINES = 200;
+const GREP_BATCH_SIZE = 16;
 
 export interface McpToolAnnotations {
   readOnlyHint?: boolean;
@@ -140,7 +163,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "read_file",
     description:
-      "Read a text file from a stache (Markdown, HTML, JSON, SVG, CSV, code). For binary files like PDFs or images, returns metadata and URL.",
+      "Read a text file from a stache (Markdown, HTML, JSON, SVG, CSV, code). Use offset/limit (1-based line numbers) to read a slice of a large file. For binary files like PDFs or images, returns metadata and URL.",
     inputSchema: {
       type: "object",
       properties: {
@@ -149,10 +172,271 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           description: "Relative file path. Omit to read the single markdown/text source file when unambiguous.",
         },
+        offset: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional 1-based first line to return. Omit for the whole file.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_READ_LINES,
+          description: `Optional max lines to return when slicing (default ${DEFAULT_READ_LINES}, max ${MAX_READ_LINES}).`,
+        },
       },
       required: ["name"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "glob_files",
+    description:
+      "Find files across staches by glob pattern (e.g. '**/*.md', 'data/*.csv', '*.json'). Patterns without '/' match basenames; generated .html mirrors of .md files are omitted. Returns paths, sizes, content types and URLs. Fast: uses the cached stache listing and reads no file contents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: {
+          type: "string",
+          description: "Glob pattern supporting *, **, ?, [abc] and {a,b}. Defaults to '**/*'.",
+        },
+        space: {
+          type: "string",
+          description: "Optional space id, or 'me' for your Personal space. Omit to search all visible spaces.",
+        },
+        stash: { type: "string", description: "Optional stache slug to search within." },
+        folder: {
+          type: "string",
+          description: "Optional folder prefix filter on staches (e.g. 'robots/vla').",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1000,
+          description: "Max matches to return (default 200).",
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "grep_files",
+    description:
+      "Search text files for a regular expression (or literal string) across staches you can read. Scans R2 directly, skipping binary files, files over 1 MiB and generated .html mirrors of .md. Returns matches with stache, path, 1-based line/column, line text and URL. Narrow with space, stash, folder or include; unfiltered spaces may stop after 400 candidate files (use search_staches for semantic search).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: {
+          type: "string",
+          description: "JavaScript regular expression, or a literal string when literal: true.",
+        },
+        space: {
+          type: "string",
+          description: "Optional space id, or 'me' for your Personal space. Omit to search all visible spaces.",
+        },
+        stash: { type: "string", description: "Optional stache slug to search within." },
+        folder: {
+          type: "string",
+          description: "Optional folder prefix filter on staches (e.g. 'robots/vla').",
+        },
+        include: {
+          type: "string",
+          description: "Optional glob on file paths, e.g. '*.md' or 'notes/**/*.json'.",
+        },
+        literal: { type: "boolean", description: "Treat pattern as a literal string (default false)." },
+        ignoreCase: { type: "boolean", description: "Case-insensitive match (default false)." },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 500,
+          description: "Max matches to return (default 100, max 500).",
+        },
+      },
+      required: ["pattern"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "edit_file",
+    description:
+      "Edit a text file in place with exact string replacement (admin-only; requires stache:write). Familiar coding-agent semantics: oldString must match exactly once unless replaceAll is true, or pass edits[] to apply several edits in order, or append/prepend. Creates a bounded version snapshot and keeps R2 as the source of truth. Pass ifMatch (buildId) to detect concurrent changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Stache slug." },
+        path: { type: "string", description: "Relative path of an existing text file." },
+        oldString: {
+          type: "string",
+          description: "Exact text to replace; must appear exactly once unless replaceAll: true.",
+        },
+        newString: { type: "string", description: "Replacement text (may be empty to delete)." },
+        replaceAll: { type: "boolean", description: "Replace every occurrence of oldString (default false)." },
+        edits: {
+          type: "array",
+          description: "Apply several exact replacements in order.",
+          items: {
+            type: "object",
+            properties: {
+              oldString: { type: "string" },
+              newString: { type: "string" },
+              replaceAll: { type: "boolean" },
+            },
+            required: ["oldString", "newString"],
+          },
+        },
+        append: {
+          type: "string",
+          description: "Text to append at the end of the file (cannot be mixed with other edit modes).",
+        },
+        prepend: {
+          type: "string",
+          description: "Text to prepend at the start of the file (cannot be mixed with other edit modes).",
+        },
+        ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
+      },
+      required: ["name", "path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "write_file",
+    description:
+      "Create or overwrite a text file in an existing stache (admin-only; requires stache:write). Markdown (.md) is automatically rendered to .html next to the source. Overwrites are snapshotted into version history. Pass ifMatch (buildId) to prevent clobbering concurrent edits; use publish_stache to create a new stache.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Stache slug." },
+        path: { type: "string", description: "Relative path inside the stache, e.g. 'notes.md' or 'data/rows.csv'." },
+        content: { type: "string", description: "Full UTF-8 file contents." },
+        contentType: {
+          type: "string",
+          description: "Optional MIME type; inferred from the file extension when omitted.",
+        },
+        ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
+      },
+      required: ["name", "path", "content"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "query_csv",
+    description:
+      "Query a CSV/TSV file in a stache: returns header columns, rows as objects and their 1-based data row numbers (for edit_csv). Supports offset/limit paging, column projection and simple AND filters. The first row is the header; RFC 4180 quoting is supported.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Stache slug." },
+        path: { type: "string", description: "Relative path of a CSV/TSV file." },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Zero-based offset into matching data rows (default 0).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 500,
+          description: "Max rows to return (default 50, max 500).",
+        },
+        columns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional subset/order of columns to return.",
+        },
+        filters: {
+          type: "array",
+          description: "Optional AND filters; all conditions must match.",
+          items: {
+            type: "object",
+            properties: {
+              column: { type: "string" },
+              equals: { type: "string" },
+              notEquals: { type: "string" },
+              contains: { type: "string" },
+              startsWith: { type: "string" },
+              endsWith: { type: "string" },
+              empty: { type: "boolean" },
+              caseSensitive: { type: "boolean", description: "Defaults to false (case-insensitive)." },
+            },
+            required: ["column"],
+          },
+        },
+        delimiter: {
+          type: "string",
+          description: "Optional single-character delimiter; defaults to ',' (or tab for .tsv).",
+        },
+      },
+      required: ["name", "path"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "edit_csv",
+    description:
+      "Edit a CSV/TSV file in place (admin-only; requires stache:write): add columns, update rows by 1-based data row number, delete rows, upsert rows by key column(s), and/or append rows. Preserves RFC 4180 quoting, delimiter, BOM, line endings and trailing newline. Operations run in order: addColumns, updates, deleteRows, upsert, append. Pass ifMatch (buildId) to detect concurrent changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Stache slug." },
+        path: { type: "string", description: "Relative path of an existing CSV/TSV file." },
+        addColumns: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              defaultValue: {
+                description: "Cell value for existing rows (string, number, boolean or null; default '').",
+              },
+            },
+            required: ["name"],
+          },
+        },
+        updates: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              row: { type: "integer", minimum: 1, description: "1-based data row number (header is not row 1)." },
+              values: { type: "object", additionalProperties: true },
+            },
+            required: ["row", "values"],
+          },
+        },
+        deleteRows: {
+          type: "array",
+          items: { type: "integer", minimum: 1 },
+          description: "1-based data row numbers to remove.",
+        },
+        upsert: {
+          type: "object",
+          description: "Update matching rows by key column(s), or append a new row when none match.",
+          properties: {
+            key: {
+              oneOf: [
+                { type: "string" },
+                { type: "array", items: { type: "string" }, minItems: 1 },
+              ],
+            },
+            rows: { type: "array", items: { type: "object", additionalProperties: true } },
+          },
+          required: ["key", "rows"],
+        },
+        append: {
+          type: "array",
+          description: "Rows to append: objects keyed by column name, or arrays aligned with the header.",
+          items: {
+            oneOf: [{ type: "object", additionalProperties: true }, { type: "array", items: {} }],
+          },
+        },
+        delimiter: {
+          type: "string",
+          description: "Optional single-character delimiter; defaults to ',' (or tab for .tsv).",
+        },
+        ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
+      },
+      required: ["name", "path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "search_staches",
@@ -390,24 +674,6 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function isTextContentType(contentType: string, path: string): boolean {
-  const lower = contentType.toLowerCase();
-  if (lower.startsWith("text/")) return true;
-  if (
-    lower.includes("application/json") ||
-    lower.includes("application/javascript") ||
-    lower.includes("application/xml") ||
-    lower.includes("image/svg+xml") ||
-    lower.includes("application/x-yaml") ||
-    lower.includes("application/yaml")
-  ) {
-    return true;
-  }
-  return /\.(md|markdown|txt|html?|css|js|mjs|cjs|ts|tsx|jsx|json|svg|xml|csv|ya?ml|toml|sql|sh|py|rb|go|rs)$/i.test(
-    path,
-  );
-}
-
 function decodeBase64(value: string): Uint8Array | null {
   try {
     const clean = value.replace(/\s+/g, "");
@@ -487,7 +753,7 @@ async function loadWritable(
   if (!isAdmin(env, identity)) {
     return err("forbidden", "Only stache admins can publish, update or delete staches.");
   }
-  const manifest = await loadManifest(env, name);
+  const manifest = await loadManifest(env, name, { fresh: true });
   if (!manifest) return err("not_found", `No stache named “${name}”.`);
   const space = await loadSpace(env, manifest.space);
   if (!space) return err("not_found", "This stache's space is missing.");
@@ -507,11 +773,149 @@ function defaultReadPath(manifest: StashManifest): string | null {
   return null;
 }
 
+function fileUrl(origin: string, name: string, path: string): string {
+  const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+  return `${origin}/s/${encodeURIComponent(name)}/${encodedPath}`;
+}
+
+function fileBase(space: string, name: string): string {
+  return `spaces/${space}/stashes/${name}/files`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function truncateGrepLine(line: string): string {
+  return line.length > MAX_GREP_LINE_CHARS
+    ? `${line.slice(0, MAX_GREP_LINE_CHARS - 1)}…`
+    : line;
+}
+
+async function resolveFileTargets(
+  env: Env,
+  identity: Identity,
+  admin: boolean,
+  rawArgs: Record<string, unknown>,
+): Promise<{ ok: true; entries: IndexEntry[] } | { ok: false; result: McpToolResult }> {
+  if (rawArgs.space !== undefined && typeof rawArgs.space !== "string") {
+    return { ok: false, result: err("bad_request", "space must be a string.") };
+  }
+  if (rawArgs.stash !== undefined && typeof rawArgs.stash !== "string") {
+    return { ok: false, result: err("bad_request", "stash must be a string.") };
+  }
+  const spaceParam = asString(rawArgs.space)?.trim() || null;
+  const stashParam = asString(rawArgs.stash)?.trim() || null;
+  let folderParam: string | null = null;
+  if (rawArgs.folder !== undefined) {
+    const rawFolder = asString(rawArgs.folder);
+    if (rawFolder === undefined) {
+      return { ok: false, result: err("bad_request", "folder must be a string.") };
+    }
+    folderParam = normalizeFolderPath(rawFolder);
+    if (folderParam === null) {
+      return { ok: false, result: err("bad_request", "folder must be up to four safe path segments.") };
+    }
+  }
+
+  let spaces: Space[];
+  if (spaceParam) {
+    const space = await resolveSpace(env, identity, spaceParam);
+    if (!space || !canSeeSpace(space, identity, admin)) {
+      return { ok: false, result: err("not_found", `No space “${spaceParam}”.`) };
+    }
+    spaces = [space];
+  } else {
+    spaces = await visibleSpaces(env, identity, admin);
+  }
+  const spaceById = new Map(spaces.map((space) => [space.id, space]));
+  const index = await loadIndex(env);
+  const entries = index.filter((entry) => {
+    const space = spaceById.get(entry.space);
+    if (!space) return false;
+    if (!canRead(entry, space, identity, admin)) return false;
+    if (stashParam && entry.name !== stashParam) return false;
+    if (folderParam && !folderIsWithin(entry.folder ?? "", folderParam)) return false;
+    return true;
+  });
+  if (stashParam && entries.length === 0) {
+    return { ok: false, result: err("not_found", `No readable stache named “${stashParam}”.`) };
+  }
+  return { ok: true, entries };
+}
+
+async function filesForEntry(env: Env, entry: IndexEntry): Promise<IndexFile[]> {
+  if (Array.isArray(entry.files)) return entry.files;
+  const manifest = await loadManifest(env, entry.name);
+  if (!manifest) return [];
+  return manifest.files.map((file) => ({
+    path: file.path,
+    size: file.size,
+    contentType: file.contentType,
+  }));
+}
+
+function ifMatchConflict(manifest: StashManifest, rawIfMatch: unknown): McpToolResult | null {
+  if (rawIfMatch === undefined) return null;
+  if (typeof rawIfMatch !== "string") return err("bad_request", "ifMatch must be a string.");
+  const expected = parseIfMatch(rawIfMatch);
+  if (expected && expected !== manifest.buildId) {
+    return err("conflict", "This stache changed since you read it.", {
+      buildId: manifest.buildId,
+      updatedAt: manifest.builtAt,
+    });
+  }
+  return null;
+}
+
+function fileChangeError(applied: Extract<FileChangeOutcome, { ok: false }>): McpToolResult {
+  return err(applied.error, applied.message, {
+    ...(applied.buildId ? { buildId: applied.buildId } : {}),
+    ...(applied.updatedAt ? { updatedAt: applied.updatedAt } : {}),
+  });
+}
+
+function parseDelimiter(
+  raw: unknown,
+  path: string,
+): { ok: true; delimiter: string } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, delimiter: /\.tsv$/i.test(path) ? "\t" : "," };
+  if (typeof raw !== "string" || raw.length !== 1) {
+    return { ok: false, message: "delimiter must be a single character." };
+  }
+  if (raw === '"' || raw === "\n" || raw === "\r") {
+    return { ok: false, message: "delimiter cannot be a quote or newline." };
+  }
+  return { ok: true, delimiter: raw };
+}
+
+async function readStoredText(
+  env: Env,
+  manifest: StashManifest,
+  meta: { path: string; contentType: string },
+): Promise<{ ok: true; text: string } | { ok: false; result: McpToolResult }> {
+  if (!isTextContentType(meta.contentType, meta.path)) {
+    return {
+      ok: false,
+      result: err(
+        "bad_request",
+        `File “${meta.path}” is binary (${meta.contentType}); this tool only supports text files.`,
+      ),
+    };
+  }
+  const object = await env.STACHE_BUCKET.get(`${manifestBase(manifest)}/${meta.path}`);
+  if (!object) {
+    return { ok: false, result: err("not_found", `File “${meta.path}” is missing from storage.`) };
+  }
+  return { ok: true, text: await object.text() };
+}
+
 export async function readStashTextFile(
   env: Env,
   origin: string,
   manifest: StashManifest,
   requestedPath?: string,
+  options: { offset?: number; limit?: number } = {},
 ): Promise<
   | {
       ok: true;
@@ -521,6 +925,10 @@ export async function readStashTextFile(
       binary: boolean;
       text?: string;
       url: string;
+      totalLines?: number;
+      startLine?: number;
+      endLine?: number;
+      hasMore?: boolean;
     }
   | { ok: false; code: string; message: string }
 > {
@@ -539,29 +947,66 @@ export async function readStashTextFile(
   const meta = manifest.files.find((f) => f.path === chosen);
   if (!meta) return { ok: false, code: "not_found", message: `No file “${chosen}” in this stache.` };
 
-  const encodedPath = chosen.split("/").map(encodeURIComponent).join("/");
-  const url = `${origin}/s/${encodeURIComponent(manifest.name)}/${encodedPath}`;
+  const url = fileUrl(origin, manifest.name, chosen);
   if (!isTextContentType(meta.contentType, chosen)) {
     return { ok: true, path: chosen, contentType: meta.contentType, size: meta.size, binary: true, url };
   }
-  if (meta.size > MAX_READ_TEXT_BYTES) {
+  const sliceMode = options.offset !== undefined || options.limit !== undefined;
+  if (sliceMode) {
+    if (meta.size > MAX_SLICE_SOURCE_BYTES) {
+      return {
+        ok: false,
+        code: "too_large",
+        message: `File “${chosen}” is ${meta.size} bytes (max ${MAX_SLICE_SOURCE_BYTES} for line slicing). Fetch ${url} instead.`,
+      };
+    }
+  } else if (meta.size > MAX_READ_TEXT_BYTES) {
     return {
       ok: false,
       code: "too_large",
-      message: `File “${chosen}” is ${meta.size} bytes (max ${MAX_READ_TEXT_BYTES} for inline read). Fetch ${url} instead.`,
+      message: `File “${chosen}” is ${meta.size} bytes (max ${MAX_READ_TEXT_BYTES} for inline read). Use offset/limit for a slice, or fetch ${url}.`,
     };
   }
   const obj = await env.STACHE_BUCKET.get(`${manifestBase(manifest)}/${chosen}`);
   if (!obj) return { ok: false, code: "not_found", message: `File “${chosen}” is missing from storage.` };
   const text = await obj.text();
+  const lines = splitTextLines(text);
+  if (!sliceMode) {
+    return {
+      ok: true,
+      path: chosen,
+      contentType: meta.contentType,
+      size: meta.size,
+      binary: false,
+      text,
+      url,
+      totalLines: lines.length,
+    };
+  }
+  const offset = options.offset ?? 1;
+  const limit = Math.min(options.limit ?? DEFAULT_READ_LINES, MAX_READ_LINES);
+  const slice = lines.slice(offset - 1, offset - 1 + limit);
+  const sliceText = slice.join("\n");
+  if (new TextEncoder().encode(sliceText).byteLength > MAX_READ_SLICE_BYTES) {
+    return {
+      ok: false,
+      code: "too_large",
+      message: `The requested slice exceeds ${MAX_READ_SLICE_BYTES} bytes; use a smaller limit.`,
+    };
+  }
+  const endLine = slice.length > 0 ? offset + slice.length - 1 : offset - 1;
   return {
     ok: true,
     path: chosen,
     contentType: meta.contentType,
     size: meta.size,
     binary: false,
-    text,
+    text: sliceText,
     url,
+    totalLines: lines.length,
+    startLine: offset,
+    endLine,
+    hasMore: endLine < lines.length,
   };
 }
 
@@ -719,9 +1164,33 @@ export async function callMcpTool(
     case "read_file": {
       const name = asString(rawArgs.name)?.trim();
       if (!name) return err("bad_request", "name is required.");
+      if (rawArgs.path !== undefined && typeof rawArgs.path !== "string") {
+        return err("bad_request", "path must be a string.");
+      }
+      let offset: number | undefined;
+      if (rawArgs.offset !== undefined) {
+        if (
+          typeof rawArgs.offset !== "number" ||
+          !Number.isInteger(rawArgs.offset) ||
+          rawArgs.offset < 1
+        ) {
+          return err("bad_request", "offset must be a positive integer (1-based line number).");
+        }
+        offset = rawArgs.offset;
+      }
+      let limit: number | undefined;
+      if (rawArgs.limit !== undefined) {
+        if (typeof rawArgs.limit !== "number" || !Number.isInteger(rawArgs.limit) || rawArgs.limit < 1) {
+          return err("bad_request", "limit must be a positive integer.");
+        }
+        limit = Math.min(rawArgs.limit, MAX_READ_LINES);
+      }
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
-      const read = await readStashTextFile(env, origin, loaded.manifest, asString(rawArgs.path));
+      const read = await readStashTextFile(env, origin, loaded.manifest, asString(rawArgs.path), {
+        offset,
+        limit,
+      });
       if (!read.ok) return err(read.code, read.message);
       return ok({
         name: loaded.manifest.name,
@@ -732,6 +1201,391 @@ export async function callMcpTool(
         binary: read.binary,
         url: read.url,
         ...(read.text !== undefined ? { content: read.text } : {}),
+        ...(read.totalLines !== undefined ? { totalLines: read.totalLines } : {}),
+        ...(read.startLine !== undefined
+          ? { startLine: read.startLine, endLine: read.endLine, hasMore: read.hasMore }
+          : {}),
+      });
+    }
+
+    case "glob_files": {
+      const rawPattern = rawArgs.pattern;
+      if (rawPattern !== undefined && typeof rawPattern !== "string") {
+        return err("bad_request", "pattern must be a string.");
+      }
+      const pattern = (asString(rawPattern) ?? "**/*").trim();
+      if (!pattern) return err("bad_request", "pattern must not be empty.");
+      const rawLimit = typeof rawArgs.limit === "number" ? rawArgs.limit : 200;
+      const limit = Math.min(Math.max(Math.floor(rawLimit) || 200, 1), 1000);
+      const resolved = await resolveFileTargets(env, identity, admin, rawArgs);
+      if (!resolved.ok) return resolved.result;
+
+      const matches: {
+        space: string;
+        stash: string;
+        title: string;
+        path: string;
+        size: number;
+        contentType: string;
+        url: string;
+      }[] = [];
+      let total = 0;
+      for (const entry of resolved.entries) {
+        const files = [...(await filesForEntry(env, entry))].sort((a, b) =>
+          a.path.localeCompare(b.path),
+        );
+        const generated = markdownOutputPaths(files);
+        for (const file of files) {
+          if (generated.has(file.path)) continue;
+          if (!matchGlob(pattern, file.path)) continue;
+          total += 1;
+          if (matches.length < limit) {
+            matches.push({
+              space: entry.space,
+              stash: entry.name,
+              title: entry.title,
+              path: file.path,
+              size: file.size,
+              contentType: file.contentType,
+              url: fileUrl(origin, entry.name, file.path),
+            });
+          }
+        }
+      }
+      return ok({
+        pattern,
+        matches,
+        count: matches.length,
+        total,
+        truncated: total > matches.length,
+      });
+    }
+
+    case "grep_files": {
+      const rawPattern = asString(rawArgs.pattern);
+      if (!rawPattern) return err("bad_request", "pattern is required.");
+      if (rawPattern.length > 500) {
+        return err("bad_request", "pattern must be at most 500 characters.");
+      }
+      if (rawArgs.include !== undefined && typeof rawArgs.include !== "string") {
+        return err("bad_request", "include must be a glob string.");
+      }
+      const include = asString(rawArgs.include)?.trim() || null;
+      let regex: RegExp;
+      try {
+        const source = rawArgs.literal === true ? escapeRegExp(rawPattern) : rawPattern;
+        regex = new RegExp(source, rawArgs.ignoreCase === true ? "i" : "");
+      } catch (error) {
+        return err(
+          "bad_request",
+          `Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      const rawLimit = typeof rawArgs.limit === "number" ? rawArgs.limit : 100;
+      const limit = Math.min(Math.max(Math.floor(rawLimit) || 100, 1), 500);
+      const resolved = await resolveFileTargets(env, identity, admin, rawArgs);
+      if (!resolved.ok) return resolved.result;
+
+      const entries = [...resolved.entries].sort(
+        (a, b) =>
+          Date.parse(b.builtAt) - Date.parse(a.builtAt) || a.name.localeCompare(b.name),
+      );
+      const candidates: { entry: IndexEntry; file: IndexFile }[] = [];
+      for (const entry of entries) {
+        const files = [...(await filesForEntry(env, entry))].sort((a, b) =>
+          a.path.localeCompare(b.path),
+        );
+        const generated = markdownOutputPaths(files);
+        for (const file of files) {
+          if (generated.has(file.path)) continue;
+          if (!isTextContentType(file.contentType, file.path)) continue;
+          if (include && !matchGlob(include, file.path)) continue;
+          if (file.size > MAX_GREP_FILE_BYTES) continue;
+          candidates.push({ entry, file });
+        }
+      }
+      const filesTruncated = candidates.length > MAX_GREP_FILES;
+      const scanList = candidates.slice(0, MAX_GREP_FILES);
+      const matches: {
+        space: string;
+        stash: string;
+        path: string;
+        line: number;
+        column: number;
+        text: string;
+        url: string;
+      }[] = [];
+      let filesScanned = 0;
+      let matchLimitHit = false;
+
+      outer: for (let start = 0; start < scanList.length; start += GREP_BATCH_SIZE) {
+        const batch = scanList.slice(start, start + GREP_BATCH_SIZE);
+        const loaded = await Promise.all(
+          batch.map(async ({ entry, file }) => {
+            try {
+              const object = await env.STACHE_BUCKET.get(
+                `${fileBase(entry.space, entry.name)}/${file.path}`,
+              );
+              if (!object) return null;
+              return await object.text();
+            } catch {
+              return null;
+            }
+          }),
+        );
+        for (let index = 0; index < batch.length; index += 1) {
+          const text = loaded[index];
+          if (text === null || text === undefined) continue;
+          const candidate = batch[index]!;
+          filesScanned += 1;
+          const lines = text.split(/\r?\n/);
+          for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+            const line = lines[lineIndex]!;
+            const at = line.search(regex);
+            if (at === -1) continue;
+            matches.push({
+              space: candidate.entry.space,
+              stash: candidate.entry.name,
+              path: candidate.file.path,
+              line: lineIndex + 1,
+              column: at + 1,
+              text: truncateGrepLine(line),
+              url: fileUrl(origin, candidate.entry.name, candidate.file.path),
+            });
+            if (matches.length >= limit) {
+              matchLimitHit = true;
+              break outer;
+            }
+          }
+        }
+      }
+
+      const truncated = filesTruncated || matchLimitHit;
+      const hint = filesTruncated
+        ? `Only the ${MAX_GREP_FILES} most recently updated candidate files were scanned; narrow with space, stash, folder or include, or use search_staches.`
+        : matchLimitHit
+          ? `Stopped after ${limit} matches; increase limit or narrow with space, stash, folder or include.`
+          : undefined;
+      return ok({
+        pattern: rawPattern,
+        matches,
+        count: matches.length,
+        filesScanned,
+        candidates: candidates.length,
+        truncated,
+        filesTruncated,
+        matchLimitHit,
+        ...(hint ? { hint } : {}),
+      });
+    }
+
+    case "edit_file": {
+      const name = asString(rawArgs.name)?.trim();
+      const rawPath = asString(rawArgs.path)?.trim();
+      if (!name || !rawPath) return err("bad_request", "name and path are required.");
+      const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
+      if (!path) return err("bad_request", `Invalid file path “${rawPath}”.`);
+      const loaded = await loadWritable(env, name, auth, identity);
+      if ("content" in loaded) return loaded;
+      const { manifest } = loaded;
+      const conflict = ifMatchConflict(manifest, rawArgs.ifMatch);
+      if (conflict) return conflict;
+      const meta = manifest.files.find((file) => file.path === path);
+      if (!meta) {
+        return err("not_found", `No file “${path}” in this stache. Use write_file to create it.`);
+      }
+      if (!isTextContentType(meta.contentType, path)) {
+        return err("bad_request", `File “${path}” is binary (${meta.contentType}); edit_file only supports text files.`);
+      }
+      if (isGeneratedMarkdownPath(manifest.files, path)) {
+        const source = markdownSourceFor(manifest.files, path);
+        return err(
+          "bad_request",
+          `“${path}” is generated from ${source ? `“${source}”` : "markdown"}; edit the markdown source instead.`,
+        );
+      }
+      if (meta.size > MAX_EDIT_FILE_BYTES) {
+        return err(
+          "too_large",
+          `File “${path}” is ${meta.size} bytes (max ${MAX_EDIT_FILE_BYTES} for edit_file).`,
+        );
+      }
+      const stored = await readStoredText(env, manifest, meta);
+      if (!stored.ok) return stored.result;
+      const outcome = applyTextEdits(stored.text, rawArgs);
+      if (!outcome.ok) return err(outcome.code, outcome.message);
+      if (outcome.text.length === 0) {
+        return err(
+          "bad_request",
+          "The edit would leave the file empty; leave at least one character (for example a newline).",
+        );
+      }
+      const bytes = new TextEncoder().encode(outcome.text);
+      if (bytes.byteLength > MAX_EDIT_FILE_BYTES) {
+        return err(
+          "too_large",
+          `The edited file would be ${bytes.byteLength} bytes (max ${MAX_EDIT_FILE_BYTES} for edit_file).`,
+        );
+      }
+      const applied = await applyFileChanges(env, manifest, identity.email, {
+        uploads: [{ path, bytes, contentType: meta.contentType }],
+        ifMatch: manifest.buildId,
+      });
+      if (!applied.ok) return fileChangeError(applied);
+      return ok({
+        name: applied.manifest.name,
+        path,
+        buildId: applied.manifest.buildId,
+        versionId: applied.versionId,
+        replacements: outcome.replacements,
+        size: bytes.byteLength,
+        contentType: applied.manifest.files.find((file) => file.path === path)?.contentType ?? meta.contentType,
+        url: fileUrl(origin, applied.manifest.name, path),
+      });
+    }
+
+    case "write_file": {
+      const name = asString(rawArgs.name)?.trim();
+      const rawPath = asString(rawArgs.path)?.trim();
+      if (!name || !rawPath) return err("bad_request", "name and path are required.");
+      if (typeof rawArgs.content !== "string") {
+        return err("bad_request", "content must be a string.");
+      }
+      if (rawArgs.contentType !== undefined && typeof rawArgs.contentType !== "string") {
+        return err("bad_request", "contentType must be a string.");
+      }
+      const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
+      if (!path) return err("bad_request", `Invalid file path “${rawPath}”.`);
+      const loaded = await loadWritable(env, name, auth, identity);
+      if ("content" in loaded) return loaded;
+      const { manifest } = loaded;
+      const conflict = ifMatchConflict(manifest, rawArgs.ifMatch);
+      if (conflict) return conflict;
+      if (isGeneratedMarkdownPath(manifest.files, path)) {
+        const source = markdownSourceFor(manifest.files, path);
+        return err(
+          "bad_request",
+          `“${path}” is generated from ${source ? `“${source}”` : "markdown"}; edit the markdown source instead.`,
+        );
+      }
+      const bytes = new TextEncoder().encode(rawArgs.content);
+      if (bytes.byteLength === 0) {
+        return err("bad_request", "File content must not be empty.");
+      }
+      const created = !manifest.files.some((file) => file.path === path);
+      const applied = await applyFileChanges(env, manifest, identity.email, {
+        uploads: [{ path, bytes, contentType: asString(rawArgs.contentType) ?? null }],
+        ifMatch: manifest.buildId,
+      });
+      if (!applied.ok) return fileChangeError(applied);
+      const written = applied.manifest.files.find((file) => file.path === path);
+      return ok({
+        name: applied.manifest.name,
+        path,
+        created,
+        buildId: applied.manifest.buildId,
+        versionId: applied.versionId,
+        size: bytes.byteLength,
+        contentType: written?.contentType ?? null,
+        url: fileUrl(origin, applied.manifest.name, path),
+      });
+    }
+
+    case "query_csv": {
+      const name = asString(rawArgs.name)?.trim();
+      const rawPath = asString(rawArgs.path)?.trim();
+      if (!name || !rawPath) return err("bad_request", "name and path are required.");
+      const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
+      if (!path) return err("bad_request", `Invalid file path “${rawPath}”.`);
+      const loaded = await loadReadable(env, name, identity);
+      if ("content" in loaded) return loaded;
+      const { manifest } = loaded;
+      const meta = manifest.files.find((file) => file.path === path);
+      if (!meta) return err("not_found", `No file “${path}” in this stache.`);
+      if (isGeneratedMarkdownPath(manifest.files, path)) {
+        return err("bad_request", `“${path}” is generated from markdown, not a CSV file.`);
+      }
+      if (meta.size > MAX_CSV_BYTES) {
+        return err("too_large", `File “${path}” is ${meta.size} bytes (max ${MAX_CSV_BYTES} for query_csv).`);
+      }
+      const delimiterResult = parseDelimiter(rawArgs.delimiter, path);
+      if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
+      const stored = await readStoredText(env, manifest, meta);
+      if (!stored.ok) return stored.result;
+      const doc = parseCsv(stored.text, delimiterResult.delimiter);
+      const outcome = queryCsv(doc, {
+        offset: rawArgs.offset,
+        limit: rawArgs.limit,
+        columns: rawArgs.columns,
+        filters: rawArgs.filters,
+      });
+      if (!outcome.ok) return err("bad_request", outcome.message);
+      return ok({
+        name: manifest.name,
+        buildId: manifest.buildId,
+        path,
+        delimiter: delimiterResult.delimiter,
+        ...outcome.data,
+      });
+    }
+
+    case "edit_csv": {
+      const name = asString(rawArgs.name)?.trim();
+      const rawPath = asString(rawArgs.path)?.trim();
+      if (!name || !rawPath) return err("bad_request", "name and path are required.");
+      const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
+      if (!path) return err("bad_request", `Invalid file path “${rawPath}”.`);
+      const loaded = await loadWritable(env, name, auth, identity);
+      if ("content" in loaded) return loaded;
+      const { manifest } = loaded;
+      const conflict = ifMatchConflict(manifest, rawArgs.ifMatch);
+      if (conflict) return conflict;
+      const meta = manifest.files.find((file) => file.path === path);
+      if (!meta) return err("not_found", `No file “${path}” in this stache.`);
+      if (isGeneratedMarkdownPath(manifest.files, path)) {
+        return err("bad_request", `“${path}” is generated from markdown, not a CSV file.`);
+      }
+      if (meta.size > MAX_CSV_BYTES) {
+        return err("too_large", `File “${path}” is ${meta.size} bytes (max ${MAX_CSV_BYTES} for edit_csv).`);
+      }
+      const delimiterResult = parseDelimiter(rawArgs.delimiter, path);
+      if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
+      const stored = await readStoredText(env, manifest, meta);
+      if (!stored.ok) return stored.result;
+      const doc = parseCsv(stored.text, delimiterResult.delimiter);
+      const outcome = editCsv(doc, {
+        addColumns: rawArgs.addColumns,
+        updates: rawArgs.updates,
+        deleteRows: rawArgs.deleteRows,
+        upsert: rawArgs.upsert,
+        append: rawArgs.append,
+      });
+      if (!outcome.ok) return err("bad_request", outcome.message);
+      const serialized = serializeCsv(outcome.doc);
+      const bytes = new TextEncoder().encode(serialized);
+      if (bytes.byteLength === 0) return err("bad_request", "The edit would leave the CSV empty.");
+      if (bytes.byteLength > MAX_CSV_BYTES) {
+        return err(
+          "too_large",
+          `The edited CSV would be ${bytes.byteLength} bytes (max ${MAX_CSV_BYTES} for edit_csv).`,
+        );
+      }
+      const applied = await applyFileChanges(env, manifest, identity.email, {
+        uploads: [{ path, bytes, contentType: meta.contentType }],
+        ifMatch: manifest.buildId,
+      });
+      if (!applied.ok) return fileChangeError(applied);
+      return ok({
+        name: applied.manifest.name,
+        path,
+        buildId: applied.manifest.buildId,
+        versionId: applied.versionId,
+        delimiter: delimiterResult.delimiter,
+        columns: outcome.header,
+        rowCount: outcome.doc.rows.length - 1,
+        changes: outcome.counts,
+        size: bytes.byteLength,
+        url: fileUrl(origin, applied.manifest.name, path),
       });
     }
 

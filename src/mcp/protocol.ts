@@ -26,7 +26,8 @@ const SERVER_INFO = {
 const SERVER_INSTRUCTIONS = [
   "stache publishes markdown docs, single-file HTML artifacts, PDFs and small stateful apps at permanent /s/<slug>/ URLs.",
   "Every stache belongs to one space ('me' is your Personal space; team spaces are shared). Call list_spaces or list_staches first to check existing spaces and folders before publishing.",
-  "Use publish_stache for one-shot creation + upload, update_stache (with ifMatch: buildId) for safe edits, and get_state/patch_state for interactive app state.",
+  "For existing staches use coding-agent-style file tools: glob_files and grep_files to find files, read_file (with offset/limit) to read, edit_file (exact oldString/newString) and write_file to change text files, and query_csv/edit_csv for CSV tables. Pass ifMatch: buildId when you need conflict detection.",
+  "Use publish_stache for one-shot creation + upload, update_stache for bulk file/metadata changes, and get_state/patch_state for interactive app state.",
 ].join(" ");
 
 interface JsonRpcRequest {

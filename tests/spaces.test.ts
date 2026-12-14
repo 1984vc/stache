@@ -145,5 +145,20 @@ describe("manifest and index space fields", () => {
   it("puts payload under the space prefix and keeps the flat catalog", () => {
     expect(manifestBase(manifest())).toBe("spaces/1984/stashes/notes-a3f9/files");
     expect(indexEntryFor(manifest()).space).toBe("1984");
+    const entry = indexEntryFor(
+      manifest({
+        files: [
+          {
+            path: "notes.md",
+            size: 12,
+            sha256: "abc",
+            contentType: "text/markdown; charset=utf-8",
+          },
+        ],
+      }),
+    );
+    expect(entry.files).toEqual([
+      { path: "notes.md", size: 12, contentType: "text/markdown; charset=utf-8" },
+    ]);
   });
 });

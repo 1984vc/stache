@@ -124,6 +124,13 @@ export interface StashManifest {
   provenance?: StashProvenance;
 }
 
+/** Compact file metadata cached on the listing entry for fast glob/grep. */
+export interface IndexFile {
+  path: string;
+  size: number;
+  contentType: string;
+}
+
 export interface IndexEntry {
   name: string;
   /** The space this stache belongs to; listings are filtered by it. */
@@ -137,6 +144,12 @@ export interface IndexEntry {
   access: CompiledAccess;
   buildId: string;
   builtAt: string;
+  /**
+   * File paths and sizes derived from the manifest. Optional so listings
+   * cached before this field existed still load; readers fall back to the
+   * manifest when it is absent.
+   */
+  files?: IndexFile[];
 }
 
 export interface StateDocument {
