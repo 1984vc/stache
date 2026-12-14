@@ -51,7 +51,15 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `POST` | `/activate` | session + CSRF | Approve |
 | `GET` | `/settings/tokens` | session | Token management page |
 | `POST` | `/settings/tokens` | session + CSRF | Create a token |
-| `POST` | `/settings/tokens/:id/revoke` | session + CSRF | Revoke |
+| `POST` | `/settings/tokens/:id/revoke` | session + CSRF | Revoke a personal token |
+| `POST` | `/settings/tokens/oauth/:id/revoke` | session + CSRF | Revoke a connected MCP OAuth client |
+| `GET` | `/.well-known/oauth-protected-resource/mcp` | none | RFC 9728 Protected Resource Metadata for `/mcp` (also at `/.well-known/oauth-protected-resource`) |
+| `GET` | `/.well-known/oauth-authorization-server` | none | RFC 8414 OAuth 2.1 Authorization Server Metadata |
+| `POST` | `/oauth/register` | none | RFC 7591 Dynamic Client Registration for MCP clients |
+| `GET`, `POST` | `/oauth/authorize` | session | OAuth 2.1 + PKCE (`S256`) consent page |
+| `POST` | `/oauth/token` | client | Exchange `authorization_code` or rotate `refresh_token` |
+| `POST` | `/oauth/revoke` | client | RFC 7009 token and grant revocation |
+| `POST` | `/mcp` | bearer | Stateless Streamable HTTP MCP server (JSON-RPC 2.0) |
 | `GET` | `/` | none | Signed-in: space switcher and stache index. Anonymous: a sign-in page (markdown for `Accept: text/markdown`) |
 | `GET` | `/s/:name/` | view | Entry page in the shell |
 | `GET` | `/s/:name/*` | view | Any file in the stache |
@@ -435,6 +443,30 @@ anonymous browser are not redirected to a login page.
   open in a new tab.
 - In the shell, `/s/:name/?raw=1` serves the file directly (bypassing the frame)
   to signed-in viewers with access.
+
+## Remote MCP (`/mcp`)
+
+`POST /mcp` is a stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0) served
+directly by the Worker on the shell origin.
+
+- **Auth:** `Authorization: Bearer …` only (never browser cookies). Accepts
+  OAuth 2.1 `stache_mcp_…` tokens bound to `<origin>/mcp`, personal `stache_…`
+  tokens, or broker JWTs in broker mode. Unauthenticated `POST`/`GET /mcp`
+  returns `401` with `WWW-Authenticate: Bearer realm="stache",
+  resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
+- **OAuth 2.1:** Supports RFC 9728 / RFC 8414 discovery, RFC 7591 Dynamic Client
+  Registration, Authorization Code + PKCE (`S256`), 1-hour access tokens, and
+  30-day rotating single-use refresh tokens (replay revokes the grant family).
+  Connected clients can be revoked at `/settings/tokens` or via `POST /oauth/revoke`.
+- **Scopes:** `stache:read` and `stache:write`. Scopes only narrow an account's
+  live permissions (`canRead`, `canWrite`, `canWriteState`, `isAdmin`).
+- **Tools:** `list_spaces`, `list_staches`, `get_stache`, `read_file`,
+  `search_staches`, `publish_stache` (one-shot create + multi-file upload with
+  optional `provenance: { agent, sourceUrl }`), `update_stache` (metadata +
+  files + `ifMatch`), `delete_stache`, `get_state`, `patch_state`,
+  `list_comments`, `add_comment`, `resolve_comment`, `list_versions`,
+  `restore_version`.
+- **Resources:** `stache://guide` and `stache://{name}/{path}`.
 
 ## Live editing (WebSocket)
 

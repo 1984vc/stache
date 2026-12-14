@@ -154,6 +154,7 @@ export function handleStashMeta(
       writable: canWriteState(manifest.state, space, identity),
     },
     canWrite: canWrite(space, identity, admin),
+    ...(manifest.provenance ? { provenance: manifest.provenance } : {}),
     url: `/s/${manifest.name}/`,
   });
 }

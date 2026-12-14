@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import type { Identity } from "../../shared/types";
+import { constantTimeEqual, pkceChallengeS256 } from "../auth/oauth-core";
 
 interface TokenRow {
   id: string;
@@ -13,6 +14,77 @@ interface TokenRow {
   last_used_at: number | null;
   revoked_at: number | null;
   expires_at: number | null;
+  scope: string | null;
+  audience: string | null;
+  grant_id: string | null;
+  [key: string]: SqlStorageValue;
+}
+
+interface OAuthClientRow {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string;
+  token_endpoint_auth_method: string;
+  client_secret_hash: string | null;
+  created_at: number;
+  last_used_at: number | null;
+  [key: string]: SqlStorageValue;
+}
+
+interface OAuthRequestRow {
+  id: string;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  state: string | null;
+  scope: string;
+  resource: string;
+  created_at: number;
+  expires_at: number;
+  [key: string]: SqlStorageValue;
+}
+
+interface OAuthCodeRow {
+  code_hash: string;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  resource: string;
+  scope: string;
+  email: string;
+  sub: string;
+  roles: string;
+  created_at: number;
+  expires_at: number;
+  consumed_at: number | null;
+  grant_id: string | null;
+  [key: string]: SqlStorageValue;
+}
+
+interface OAuthGrantRow {
+  id: string;
+  client_id: string;
+  client_name: string;
+  email: string;
+  sub: string;
+  roles: string;
+  scope: string;
+  resource: string;
+  created_at: number;
+  last_used_at: number | null;
+  expires_at: number;
+  revoked_at: number | null;
+  [key: string]: SqlStorageValue;
+}
+
+interface OAuthRefreshRow {
+  token_hash: string;
+  grant_id: string;
+  client_id: string;
+  created_at: number;
+  expires_at: number;
+  rotated_at: number | null;
+  revoked_at: number | null;
   [key: string]: SqlStorageValue;
 }
 
@@ -49,6 +121,12 @@ export interface TokenIdentity {
   email: string;
   sub: string;
   roles: Record<string, boolean>;
+  /** Space-separated OAuth scopes, or null for unrestricted personal tokens. */
+  scope?: string | null;
+  /** RFC 8707 audience URL for OAuth tokens (e.g. `<origin>/mcp`), or null. */
+  audience?: string | null;
+  /** OAuth grant id when minted by OAuth 2.1, or null. */
+  grantId?: string | null;
 }
 
 export interface TokenSummary {
@@ -61,6 +139,52 @@ export interface TokenSummary {
   expiresAt: string | null;
   revokedAt: string | null;
 }
+
+export interface OAuthClientRecord {
+  clientId: string;
+  clientName: string;
+  redirectUris: string[];
+  tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
+  createdAt: string;
+}
+
+export interface OAuthPendingRequest {
+  id: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string | null;
+  scope: string;
+  resource: string;
+  expiresAt: string;
+}
+
+export interface OAuthGrantSummary {
+  id: string;
+  clientId: string;
+  clientName: string;
+  email: string;
+  scope: string;
+  resource: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export type OAuthTokenExchangeResult =
+  | {
+      ok: true;
+      accessToken: string;
+      refreshToken: string;
+      expiresIn: number;
+      scope: string;
+    }
+  | {
+      ok: false;
+      error: "invalid_grant" | "invalid_client" | "invalid_request";
+      description: string;
+    };
 
 export interface DeviceInfo {
   userCode: string;
@@ -81,6 +205,12 @@ export type DevicePoll =
 
 /** Device codes live for ten minutes; the token they mint lives longer. */
 export const DEVICE_CODE_TTL_SECONDS = 600;
+export const OAUTH_ACCESS_TTL_SECONDS = 60 * 60;
+export const OAUTH_REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
+export const OAUTH_CODE_TTL_SECONDS = 120;
+export const OAUTH_REQUEST_TTL_SECONDS = 600;
+const MAX_OAUTH_CLIENTS = 500;
+const STALE_OAUTH_CLIENT_MS = 30 * 24 * 60 * 60 * 1000;
 
 const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -97,6 +227,43 @@ function toSummary(row: TokenRow): TokenSummary {
   };
 }
 
+function toGrantSummary(row: OAuthGrantRow): OAuthGrantSummary {
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    clientName: row.client_name,
+    email: row.email,
+    scope: row.scope,
+    resource: row.resource,
+    createdAt: new Date(row.created_at).toISOString(),
+    lastUsedAt: row.last_used_at ? new Date(row.last_used_at).toISOString() : null,
+    expiresAt: new Date(row.expires_at).toISOString(),
+    revokedAt: row.revoked_at ? new Date(row.revoked_at).toISOString() : null,
+  };
+}
+
+function toClientRecord(row: OAuthClientRow): OAuthClientRecord {
+  let redirectUris: string[] = [];
+  try {
+    const parsed = JSON.parse(row.redirect_uris) as unknown;
+    if (Array.isArray(parsed)) redirectUris = parsed.filter((v): v is string => typeof v === "string");
+  } catch {
+    redirectUris = [];
+  }
+  const method =
+    row.token_endpoint_auth_method === "client_secret_post" ||
+    row.token_endpoint_auth_method === "client_secret_basic"
+      ? row.token_endpoint_auth_method
+      : "none";
+  return {
+    clientId: row.client_id,
+    clientName: row.client_name,
+    redirectUris,
+    tokenEndpointAuthMethod: method,
+    createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
 function base64url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -110,6 +277,14 @@ async function sha256Hex(value: string): Promise<string> {
 
 export function newToken(): string {
   return `stache_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+}
+
+export function newMcpAccessToken(): string {
+  return `stache_mcp_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+}
+
+export function newOAuthRefreshToken(): string {
+  return `stache_rt_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
 }
 
 export function newUserCode(): string {
@@ -149,7 +324,7 @@ export class TokenStore extends DurableObject<Env> {
       `);
       sql.exec("CREATE INDEX IF NOT EXISTS tokens_email ON tokens(email);");
 
-      // Older databases predate token expiry.
+      // Older databases predate token expiry and OAuth scope/audience columns.
       const columns = sql
         .exec<{ name: string }>("PRAGMA table_info(tokens)")
         .toArray()
@@ -157,6 +332,16 @@ export class TokenStore extends DurableObject<Env> {
       if (!columns.includes("expires_at")) {
         sql.exec("ALTER TABLE tokens ADD COLUMN expires_at INTEGER");
       }
+      if (!columns.includes("scope")) {
+        sql.exec("ALTER TABLE tokens ADD COLUMN scope TEXT");
+      }
+      if (!columns.includes("audience")) {
+        sql.exec("ALTER TABLE tokens ADD COLUMN audience TEXT");
+      }
+      if (!columns.includes("grant_id")) {
+        sql.exec("ALTER TABLE tokens ADD COLUMN grant_id TEXT");
+      }
+      sql.exec("CREATE INDEX IF NOT EXISTS tokens_grant_id ON tokens(grant_id);");
 
       sql.exec(`
         CREATE TABLE IF NOT EXISTS devices (
@@ -199,6 +384,79 @@ export class TokenStore extends DurableObject<Env> {
         );
       `);
       sql.exec("CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires_at);");
+
+      // OAuth 2.1 tables for remote MCP clients (DCR, PKCE auth codes, rotating refresh tokens).
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_clients (
+          client_id TEXT PRIMARY KEY,
+          client_name TEXT NOT NULL,
+          redirect_uris TEXT NOT NULL,
+          token_endpoint_auth_method TEXT NOT NULL,
+          client_secret_hash TEXT,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER
+        );
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_requests (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL,
+          code_challenge TEXT NOT NULL,
+          state TEXT,
+          scope TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+      `);
+      sql.exec("CREATE INDEX IF NOT EXISTS oauth_requests_expiry ON oauth_requests(expires_at);");
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_codes (
+          code_hash TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL,
+          code_challenge TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          email TEXT NOT NULL,
+          sub TEXT NOT NULL,
+          roles TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed_at INTEGER,
+          grant_id TEXT
+        );
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_grants (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          client_name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          sub TEXT NOT NULL,
+          roles TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER,
+          expires_at INTEGER NOT NULL,
+          revoked_at INTEGER
+        );
+      `);
+      sql.exec("CREATE INDEX IF NOT EXISTS oauth_grants_email ON oauth_grants(email);");
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+          token_hash TEXT PRIMARY KEY,
+          grant_id TEXT NOT NULL,
+          client_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          rotated_at INTEGER,
+          revoked_at INTEGER
+        );
+      `);
+      sql.exec("CREATE INDEX IF NOT EXISTS oauth_refresh_grant ON oauth_refresh_tokens(grant_id);");
     });
   }
 
@@ -287,10 +545,14 @@ export class TokenStore extends DurableObject<Env> {
     sub: string;
     roles: Record<string, boolean>;
     expiresAt?: number | null;
+    scope?: string | null;
+    audience?: string | null;
+    grantId?: string | null;
   }): TokenSummary {
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      "INSERT INTO tokens (id, name, prefix, email, sub, roles, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO tokens (id, name, prefix, email, sub, roles, created_at, expires_at, scope, audience, grant_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.id,
       input.name,
       input.prefix,
@@ -299,6 +561,9 @@ export class TokenStore extends DurableObject<Env> {
       JSON.stringify(input.roles ?? {}),
       now,
       input.expiresAt ?? null,
+      input.scope ?? null,
+      input.audience ?? null,
+      input.grantId ?? null,
     );
     const row = this.ctx.storage.sql
       .exec<TokenRow>("SELECT * FROM tokens WHERE id = ?", input.id)
@@ -316,6 +581,16 @@ export class TokenStore extends DurableObject<Env> {
     const now = Date.now();
     if (row.expires_at && row.expires_at <= now) return null;
 
+    if (row.grant_id) {
+      const grant = this.ctx.storage.sql
+        .exec<OAuthGrantRow>("SELECT * FROM oauth_grants WHERE id = ?", row.grant_id)
+        .toArray()[0];
+      if (!grant || grant.revoked_at || grant.expires_at <= now) return null;
+      if (!grant.last_used_at || now - grant.last_used_at > 5 * 60 * 1000) {
+        this.ctx.storage.sql.exec("UPDATE oauth_grants SET last_used_at = ? WHERE id = ?", now, row.grant_id);
+      }
+    }
+
     if (!row.last_used_at || now - row.last_used_at > 5 * 60 * 1000) {
       this.ctx.storage.sql.exec("UPDATE tokens SET last_used_at = ? WHERE id = ?", now, id);
     }
@@ -326,12 +601,22 @@ export class TokenStore extends DurableObject<Env> {
     } catch {
       roles = {};
     }
-    return { email: row.email, sub: row.sub, roles };
+    return {
+      email: row.email,
+      sub: row.sub,
+      roles,
+      scope: row.scope ?? null,
+      audience: row.audience ?? null,
+      grantId: row.grant_id ?? null,
+    };
   }
 
   list(email: string): TokenSummary[] {
     return this.ctx.storage.sql
-      .exec<TokenRow>("SELECT * FROM tokens WHERE email = ? ORDER BY created_at DESC LIMIT 100", email)
+      .exec<TokenRow>(
+        "SELECT * FROM tokens WHERE email = ? AND grant_id IS NULL ORDER BY created_at DESC LIMIT 100",
+        email,
+      )
       .toArray()
       .map(toSummary);
   }
@@ -469,5 +754,493 @@ export class TokenStore extends DurableObject<Env> {
       name: row.name,
       expiresAt: new Date(row.token_expires_at ?? Date.now()).toISOString(),
     };
+  }
+
+  // ---- OAuth 2.1 (MCP clients) ----------------------------------------------
+
+  private revokeGrantFamily(grantId: string, now: number): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      "UPDATE oauth_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+      now,
+      grantId,
+    );
+    sql.exec(
+      "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE grant_id = ?",
+      now,
+      grantId,
+    );
+    sql.exec(
+      "UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE grant_id = ?",
+      now,
+      grantId,
+    );
+  }
+
+  private async verifyClientAuth(
+    client: OAuthClientRow,
+    clientSecret: string | null | undefined,
+  ): Promise<boolean> {
+    if (client.token_endpoint_auth_method === "none") return true;
+    if (!client.client_secret_hash || !clientSecret) return false;
+    const providedHash = await sha256Hex(clientSecret);
+    return constantTimeEqual(client.client_secret_hash, providedHash);
+  }
+
+  async registerOAuthClient(input: {
+    clientName: string;
+    redirectUris: string[];
+    tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
+  }): Promise<{ client: OAuthClientRecord; clientSecret?: string }> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+
+    // Evict stale clients with no active grants so unauthenticated DCR cannot grow unboundedly.
+    sql.exec(
+      `DELETE FROM oauth_clients
+        WHERE COALESCE(last_used_at, created_at) < ?
+          AND client_id NOT IN (
+            SELECT DISTINCT client_id FROM oauth_grants WHERE revoked_at IS NULL AND expires_at > ?
+          )`,
+      now - STALE_OAUTH_CLIENT_MS,
+      now,
+    );
+    const countRow = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM oauth_clients").toArray()[0];
+    if ((countRow?.n ?? 0) >= MAX_OAUTH_CLIENTS) {
+      sql.exec(
+        `DELETE FROM oauth_clients
+          WHERE client_id IN (
+            SELECT client_id FROM oauth_clients
+             WHERE client_id NOT IN (
+               SELECT DISTINCT client_id FROM oauth_grants WHERE revoked_at IS NULL AND expires_at > ?
+             )
+             ORDER BY COALESCE(last_used_at, created_at) ASC
+             LIMIT ?
+          )`,
+        now,
+        Math.max(1, (countRow?.n ?? 0) - MAX_OAUTH_CLIENTS + 1),
+      );
+    }
+
+    const clientId = `stache_client_${base64url(crypto.getRandomValues(new Uint8Array(18)))}`;
+    let clientSecret: string | undefined;
+    let secretHash: string | null = null;
+    if (input.tokenEndpointAuthMethod !== "none") {
+      clientSecret = `stache_cs_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+      secretHash = await sha256Hex(clientSecret);
+    }
+
+    sql.exec(
+      `INSERT INTO oauth_clients
+         (client_id, client_name, redirect_uris, token_endpoint_auth_method, client_secret_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      clientId,
+      input.clientName.slice(0, 120) || "MCP client",
+      JSON.stringify(input.redirectUris),
+      input.tokenEndpointAuthMethod,
+      secretHash,
+      now,
+    );
+
+    const row = sql
+      .exec<OAuthClientRow>("SELECT * FROM oauth_clients WHERE client_id = ?", clientId)
+      .toArray()[0];
+    if (!row) throw new Error("oauth client insert failed");
+    return clientSecret ? { client: toClientRecord(row), clientSecret } : { client: toClientRecord(row) };
+  }
+
+  getOAuthClient(clientId: string): OAuthClientRecord | null {
+    if (!clientId) return null;
+    const row = this.ctx.storage.sql
+      .exec<OAuthClientRow>("SELECT * FROM oauth_clients WHERE client_id = ?", clientId)
+      .toArray()[0];
+    return row ? toClientRecord(row) : null;
+  }
+
+  createOAuthRequest(input: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    state: string | null;
+    scope: string;
+    resource: string;
+  }): OAuthPendingRequest {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM oauth_requests WHERE expires_at <= ?", now);
+
+    const id = base64url(crypto.getRandomValues(new Uint8Array(24)));
+    const expiresAt = now + OAUTH_REQUEST_TTL_SECONDS * 1000;
+    sql.exec(
+      `INSERT INTO oauth_requests
+         (id, client_id, redirect_uri, code_challenge, state, scope, resource, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.clientId,
+      input.redirectUri,
+      input.codeChallenge,
+      input.state,
+      input.scope,
+      input.resource,
+      now,
+      expiresAt,
+    );
+    return {
+      id,
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      state: input.state,
+      scope: input.scope,
+      resource: input.resource,
+      expiresAt: new Date(expiresAt).toISOString(),
+    };
+  }
+
+  getOAuthRequest(id: string): OAuthPendingRequest | null {
+    if (!id) return null;
+    const row = this.ctx.storage.sql
+      .exec<OAuthRequestRow>("SELECT * FROM oauth_requests WHERE id = ?", id)
+      .toArray()[0];
+    if (!row) return null;
+    if (row.expires_at <= Date.now()) {
+      this.ctx.storage.sql.exec("DELETE FROM oauth_requests WHERE id = ?", id);
+      return null;
+    }
+    return {
+      id: row.id,
+      clientId: row.client_id,
+      redirectUri: row.redirect_uri,
+      codeChallenge: row.code_challenge,
+      state: row.state,
+      scope: row.scope,
+      resource: row.resource,
+      expiresAt: new Date(row.expires_at).toISOString(),
+    };
+  }
+
+  consumeOAuthRequest(id: string): OAuthPendingRequest | null {
+    const pending = this.getOAuthRequest(id);
+    if (!pending) return null;
+    this.ctx.storage.sql.exec("DELETE FROM oauth_requests WHERE id = ?", id);
+    return pending;
+  }
+
+  async createOAuthCode(input: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    resource: string;
+    scope: string;
+    email: string;
+    sub: string;
+    roles: Record<string, boolean>;
+  }): Promise<string> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM oauth_codes WHERE expires_at < ?", now - 60 * 60 * 1000);
+
+    const code = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const codeHash = await sha256Hex(code);
+    sql.exec(
+      `INSERT INTO oauth_codes
+         (code_hash, client_id, redirect_uri, code_challenge, resource, scope, email, sub, roles, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      codeHash,
+      input.clientId,
+      input.redirectUri,
+      input.codeChallenge,
+      input.resource,
+      input.scope,
+      input.email,
+      input.sub,
+      JSON.stringify(input.roles ?? {}),
+      now,
+      now + OAUTH_CODE_TTL_SECONDS * 1000,
+    );
+    return code;
+  }
+
+  async exchangeOAuthCode(input: {
+    code: string;
+    clientId: string;
+    clientSecret?: string | null;
+    redirectUri: string;
+    codeVerifier: string;
+    resource?: string | null;
+  }): Promise<OAuthTokenExchangeResult> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+
+    const client = sql
+      .exec<OAuthClientRow>("SELECT * FROM oauth_clients WHERE client_id = ?", input.clientId)
+      .toArray()[0];
+    if (!client) {
+      return { ok: false, error: "invalid_client", description: "Unknown client_id." };
+    }
+    if (!(await this.verifyClientAuth(client, input.clientSecret))) {
+      return { ok: false, error: "invalid_client", description: "Client authentication failed." };
+    }
+
+    const codeHash = await sha256Hex(input.code);
+    const row = sql
+      .exec<OAuthCodeRow>("SELECT * FROM oauth_codes WHERE code_hash = ?", codeHash)
+      .toArray()[0];
+    if (!row) {
+      return { ok: false, error: "invalid_grant", description: "Authorization code is invalid." };
+    }
+    if (row.consumed_at) {
+      // RFC 6749 §4.1.2: replay of a spent authorization code revokes its grant.
+      if (row.grant_id) this.revokeGrantFamily(row.grant_id, now);
+      return { ok: false, error: "invalid_grant", description: "Authorization code was already used." };
+    }
+    if (row.expires_at <= now) {
+      return { ok: false, error: "invalid_grant", description: "Authorization code expired." };
+    }
+    if (row.client_id !== input.clientId) {
+      return { ok: false, error: "invalid_grant", description: "client_id does not match the code." };
+    }
+    if (row.redirect_uri !== input.redirectUri) {
+      return { ok: false, error: "invalid_grant", description: "redirect_uri does not match the code." };
+    }
+    if (input.resource && input.resource !== row.resource) {
+      return { ok: false, error: "invalid_grant", description: "resource does not match the code." };
+    }
+
+    const derivedChallenge = await pkceChallengeS256(input.codeVerifier);
+    if (!constantTimeEqual(derivedChallenge, row.code_challenge)) {
+      return { ok: false, error: "invalid_grant", description: "PKCE code_verifier did not match." };
+    }
+
+    const grantId = base64url(crypto.getRandomValues(new Uint8Array(18)));
+    const accessToken = newMcpAccessToken();
+    const accessId = await sha256Hex(accessToken);
+    const refreshToken = newOAuthRefreshToken();
+    const refreshHash = await sha256Hex(refreshToken);
+
+    const accessExpiresAt = now + OAUTH_ACCESS_TTL_SECONDS * 1000;
+    const refreshExpiresAt = now + OAUTH_REFRESH_TTL_SECONDS * 1000;
+
+    sql.exec(
+      "UPDATE oauth_codes SET consumed_at = ?, grant_id = ? WHERE code_hash = ?",
+      now,
+      grantId,
+      codeHash,
+    );
+    sql.exec("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?", now, client.client_id);
+
+    sql.exec(
+      `INSERT INTO oauth_grants
+         (id, client_id, client_name, email, sub, roles, scope, resource, created_at, last_used_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      grantId,
+      client.client_id,
+      client.client_name,
+      row.email,
+      row.sub,
+      row.roles,
+      row.scope,
+      row.resource,
+      now,
+      now,
+      refreshExpiresAt,
+    );
+
+    let roles: Record<string, boolean> = {};
+    try {
+      roles = JSON.parse(row.roles) as Record<string, boolean>;
+    } catch {
+      roles = {};
+    }
+
+    this.create({
+      id: accessId,
+      name: `MCP: ${client.client_name}`.slice(0, 80),
+      prefix: accessToken.slice(0, 17),
+      email: row.email,
+      sub: row.sub,
+      roles,
+      expiresAt: accessExpiresAt,
+      scope: row.scope,
+      audience: row.resource,
+      grantId,
+    });
+
+    sql.exec(
+      `INSERT INTO oauth_refresh_tokens
+         (token_hash, grant_id, client_id, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      refreshHash,
+      grantId,
+      client.client_id,
+      now,
+      refreshExpiresAt,
+    );
+
+    return {
+      ok: true,
+      accessToken,
+      refreshToken,
+      expiresIn: OAUTH_ACCESS_TTL_SECONDS,
+      scope: row.scope,
+    };
+  }
+
+  async refreshOAuthToken(input: {
+    refreshToken: string;
+    clientId: string;
+    clientSecret?: string | null;
+    resource?: string | null;
+  }): Promise<OAuthTokenExchangeResult> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+
+    const client = sql
+      .exec<OAuthClientRow>("SELECT * FROM oauth_clients WHERE client_id = ?", input.clientId)
+      .toArray()[0];
+    if (!client) {
+      return { ok: false, error: "invalid_client", description: "Unknown client_id." };
+    }
+    if (!(await this.verifyClientAuth(client, input.clientSecret))) {
+      return { ok: false, error: "invalid_client", description: "Client authentication failed." };
+    }
+
+    const tokenHash = await sha256Hex(input.refreshToken);
+    const refreshRow = sql
+      .exec<OAuthRefreshRow>("SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?", tokenHash)
+      .toArray()[0];
+    if (!refreshRow) {
+      return { ok: false, error: "invalid_grant", description: "Refresh token is invalid." };
+    }
+    if (refreshRow.client_id !== input.clientId) {
+      return { ok: false, error: "invalid_grant", description: "client_id does not match the token." };
+    }
+    if (refreshRow.rotated_at) {
+      // OAuth 2.1 refresh token reuse detection: revoke the whole grant family.
+      this.revokeGrantFamily(refreshRow.grant_id, now);
+      return { ok: false, error: "invalid_grant", description: "Refresh token was already rotated." };
+    }
+    if (refreshRow.revoked_at || refreshRow.expires_at <= now) {
+      return { ok: false, error: "invalid_grant", description: "Refresh token expired or revoked." };
+    }
+
+    const grant = sql
+      .exec<OAuthGrantRow>("SELECT * FROM oauth_grants WHERE id = ?", refreshRow.grant_id)
+      .toArray()[0];
+    if (!grant || grant.revoked_at || grant.expires_at <= now) {
+      return { ok: false, error: "invalid_grant", description: "Grant expired or revoked." };
+    }
+    if (input.resource && input.resource !== grant.resource) {
+      return { ok: false, error: "invalid_grant", description: "resource does not match the grant." };
+    }
+
+    const nextAccess = newMcpAccessToken();
+    const nextAccessId = await sha256Hex(nextAccess);
+    const nextRefresh = newOAuthRefreshToken();
+    const nextRefreshHash = await sha256Hex(nextRefresh);
+    const accessExpiresAt = now + OAUTH_ACCESS_TTL_SECONDS * 1000;
+    const refreshExpiresAt = now + OAUTH_REFRESH_TTL_SECONDS * 1000;
+
+    sql.exec("UPDATE oauth_refresh_tokens SET rotated_at = ? WHERE token_hash = ?", now, tokenHash);
+    sql.exec(
+      "UPDATE oauth_grants SET last_used_at = ?, expires_at = ? WHERE id = ?",
+      now,
+      refreshExpiresAt,
+      grant.id,
+    );
+    sql.exec("UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?", now, client.client_id);
+
+    let roles: Record<string, boolean> = {};
+    try {
+      roles = JSON.parse(grant.roles) as Record<string, boolean>;
+    } catch {
+      roles = {};
+    }
+
+    this.create({
+      id: nextAccessId,
+      name: `MCP: ${grant.client_name}`.slice(0, 80),
+      prefix: nextAccess.slice(0, 17),
+      email: grant.email,
+      sub: grant.sub,
+      roles,
+      expiresAt: accessExpiresAt,
+      scope: grant.scope,
+      audience: grant.resource,
+      grantId: grant.id,
+    });
+
+    sql.exec(
+      `INSERT INTO oauth_refresh_tokens
+         (token_hash, grant_id, client_id, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      nextRefreshHash,
+      grant.id,
+      client.client_id,
+      now,
+      refreshExpiresAt,
+    );
+
+    return {
+      ok: true,
+      accessToken: nextAccess,
+      refreshToken: nextRefresh,
+      expiresIn: OAUTH_ACCESS_TTL_SECONDS,
+      scope: grant.scope,
+    };
+  }
+
+  async revokeOAuthToken(input: { token: string; clientId?: string | null }): Promise<boolean> {
+    if (!input.token) return false;
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    const hash = await sha256Hex(input.token);
+
+    const refreshRow = sql
+      .exec<OAuthRefreshRow>("SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?", hash)
+      .toArray()[0];
+    if (refreshRow) {
+      if (input.clientId && refreshRow.client_id !== input.clientId) return false;
+      this.revokeGrantFamily(refreshRow.grant_id, now);
+      return true;
+    }
+
+    const tokenRow = sql
+      .exec<TokenRow>("SELECT * FROM tokens WHERE id = ?", hash)
+      .toArray()[0];
+    if (tokenRow) {
+      if (tokenRow.grant_id) {
+        if (input.clientId) {
+          const grant = sql
+            .exec<OAuthGrantRow>("SELECT * FROM oauth_grants WHERE id = ?", tokenRow.grant_id)
+            .toArray()[0];
+          if (grant && grant.client_id !== input.clientId) return false;
+        }
+        this.revokeGrantFamily(tokenRow.grant_id, now);
+        return true;
+      }
+      sql.exec("UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?", now, hash);
+      return true;
+    }
+    return false;
+  }
+
+  listOAuthGrants(email: string): OAuthGrantSummary[] {
+    return this.ctx.storage.sql
+      .exec<OAuthGrantRow>(
+        "SELECT * FROM oauth_grants WHERE email = ? ORDER BY created_at DESC LIMIT 100",
+        email,
+      )
+      .toArray()
+      .map(toGrantSummary);
+  }
+
+  revokeOAuthGrant(grantId: string, email: string): boolean {
+    const row = this.ctx.storage.sql
+      .exec<OAuthGrantRow>("SELECT * FROM oauth_grants WHERE id = ? AND email = ?", grantId, email)
+      .toArray()[0];
+    if (!row) return false;
+    this.revokeGrantFamily(grantId, Date.now());
+    return true;
   }
 }
