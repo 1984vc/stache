@@ -254,6 +254,21 @@ export async function applyFileChanges(
       updatedAt: manifest.builtAt,
     };
   }
+  const expectedBuildId = ifMatch;
+  if (ifMatch) {
+    // Re-read latest.json from R2 so a read-modify-write against a manifest
+    // that changed since it was loaded cannot silently overwrite it.
+    const fresh = await loadManifest(env, manifest.name, { fresh: true });
+    if (!fresh || fresh.buildId !== ifMatch) {
+      return {
+        ok: false,
+        status: 409,
+        error: "conflict",
+        message: "This stache changed since you read it.",
+        ...(fresh ? { buildId: fresh.buildId, updatedAt: fresh.builtAt } : {}),
+      };
+    }
+  }
 
   const uploads = options.uploads ?? [];
   const deletePaths = options.deletePaths ?? [];
@@ -422,7 +437,17 @@ export async function applyFileChanges(
   }
 
   Object.assign(manifest, nextManifest);
-  await writeStashManifest(env, manifest);
+  const written = await writeStashManifest(env, manifest, { expectedBuildId });
+  if (!written.ok) {
+    return {
+      ok: false,
+      status: 409,
+      error: "conflict",
+      message: "This stache changed since you read it.",
+      ...(written.buildId ? { buildId: written.buildId } : {}),
+      ...(written.updatedAt ? { updatedAt: written.updatedAt } : {}),
+    };
+  }
 
   if (writes.length > 0) {
     try {

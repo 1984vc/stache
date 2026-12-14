@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { editCsv, parseCsv, queryCsv, serializeCsv, validateCsvHeader } from "../shared/csv";
+import { CsvParseError, editCsv, parseCsv, queryCsv, serializeCsv, validateCsvHeader } from "../shared/csv";
 
 describe("CSV parse and serialize", () => {
   it("round-trips RFC 4180 quoting, embedded newlines and CRLF", () => {
@@ -33,6 +33,11 @@ describe("CSV parse and serialize", () => {
     expect(parseCsv('""').rows).toEqual([[""]]);
     expect(parseCsv("a,b\n").rows).toEqual([["a", "b"]]);
     expect(parseCsv("a,\n").rows).toEqual([["a", ""]]);
+  });
+
+  it("rejects unclosed quoted fields", () => {
+    expect(() => parseCsv('a,b\n1,"unclosed\n')).toThrow(CsvParseError);
+    expect(() => parseCsv('a,b\n"open,quote\n')).toThrow(CsvParseError);
   });
 
   it("quotes only fields that need it and validates headers", () => {

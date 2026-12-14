@@ -28,15 +28,23 @@ import {
   applyMetadataPatch,
   createAndPublishStash,
   deleteStashObjects,
+  normalizeContentType,
   type FileChangeOutcome,
   type PublishFileInput,
 } from "../publish";
-import { writeStashManifest } from "../markdown-publish";
+import { sha256Hex, writeStashManifest } from "../markdown-publish";
 import { StashError } from "../../shared/config";
 import { renderAgentGuide } from "../agent-guide";
-import { matchGlob } from "../../shared/glob";
+import { compileGlob, GlobPatternError } from "../../shared/glob";
 import { applyTextEdits, splitTextLines } from "../../shared/edit";
-import { editCsv, parseCsv, queryCsv, serializeCsv } from "../../shared/csv";
+import {
+  CsvParseError,
+  editCsv,
+  parseCsv,
+  queryCsv,
+  serializeCsv,
+  type CsvDocument,
+} from "../../shared/csv";
 import {
   MAX_CSV_BYTES,
   MAX_EDIT_FILE_BYTES,
@@ -258,7 +266,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "edit_file",
     description:
-      "Edit a text file in place with exact string replacement (admin-only; requires stache:write). Familiar coding-agent semantics: oldString must match exactly once unless replaceAll is true, or pass edits[] to apply several edits in order, or append/prepend. Creates a bounded version snapshot and keeps R2 as the source of truth. Pass ifMatch (buildId) to detect concurrent changes.",
+      "Edit a text file in place with exact string replacement (admin-only; requires stache:write). Familiar coding-agent semantics: oldString must match exactly once unless replaceAll is true, or pass edits[] to apply several edits in order, or append/prepend. Creates a bounded version snapshot and keeps R2 as the source of truth. No-op edits return unchanged: true without creating a version. Pass ifMatch (buildId) to detect concurrent changes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -300,7 +308,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "write_file",
     description:
-      "Create or overwrite a text file in an existing stache (admin-only; requires stache:write). Markdown (.md) is automatically rendered to .html next to the source. Overwrites are snapshotted into version history. Pass ifMatch (buildId) to prevent clobbering concurrent edits; use publish_stache to create a new stache.",
+      "Create or overwrite a text file in an existing stache (admin-only; requires stache:write). Markdown (.md) is automatically rendered to .html next to the source. Overwrites are snapshotted into version history; writing identical content returns unchanged: true without a snapshot. Content is capped at 10 MiB per MCP call. Pass ifMatch (buildId) to prevent clobbering concurrent edits; use publish_stache to create a new stache.",
     inputSchema: {
       type: "object",
       properties: {
@@ -372,7 +380,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "edit_csv",
     description:
-      "Edit a CSV/TSV file in place (admin-only; requires stache:write): add columns, update rows by 1-based data row number, delete rows, upsert rows by key column(s), and/or append rows. Preserves RFC 4180 quoting, delimiter, BOM, line endings and trailing newline. Operations run in order: addColumns, updates, deleteRows, upsert, append. Pass ifMatch (buildId) to detect concurrent changes.",
+      "Edit a CSV/TSV file in place (admin-only; requires stache:write): add columns, update rows by 1-based data row number, delete rows, upsert rows by key column(s), and/or append rows. Preserves RFC 4180 quoting, delimiter, BOM, line endings and trailing newline; malformed CSV is rejected. Operations run in order: addColumns, updates, deleteRows, upsert, append. No-op edits return unchanged: true without creating a version. Pass ifMatch (buildId) to detect concurrent changes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -889,6 +897,29 @@ function parseDelimiter(
   return { ok: true, delimiter: raw };
 }
 
+function parseCsvDocument(
+  text: string,
+  delimiter: string,
+): { ok: true; doc: CsvDocument } | { ok: false; message: string } {
+  try {
+    return { ok: true, doc: parseCsv(text, delimiter) };
+  } catch (error) {
+    if (error instanceof CsvParseError) return { ok: false, message: error.message };
+    throw error;
+  }
+}
+
+function compileGlobOrError(pattern: string, label = "pattern"): { match: (path: string) => boolean } | { error: McpToolResult } {
+  try {
+    return { match: compileGlob(pattern) };
+  } catch (error) {
+    if (error instanceof GlobPatternError) {
+      return { error: err("bad_request", `${label}: ${error.message}`) };
+    }
+    throw error;
+  }
+}
+
 async function readStoredText(
   env: Env,
   manifest: StashManifest,
@@ -986,7 +1017,10 @@ export async function readStashTextFile(
   const offset = options.offset ?? 1;
   const limit = Math.min(options.limit ?? DEFAULT_READ_LINES, MAX_READ_LINES);
   const slice = lines.slice(offset - 1, offset - 1 + limit);
-  const sliceText = slice.join("\n");
+  // Preserve the file's line endings so copied multi-line slices match
+  // oldString exactly in edit_file (CRLF files included).
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const sliceText = slice.join(eol);
   if (new TextEncoder().encode(sliceText).byteLength > MAX_READ_SLICE_BYTES) {
     return {
       ok: false,
@@ -1215,6 +1249,9 @@ export async function callMcpTool(
       }
       const pattern = (asString(rawPattern) ?? "**/*").trim();
       if (!pattern) return err("bad_request", "pattern must not be empty.");
+      const compiled = compileGlobOrError(pattern);
+      if ("error" in compiled) return compiled.error;
+      const matchesGlob = compiled.match;
       const rawLimit = typeof rawArgs.limit === "number" ? rawArgs.limit : 200;
       const limit = Math.min(Math.max(Math.floor(rawLimit) || 200, 1), 1000);
       const resolved = await resolveFileTargets(env, identity, admin, rawArgs);
@@ -1237,7 +1274,7 @@ export async function callMcpTool(
         const generated = markdownOutputPaths(files);
         for (const file of files) {
           if (generated.has(file.path)) continue;
-          if (!matchGlob(pattern, file.path)) continue;
+          if (!matchesGlob(file.path)) continue;
           total += 1;
           if (matches.length < limit) {
             matches.push({
@@ -1271,6 +1308,12 @@ export async function callMcpTool(
         return err("bad_request", "include must be a glob string.");
       }
       const include = asString(rawArgs.include)?.trim() || null;
+      let matchesInclude: ((path: string) => boolean) | null = null;
+      if (include) {
+        const compiledInclude = compileGlobOrError(include, "include");
+        if ("error" in compiledInclude) return compiledInclude.error;
+        matchesInclude = compiledInclude.match;
+      }
       let regex: RegExp;
       try {
         const source = rawArgs.literal === true ? escapeRegExp(rawPattern) : rawPattern;
@@ -1299,7 +1342,7 @@ export async function callMcpTool(
         for (const file of files) {
           if (generated.has(file.path)) continue;
           if (!isTextContentType(file.contentType, file.path)) continue;
-          if (include && !matchGlob(include, file.path)) continue;
+          if (matchesInclude && !matchesInclude(file.path)) continue;
           if (file.size > MAX_GREP_FILE_BYTES) continue;
           candidates.push({ entry, file });
         }
@@ -1338,7 +1381,7 @@ export async function callMcpTool(
           if (text === null || text === undefined) continue;
           const candidate = batch[index]!;
           filesScanned += 1;
-          const lines = text.split(/\r?\n/);
+          const lines = splitTextLines(text);
           for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
             const line = lines[lineIndex]!;
             const at = line.search(regex);
@@ -1420,6 +1463,19 @@ export async function callMcpTool(
           "The edit would leave the file empty; leave at least one character (for example a newline).",
         );
       }
+      if (outcome.text === stored.text) {
+        return ok({
+          name: manifest.name,
+          path,
+          buildId: manifest.buildId,
+          versionId: null,
+          unchanged: true,
+          replacements: outcome.replacements,
+          size: meta.size,
+          contentType: meta.contentType,
+          url: fileUrl(origin, manifest.name, path),
+        });
+      }
       const bytes = new TextEncoder().encode(outcome.text);
       if (bytes.byteLength > MAX_EDIT_FILE_BYTES) {
         return err(
@@ -1472,7 +1528,32 @@ export async function callMcpTool(
       if (bytes.byteLength === 0) {
         return err("bad_request", "File content must not be empty.");
       }
-      const created = !manifest.files.some((file) => file.path === path);
+      if (bytes.byteLength > MAX_MCP_TOTAL_BYTES) {
+        return err(
+          "too_large",
+          `File content is ${bytes.byteLength} bytes (max ${MAX_MCP_TOTAL_BYTES} per MCP call).`,
+        );
+      }
+      const existing = manifest.files.find((file) => file.path === path);
+      if (existing) {
+        const desiredContentType = isMarkdownPath(path)
+          ? "text/markdown; charset=utf-8"
+          : normalizeContentType(asString(rawArgs.contentType) ?? null, path);
+        if (existing.sha256 === (await sha256Hex(bytes)) && existing.contentType === desiredContentType) {
+          return ok({
+            name: manifest.name,
+            path,
+            created: false,
+            unchanged: true,
+            buildId: manifest.buildId,
+            versionId: null,
+            size: existing.size,
+            contentType: existing.contentType,
+            url: fileUrl(origin, manifest.name, path),
+          });
+        }
+      }
+      const created = !existing;
       const applied = await applyFileChanges(env, manifest, identity.email, {
         uploads: [{ path, bytes, contentType: asString(rawArgs.contentType) ?? null }],
         ifMatch: manifest.buildId,
@@ -1512,8 +1593,9 @@ export async function callMcpTool(
       if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
       const stored = await readStoredText(env, manifest, meta);
       if (!stored.ok) return stored.result;
-      const doc = parseCsv(stored.text, delimiterResult.delimiter);
-      const outcome = queryCsv(doc, {
+      const parsed = parseCsvDocument(stored.text, delimiterResult.delimiter);
+      if (!parsed.ok) return err("bad_request", parsed.message);
+      const outcome = queryCsv(parsed.doc, {
         offset: rawArgs.offset,
         limit: rawArgs.limit,
         columns: rawArgs.columns,
@@ -1552,8 +1634,9 @@ export async function callMcpTool(
       if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
       const stored = await readStoredText(env, manifest, meta);
       if (!stored.ok) return stored.result;
-      const doc = parseCsv(stored.text, delimiterResult.delimiter);
-      const outcome = editCsv(doc, {
+      const parsed = parseCsvDocument(stored.text, delimiterResult.delimiter);
+      if (!parsed.ok) return err("bad_request", parsed.message);
+      const outcome = editCsv(parsed.doc, {
         addColumns: rawArgs.addColumns,
         updates: rawArgs.updates,
         deleteRows: rawArgs.deleteRows,
@@ -1562,6 +1645,21 @@ export async function callMcpTool(
       });
       if (!outcome.ok) return err("bad_request", outcome.message);
       const serialized = serializeCsv(outcome.doc);
+      if (serialized === stored.text) {
+        return ok({
+          name: manifest.name,
+          path,
+          buildId: manifest.buildId,
+          versionId: null,
+          unchanged: true,
+          delimiter: delimiterResult.delimiter,
+          columns: outcome.header,
+          rowCount: outcome.doc.rows.length - 1,
+          changes: outcome.counts,
+          size: meta.size,
+          url: fileUrl(origin, manifest.name, path),
+        });
+      }
       const bytes = new TextEncoder().encode(serialized);
       if (bytes.byteLength === 0) return err("bad_request", "The edit would leave the CSV empty.");
       if (bytes.byteLength > MAX_CSV_BYTES) {
@@ -1687,19 +1785,22 @@ export async function callMcpTool(
 
       if (uploads.length === 0 && deletePaths.length === 0) {
         if (!hasMeta) return err("bad_request", "Provide files, deleteFiles, or metadata fields to update.");
-        const ifMatch = asString(rawArgs.ifMatch);
-        if (ifMatch && ifMatch.replace(/^W\//i, "").replace(/^"|"$/g, "") !== loaded.manifest.buildId) {
-          return err("conflict", "This stache changed since you read it.", {
-            buildId: loaded.manifest.buildId,
-            updatedAt: loaded.manifest.builtAt,
-          });
-        }
+        const ifMatch = ifMatchConflict(loaded.manifest, rawArgs.ifMatch);
+        if (ifMatch) return ifMatch;
         try {
           applyMetadataPatch(loaded.manifest, metadataPatch);
-          await writeStashManifest(env, loaded.manifest);
         } catch (error) {
           if (error instanceof StashError) return err("bad_request", error.message);
           throw error;
+        }
+        const written = await writeStashManifest(env, loaded.manifest, {
+          expectedBuildId: loaded.manifest.buildId,
+        });
+        if (!written.ok) {
+          return err("conflict", "This stache changed since you read it.", {
+            ...(written.buildId ? { buildId: written.buildId } : {}),
+            ...(written.updatedAt ? { updatedAt: written.updatedAt } : {}),
+          });
         }
         const updated = loaded.manifest;
         return ok({
@@ -1717,10 +1818,17 @@ export async function callMcpTool(
         });
       }
 
+      let expectedIfMatch: string = loaded.manifest.buildId;
+      if (rawArgs.ifMatch !== undefined) {
+        if (typeof rawArgs.ifMatch !== "string") {
+          return err("bad_request", "ifMatch must be a string.");
+        }
+        expectedIfMatch = rawArgs.ifMatch;
+      }
       const applied = await applyFileChanges(env, loaded.manifest, identity.email, {
         uploads,
         deletePaths,
-        ifMatch: asString(rawArgs.ifMatch) ?? null,
+        ifMatch: expectedIfMatch,
         metadataPatch: hasMeta ? metadataPatch : undefined,
       });
       if (!applied.ok) {

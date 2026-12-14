@@ -5,7 +5,7 @@ import {
   renderMarkdownSource,
   type RenderedMarkdown,
 } from "../shared/markdown";
-import { indexEntryFor, manifestBase, manifestKey } from "../shared/manifest";
+import { indexEntryFor, isStashManifest, manifestBase, manifestKey } from "../shared/manifest";
 import { deriveEntry, deriveKind, isMarkdownPath } from "../shared/upload";
 import { invalidateManifest } from "./manifests";
 import { registryStub } from "./clients";
@@ -58,14 +58,76 @@ function manifestIdentity(manifest: StashManifest): string {
   });
 }
 
-export async function writeStashManifest(env: Env, manifest: StashManifest): Promise<void> {
-  manifest.buildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
-  manifest.builtAt = new Date().toISOString();
-  await env.STACHE_BUCKET.put(
+export interface WriteManifestOptions {
+  /**
+   * When set, only commit if `latest.json` in R2 still has this buildId. The
+   * final put also uses that object's ETag as an R2 conditional write, so a
+   * concurrent writer is rejected rather than overwritten.
+   */
+  expectedBuildId?: string | null;
+}
+
+export type WriteManifestOutcome =
+  | { ok: true }
+  | { ok: false; conflict: true; buildId: string | null; updatedAt: string | null };
+
+export async function writeStashManifest(
+  env: Env,
+  manifest: StashManifest,
+  options: WriteManifestOptions = {},
+): Promise<WriteManifestOutcome> {
+  const expected = options.expectedBuildId ?? null;
+  let onlyIf: { etagMatches: string } | undefined;
+  if (expected) {
+    const currentObject = await env.STACHE_BUCKET.get(manifestKey(manifest.name));
+    if (!currentObject) {
+      invalidateManifest(manifest.name);
+      return { ok: false, conflict: true, buildId: null, updatedAt: null };
+    }
+    const parsed = (await currentObject.json()) as unknown;
+    const current = isStashManifest(parsed) ? parsed : null;
+    if (!current || current.buildId !== expected) {
+      invalidateManifest(manifest.name);
+      return {
+        ok: false,
+        conflict: true,
+        buildId: current?.buildId ?? null,
+        updatedAt: current?.builtAt ?? null,
+      };
+    }
+    if (typeof currentObject.etag === "string" && currentObject.etag) {
+      onlyIf = { etagMatches: currentObject.etag };
+    }
+  }
+
+  const nextBuildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
+  const nextBuiltAt = new Date().toISOString();
+  const body = JSON.stringify({ ...manifest, buildId: nextBuildId, builtAt: nextBuiltAt }, null, 2) + "\n";
+  const result = await env.STACHE_BUCKET.put(
     manifestKey(manifest.name),
-    JSON.stringify(manifest, null, 2) + "\n",
-    { httpMetadata: { contentType: "application/json" } },
+    body,
+    {
+      httpMetadata: { contentType: "application/json" },
+      ...(onlyIf ? { onlyIf } : {}),
+    },
   );
+  if (result === null) {
+    invalidateManifest(manifest.name);
+    const latestObject = await env.STACHE_BUCKET.get(manifestKey(manifest.name));
+    let latest: StashManifest | null = null;
+    if (latestObject) {
+      const parsed = (await latestObject.json()) as unknown;
+      latest = isStashManifest(parsed) ? parsed : null;
+    }
+    return {
+      ok: false,
+      conflict: true,
+      buildId: latest?.buildId ?? null,
+      updatedAt: latest?.builtAt ?? null,
+    };
+  }
+  manifest.buildId = nextBuildId;
+  manifest.builtAt = nextBuiltAt;
   invalidateManifest(manifest.name);
   try {
     await registryStub(env).upsert(indexEntryFor(manifest));
@@ -73,6 +135,7 @@ export async function writeStashManifest(env: Env, manifest: StashManifest): Pro
     // The listing is a cache over R2; the registry scan will pick this up.
     console.error("registry upsert failed", error instanceof Error ? error.message : error);
   }
+  return { ok: true };
 }
 
 /** The `.md` file a markdown stache's editor reads and writes. */

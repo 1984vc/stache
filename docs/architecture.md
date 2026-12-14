@@ -332,8 +332,13 @@ the provider token's hour.
 - **Bounded file history, not branches.** Replacing or deleting a path snapshots
   the previous bytes (last 10 versions); edits still replace in place.
 - **Optimistic concurrency, not locks.** `If-Match` / `ifMatch` rejects stale
-  writes when supplied; without it files are last-write-wins. Read-modify-write
-  tools (`edit_file`, `edit_csv`) always CAS against the manifest they read.
+  writes when supplied; without it HTTP uploads are last-write-wins.
+  Read-modify-write MCP tools (`edit_file`, `write_file`, `edit_csv`) always
+  CAS against the manifest buildId they read: `applyFileChanges` re-reads
+  `latest.json` from R2 before mutating and commits the manifest with an R2
+  `onlyIf` ETag precondition, returning `409 conflict` if another writer won.
+  R2 has no cross-object transaction, so file bodies are written before the
+  conditional manifest commit.
 - **Stash state is not versioned with files.** Re-uploads leave it alone.
 - **Roles are snapshotted on tokens.** Email rules are always live.
 - **One device code at a time per terminal.** The first successful poll wins.

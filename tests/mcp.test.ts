@@ -22,18 +22,28 @@ const { TokenStore } = await import("../src/durable/tokens");
 const { default: worker } = await import("../src/index");
 
 class MemoryBucket {
-  readonly store = new Map<string, { bytes: Uint8Array; contentType: string }>();
+  readonly store = new Map<string, { bytes: Uint8Array; contentType: string; etag: string }>();
+  private etagCounter = 0;
 
   async put(
     key: string,
     value: Uint8Array | string,
-    options?: { httpMetadata?: { contentType?: string } },
+    options?: { httpMetadata?: { contentType?: string }; onlyIf?: { etagMatches?: string } },
   ) {
+    const expectedEtag = options?.onlyIf?.etagMatches;
+    if (expectedEtag !== undefined) {
+      const existing = this.store.get(key);
+      if (!existing || existing.etag !== expectedEtag) return null;
+    }
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+    this.etagCounter += 1;
+    const etag = `etag-${this.etagCounter}`;
     this.store.set(key, {
       bytes,
       contentType: options?.httpMetadata?.contentType ?? "application/octet-stream",
+      etag,
     });
+    return { key, etag };
   }
 
   async get(key: string) {
@@ -42,6 +52,7 @@ class MemoryBucket {
     return {
       key,
       size: found.bytes.byteLength,
+      etag: found.etag,
       body: found.bytes,
       async arrayBuffer() {
         return found.bytes.buffer.slice(
@@ -353,6 +364,7 @@ async function callTool(
 describe("Remote MCP endpoint (/mcp)", () => {
   let env: Env;
   let store: InstanceType<typeof TokenStore>;
+  let bucket: MemoryBucket;
   let aliceToken: string;
   let bobToken: string;
   let memberToken: string;
@@ -360,7 +372,7 @@ describe("Remote MCP endpoint (/mcp)", () => {
 
   beforeEach(async () => {
     invalidateSpace("1984");
-    ({ env, store } = makeHarness());
+    ({ env, store, bucket } = makeHarness());
     aliceToken = await mintPat(store, ADMIN_A, "alice");
     bobToken = await mintPat(store, ADMIN_B, "bob");
     memberToken = await mintPat(store, MEMBER, "member");
@@ -798,6 +810,24 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(grepLimit.data.matchLimitHit).toBe(true);
     const grepBadRegex = await callTool(env, aliceToken, "grep_files", { pattern: "(" });
     expect(grepBadRegex.data.error).toBe("bad_request");
+    const badGlob = await callTool(env, aliceToken, "glob_files", { space: "1984", pattern: "[z-a]" });
+    expect(badGlob.isError).toBe(true);
+    expect(badGlob.data.error).toBe("bad_request");
+    const badInclude = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      pattern: "line",
+      include: "[z-a]",
+    });
+    expect(badInclude.isError).toBe(true);
+    expect(badInclude.data.error).toBe("bad_request");
+    const grepTrailing = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "^$",
+      include: "notes.txt",
+    });
+    expect(grepTrailing.isError).toBe(false);
+    expect(grepTrailing.data.matches).toHaveLength(0);
 
     // Read scope can use glob/grep; personal space stays private to its owner.
     expect((await callTool(env, readOnlyToken, "glob_files", { space: "1984", pattern: "**/*" })).isError).toBe(
@@ -936,6 +966,47 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect((await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "notes.txt" })).data.content).toBe(
       "top\ngamma found\nbottom\n",
     );
+    const versionsBeforeNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
+    const noopEdit = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      oldString: "top",
+      newString: "top",
+    });
+    expect(noopEdit.isError).toBe(false);
+    expect(noopEdit.data.unchanged).toBe(true);
+    expect(noopEdit.data.versionId).toBeNull();
+    expect(noopEdit.data.buildId).toBe(appended.data.buildId);
+    const versionsAfterNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
+    expect((versionsAfterNoop.data.versions as unknown[]).length).toBe(
+      (versionsBeforeNoop.data.versions as unknown[]).length,
+    );
+
+    // CRLF files keep their line endings in read_file slices and edit_file.
+    const crlfWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      content: "line one\r\nline two\r\nline three\r\n",
+    });
+    expect(crlfWrite.isError).toBe(false);
+    const crlfSlice = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      offset: 2,
+      limit: 2,
+    });
+    expect(crlfSlice.isError).toBe(false);
+    expect(crlfSlice.data.content).toBe("line two\r\nline three");
+    const crlfEdit = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      oldString: String(crlfSlice.data.content),
+      newString: "line two\r\nLINE THREE",
+    });
+    expect(crlfEdit.isError).toBe(false);
+    expect(
+      (await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "crlf.txt" })).data.content,
+    ).toBe("line one\r\nline two\r\nLINE THREE\r\n");
     expect(
       (await callTool(env, aliceToken, "edit_file", {
         name: "brain-notes",
@@ -998,6 +1069,22 @@ describe("Remote MCP endpoint (/mcp)", () => {
         content: "",
       })).data.error,
     ).toBe("bad_request");
+    const tooLargeWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "huge.txt",
+      content: "x".repeat(10 * 1024 * 1024 + 1),
+    });
+    expect(tooLargeWrite.isError).toBe(true);
+    expect(tooLargeWrite.data.error).toBe("too_large");
+    const noopWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      content: "replaced\n",
+    });
+    expect(noopWrite.isError).toBe(false);
+    expect(noopWrite.data.unchanged).toBe(true);
+    expect(noopWrite.data.versionId).toBeNull();
+    expect(noopWrite.data.buildId).toBe(overwritten.data.buildId);
 
     const versions = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
     expect(versions.isError).toBe(false);
@@ -1145,6 +1232,20 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(deleted.isError).toBe(false);
     expect(deleted.data.rowCount).toBe(3);
     expect((deleted.data.changes as { deleted: number }).deleted).toBe(1);
+    const csvVersionsBeforeNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-csv" });
+    const noopCsv = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      updates: [{ row: 1, values: { status: "done" } }],
+    });
+    expect(noopCsv.isError).toBe(false);
+    expect(noopCsv.data.unchanged).toBe(true);
+    expect(noopCsv.data.versionId).toBeNull();
+    expect(noopCsv.data.buildId).toBe(deleted.data.buildId);
+    const csvVersionsAfterNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-csv" });
+    expect((csvVersionsAfterNoop.data.versions as unknown[]).length).toBe(
+      (csvVersionsBeforeNoop.data.versions as unknown[]).length,
+    );
 
     const staleCsv = await callTool(env, aliceToken, "edit_csv", {
       name: "brain-csv",
@@ -1173,6 +1274,25 @@ describe("Remote MCP endpoint (/mcp)", () => {
       })).data.error,
     ).toBe("bad_request");
 
+    await callTool(env, aliceToken, "write_file", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+      content: 'a,b\n1,"unclosed\n',
+    });
+    const brokenQuery = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+    });
+    expect(brokenQuery.isError).toBe(true);
+    expect(brokenQuery.data.error).toBe("bad_request");
+    const brokenEdit = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+      append: [{ a: "2", b: "x" }],
+    });
+    expect(brokenEdit.isError).toBe(true);
+    expect(brokenEdit.data.error).toBe("bad_request");
+
     // Personal CSV stays private even from another admin.
     await callTool(env, aliceToken, "publish_stache", {
       space: "me",
@@ -1189,5 +1309,42 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(bobQuery.data.error).toBe("forbidden");
 
     for (const name of ["brain-csv", "alice-csv"]) invalidateManifest(name);
+  });
+
+  it("rejects stale read-modify-write writes against the fresh manifest", async () => {
+    const published = await callTool(env, aliceToken, "publish_stache", {
+      space: "1984",
+      name: "cas-doc",
+      exact: true,
+      title: "CAS doc",
+      files: [{ path: "a.txt", content: "v1\n" }],
+    });
+    expect(published.isError).toBe(false);
+    const { loadManifest } = await import("../src/manifests");
+    const { applyFileChanges } = await import("../src/publish");
+    const stale = await loadManifest(env, "cas-doc", { fresh: true });
+    expect(stale).not.toBeNull();
+
+    const changed = await callTool(env, aliceToken, "write_file", {
+      name: "cas-doc",
+      path: "a.txt",
+      content: "v2\n",
+    });
+    expect(changed.isError).toBe(false);
+    expect(changed.data.buildId).not.toBe(stale!.buildId);
+
+    const result = await applyFileChanges(env, stale!, "alice@1984.vc", {
+      uploads: [{ path: "a.txt", bytes: new TextEncoder().encode("stale overwrite\n"), contentType: "text/plain" }],
+      ifMatch: stale!.buildId,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.status).toBe(409);
+      expect(result.error).toBe("conflict");
+      expect(result.buildId).toBe(changed.data.buildId);
+    }
+    const stored = bucket.store.get("spaces/1984/stashes/cas-doc/files/a.txt");
+    expect(new TextDecoder().decode(stored!.bytes)).toBe("v2\n");
+    invalidateManifest("cas-doc");
   });
 });

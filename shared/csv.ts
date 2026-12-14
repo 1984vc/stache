@@ -10,6 +10,13 @@
 
 export type CsvCellValue = string | number | boolean | null | undefined;
 
+export class CsvParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CsvParseError";
+  }
+}
+
 export interface CsvDocument {
   /** Includes the header row at index 0. Empty when the file is empty. */
   rows: string[][];
@@ -136,6 +143,9 @@ export function parseCsv(text: string, delimiter = ","): CsvDocument {
     hasPendingRow = true;
     field += ch;
     index += 1;
+  }
+  if (inQuotes) {
+    throw new CsvParseError(`Unclosed quoted field in CSV (row ${rows.length + 1}).`);
   }
   if (hasPendingRow) pushRow();
   return { rows, delimiter, eol, bom, trailingNewline };

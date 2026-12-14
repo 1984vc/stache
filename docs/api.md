@@ -480,7 +480,11 @@ directly by the Worker on the shell origin.
   `query_csv`/`edit_csv` implement generic RFC 4180 CSV (first row is header;
   `edit_csv` supports `addColumns`, `updates` by 1-based data row, `deleteRows`,
   keyed `upsert`, and `append`; delimiter, BOM, line endings and trailing
-  newline are preserved).
+  newline are preserved; unclosed quotes are rejected as `bad_request`).
+  Invalid glob patterns return `bad_request`; `read_file` slices preserve CRLF
+  line endings so copied text matches in `edit_file`; no-op edits return
+  `unchanged: true` without creating a version snapshot; `write_file` accepts
+  up to 10 MiB per MCP call.
 - **Resources:** `stache://guide` and `stache://{name}/{path}`.
 
 ## Live editing (WebSocket)

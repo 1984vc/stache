@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { globToRegExp, matchGlob } from "../shared/glob";
+import { compileGlob, GlobPatternError, globToRegExp, matchGlob } from "../shared/glob";
 import { applyTextEdits, splitTextLines } from "../shared/edit";
 
 describe("glob matching", () => {
@@ -34,6 +34,16 @@ describe("glob matching", () => {
     expect(globToRegExp("a.b").test("axb")).toBe(false);
     expect(globToRegExp("a.b").test("a.b")).toBe(true);
     expect(matchGlob("", "a.md")).toBe(false);
+  });
+
+  it("rejects invalid character classes and keeps negated classes within a segment", () => {
+    expect(() => matchGlob("[z-a]", "a")).toThrow(GlobPatternError);
+    expect(() => globToRegExp("file-[z-a].txt")).toThrow(GlobPatternError);
+    expect(matchGlob("a/[!b]c", "a//c")).toBe(false);
+    expect(matchGlob("a/[!b]c", "a/xc")).toBe(true);
+    const matcher = compileGlob("**/*.md");
+    expect(matcher("docs/a.md")).toBe(true);
+    expect(matcher("docs/a.txt")).toBe(false);
   });
 });
 
