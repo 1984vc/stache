@@ -6,7 +6,7 @@ why.
 
 ```text
                         ┌──────────────────────────────┐
-   browser / CLI ──────▶│  Worker (stache.example.com)  │
+   browser/CLI/MCP ────▶│  Worker (stache.example.com)  │
                         │  auth · authz · upload API    │
                         └───────┬──────────────┬───────┘
                                 │              │
@@ -351,11 +351,16 @@ the provider token's hour.
 src/index.ts            routing, shell/content hosts, assets
 src/serve.ts            file serving, path normalization, Range
 src/spaces.ts           space loading, personal provisioning, deletion
-src/auth/               Google + broker auth, sessions, tokens, view grants
-src/api/                device flow, spaces, stashes, folders, upload, state
+src/auth/               Google + broker auth, sessions, tokens, OAuth 2.1, view grants
+src/api/                device flow, spaces, staches, folders, upload, state, search
+src/mcp/                remote MCP server (/mcp), OAuth-aware protocol, file/CSV tools
+src/agent-guide.ts      public /llms.txt agent guide
+src/cli-script.ts       standalone zero-dependency /cli helper
+src/publish.ts          shared file changes, metadata patches, publish core
+src/search.ts           Cloudflare AI Search provisioning and query backend
 src/durable/             StashState, TokenStore, StashRegistry
 src/pages/               layout, home, frame, gate, tokens, activate, error
-src/markdown-publish.ts upload/save → markdown render → manifest
+src/markdown-publish.ts upload/save → markdown render → conditional manifest commit
 shared/                 markdown, permissions, manifests, folders, spaces, types,
                         glob, edit, csv, text-files
 editor/                 TipTap + Yjs client and provider

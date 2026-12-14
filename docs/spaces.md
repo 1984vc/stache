@@ -226,9 +226,9 @@ SEARCH.create({
   Paid Workers plans include 5,000 instances ($0.10/month above 5,000), 10
   GB-month storage, 5M ingestion tokens, and 1k semantic + 1k full-text queries.
   Free plans allow 100 instances.
-- **Rate limiting:** Protect `GET /api/search` and `POST /api/spaces/:id/search/sync`
-  with a Cloudflare Workers Rate Limiting binding (or per-user DO counter) in
-  Phase 2. Search is admin-only, which is the first line of cost control.
+- **Rate limiting:** `GET /api/search` uses an optional Workers Rate Limiting
+  binding (`SEARCH_RATE`). Search is admin-only, which is the first line of cost
+  control; sync is admin-only and has a 30-second cooldown.
 
 ## API, UI, CLI, and agent guide
 
@@ -239,14 +239,14 @@ GET    /api/spaces                         401 anon; visible spaces + counts + s
 POST   /api/spaces                         admin creates a team space
 PATCH  /api/spaces/:id                     admin updates name, access, allowPublic, search
 DELETE /api/spaces/:id[?force=1]           admin deletes empty team space (or all contents with force=1)
-GET    /api/spaces/:id/search              search index status/counts (Phase 2)
-POST   /api/spaces/:id/search/sync         trigger manual sync (Phase 2)
+GET    /api/spaces/:id/search              search index status/counts
+POST   /api/spaces/:id/search/sync         trigger manual sync
 
 GET    /api/stashes[?space=<id>&folder=]   401 anon; stashes + folders (scoped to space if given)
 POST   /api/stashes { ..., space }         admin creates stache; defaults to "me" (personal)
 POST   /api/folders/move { space, from, to } admin moves folder within one space
 
-GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; 403 non-admin; filtered passages (Phase 2)
+GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; 403 non-admin; filtered passages
 ```
 
 - Unknown or invisible spaces return `404`, not `403`.
@@ -265,9 +265,9 @@ GET    /api/search?q=&space=&stash=&folder=&limit=   401 anon; 403 non-admin; fi
   doc"; "All spaces" groups cards by space and filters titles across all.
 - **Frame header:** `Space / folder` breadcrumb with space chip linking back to
   that space on `/`.
-- **Search (Phase 2):** Admin-only. Keep instant client-side title filter;
-  pressing Enter opens `/search?q=…&space=…` for AI Search passages with space,
-  folder, file, snippet, and score. Never fire AI Search on keystrokes.
+- **Search:** Admin-only. Keep instant client-side title filter; pressing Enter
+  opens `/search?q=…&space=…` for AI Search passages with space, folder, file,
+  snippet, and score. Never fire AI Search on keystrokes.
 
 ### CLI
 
@@ -278,15 +278,20 @@ stache push report.pdf --space 1984 --folder robots/vla
 stache push notes.md                            # defaults to --space me (personal)
 stache mv <name> <folder>                       # moves folder within the stache's space
 stache mv-folder --space 1984 <from> <to>       # moves folder subtree within one space
-stache search "vla calibration" [--space 1984] [--json]   # Phase 2, admin-only
+stache search "vla calibration" [--space 1984] [--json]   # admin-only
 ```
 
-### Agent guide
+### Agent guide and MCP
 
-Update `src/agent-guide.ts` to lead with spaces before folders:
-`GET /api/spaces` → `GET /api/stashes?space=<id>` → `push --space <id>`. Document
-search as admin-only and eventually consistent (up to 15 minutes for new
-uploads, immediate for deletes/ACL changes).
+`src/agent-guide.ts` (served at `/llms.txt`, `/AGENTS.md`, etc.) and the MCP
+server instructions at `/mcp` lead with spaces before folders:
+`list_spaces` → `list_stashes` / `GET /api/stashes?space=<id>` → `publish_stache`
+or `push --space <id>`. They also cover the coding-agent tools (`glob_files`,
+`grep_files`, `read_file`, `edit_file`, `write_file`, `query_csv`, `edit_csv`),
+`ifMatch` CAS, versions/comments, remote OAuth 2.1/Bearer auth, and admin-only
+search (eventual consistency: up to 15 minutes for new uploads, immediate for
+deletes/ACL changes). `stache mcp` prints the endpoint; the CLI guide is at
+`/cli`.
 
 ## Legacy removal and reset checklist
 

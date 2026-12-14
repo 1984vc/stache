@@ -292,6 +292,7 @@ describe("unauthorizedStashResponse", () => {
     expect(body).toContain("/cli");
     expect(body).toContain("stache login");
     expect(body).toContain("/llms.txt");
+    expect(body).toContain("https://stache.example.com/mcp");
   });
 
   it("returns 401 markdown instructions for bare agent/curl requests", async () => {
@@ -310,6 +311,7 @@ describe("unauthorizedStashResponse", () => {
     expect(body).toContain("*@example.com");
     expect(body).toContain("https://stache.example.com/api/auth/device");
     expect(body).toContain("https://stache.example.com/llms.txt");
+    expect(body).toContain("https://stache.example.com/mcp");
   });
 
   it("returns 401 JSON with access and guide for JSON clients", async () => {
@@ -326,6 +328,7 @@ describe("unauthorizedStashResponse", () => {
     const data = (await res.json()) as Record<string, string>;
     expect(data.access).toBe("*@example.com");
     expect(data.guide).toBe("https://stache.example.com/llms.txt");
+    expect(data.mcp).toBe("https://stache.example.com/mcp");
     expect(data.device_auth).toBe("https://stache.example.com/api/auth/device");
   });
 });

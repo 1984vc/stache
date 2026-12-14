@@ -29,20 +29,27 @@ Do not edit it by hand; the npm `pre*` hooks rebuild it.
   nobody; empty access rules mean nobody.
 - **Keep the Worker boring.** No new always-on service or database; Durable
   Objects and R2 are the storage.
+- **MCP is Bearer-only.** `/mcp` never accepts browser session cookies; OAuth
+  2.1 state lives in `TokenStore`, and file/CSV writes route through
+  `applyFileChanges` with explicit CAS.
 - **User-facing copy says "stache"/"staches"**, never "stash".
-- **Update docs and tests** when behavior, routes, config or permissions change.
+- **Update docs and tests** when behavior, routes, config or permissions change;
+  keep `/llms.txt`, `/cli`, MCP instructions and docs in sync with new tools.
 
 ## Where things live
 
 | Path | What |
 | --- | --- |
 | `src/index.ts` | routing, shell/content hosts, assets |
-| `src/auth/` | Google + broker auth, sessions, tokens, view grants |
-| `src/api/` | device flow, stash CRUD, folders, uploads, state |
+| `src/auth/` | Google + broker auth, sessions, tokens, OAuth 2.1, view grants |
+| `src/api/` | device flow, stache CRUD, folders, uploads, state, search |
+| `src/mcp/` | remote Streamable HTTP MCP server at `/mcp`, protocol and tools |
+| `src/agent-guide.ts` | public `/llms.txt` (and `/AGENTS.md`) agent guide |
+| `src/cli-script.ts` | standalone zero-dependency `/cli` helper |
 | `src/durable/` | `StashState`, `TokenStore`, `StashRegistry` |
 | `src/pages/` | HTML shell, home, frame, gate, tokens, activate |
 | `editor/` | TipTap + Yjs editor client |
-| `shared/` | markdown rendering, permissions, manifests, folders, types |
+| `shared/` | markdown rendering, permissions, manifests, folders, spaces, types, glob, edit, csv, text-files |
 | `tests/` | vitest; Google OAuth tests generate their own keys and mock fetch |
 
 `wrangler.jsonc` is the generic self-hosted config. `wrangler.1984.vc.jsonc` is

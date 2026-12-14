@@ -278,7 +278,7 @@ export function renderHome(
 ${crumbs}
 <h1>${escapeHtml(heading)}</h1>
 <p class="lede">Small artifacts, decks, PDFs and docs. Upload a file, get a URL. Every stache keeps a little state that a bot with a token can read.</p>
-<p class="agent-hint">Agents: fetch <a href="/llms.txt">/llms.txt</a> for the create, upload and auth commands, and <code>GET /api/spaces</code> then <code>GET /api/stashes?space=&lt;id&gt;</code> for the layout.</p>
+<p class="agent-hint">Agents: fetch <a href="/llms.txt">/llms.txt</a> for MCP, CLI, create/upload and auth, or connect MCP at <code>/mcp</code>; use <code>GET /api/spaces</code> then <code>GET /api/stashes?space=&lt;id&gt;</code> for the layout.</p>
 ${toolbar}
 ${folderPanel}
 <div data-here>${cards}</div>

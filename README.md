@@ -45,9 +45,14 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
   Admins can search passages across the staches they can read; every hit is
   re-checked against the current manifest, so deletes and narrowed access apply
   immediately.
-- **Agent-first discovery.** `/llms.txt`, `AGENTS.md`, a standalone `/cli`, and
-  a `401` that explains how to authenticate instead of redirecting to a login
-  page.
+- **Remote MCP with OAuth 2.1.** Connect Claude, Claude Code, OpenCode, Codex or
+  Cursor to `/mcp` over Streamable HTTP. OAuth 2.1 + PKCE starts automatically
+  (or pass a Bearer token). Coding-agent file tools (`glob_files`, `grep_files`,
+  `read_file`, `edit_file`, `write_file`) and generic CSV tools (`query_csv`,
+  `edit_csv`) let an agent work on stache as a living workspace.
+- **Agent-first discovery.** `/llms.txt`, `AGENTS.md`, a standalone `/cli`, a
+  remote MCP server at `/mcp`, and a `401` that explains how to authenticate
+  instead of redirecting to a login page.
 - **Google OAuth built in.** Point it at a Google OAuth client and you are done.
   (An OIDC-style broker mode is also supported for existing SSO deployments.)
 - **Runs on Cloudflare's free tier shape.** Workers, R2, SQLite Durable Objects.
@@ -173,6 +178,7 @@ token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
 stache login                  # device flow: approve in the browser
 stache whoami                 # account and admin status
 stache spaces                 # spaces, kinds and counts
+stache mcp                    # print the remote MCP endpoint and auth options
 stache search "vla calibration" --space 1984   # admin-only AI Search
 stache ls --space 1984        # staches in a space, with folders
 stache ls --space 1984 --folders           # the folder tree, with counts
@@ -312,14 +318,22 @@ Tell a teammate's agent **"use https://stache.example.com to publish this PDF,
 start at /llms.txt"** and it has everything:
 
 ```text
-GET /llms.txt          the guide (also /AGENTS.md, /agent.md, /.well-known/agent.md)
-GET /cli               a zero-dependency Node CLI
-GET /                  the same guide when the client is not a browser
+GET  /llms.txt          the guide (also /AGENTS.md, /agents.md, /agent.md, /.well-known/agent.md)
+GET  /cli               a zero-dependency Node CLI (stache mcp prints the MCP URL)
+POST /mcp               remote MCP server (Streamable HTTP; OAuth 2.1 or Bearer)
+GET  /                  the same guide when the client is not a browser
 ```
 
+MCP clients such as Claude, Claude Code, OpenCode, Codex and Cursor connect
+directly to `https://stache.example.com/mcp`; OAuth 2.1 + PKCE discovery is
+automatic, and connected clients can be revoked at `/settings/tokens`. MCP tools
+cover publishing and updates plus coding-agent file tools (`glob_files`,
+`grep_files`, `read_file`, `edit_file`, `write_file`) and generic CSV tools
+(`query_csv`, `edit_csv`). See [`docs/api.md`](docs/api.md#remote-mcp-mcp).
+
 A private stache returns `401` — not a redirect — with the access rule, the
-device-auth URLs and copy-pasteable `curl`. A bare `curl` to the origin gets
-the markdown guide; a browser still gets the HTML page.
+device-auth and MCP URLs and copy-pasteable `curl`. A bare `curl` to the origin
+gets the markdown guide; a browser still gets the HTML page.
 
 ## Configuration
 
@@ -371,6 +385,12 @@ should use Google.
   are not ambient credentials and do not need it.
 - API tokens are stored as SHA-256 hashes, can be revoked, and expire (30 days
   by default, 90 max).
+- Remote MCP (`/mcp`) is Bearer-only (session cookies are rejected). OAuth 2.1 +
+  PKCE + dynamic client registration live in `TokenStore`: 1-hour access tokens
+  are audience-bound to `<origin>/mcp`, and 30-day refresh tokens rotate on use
+  with replay revocation. Connected clients can be revoked at `/settings/tokens`.
+- Read-modify-write MCP tools CAS against the manifest `buildId` (`ifMatch`)
+  and commit `latest.json` with an R2 ETag precondition.
 - Gated content is `private`, never shared-cacheable.
 - `.env`, `.dev.vars`, `.npmrc` and friends are rejected before they reach R2.
 
@@ -394,11 +414,13 @@ rebuild it, so a fresh clone works with the normal scripts.
 Repository map:
 
 ```text
-src/            Worker, auth, API, pages, Durable Objects
-shared/         markdown, permissions, manifests, view grants
+src/            Worker, auth, API, MCP, pages, Durable Objects
+src/mcp/        remote MCP server, protocol and file/CSV tools
+src/agent-guide.ts public /llms.txt guide; src/cli-script.ts /cli
+shared/         markdown, permissions, manifests, spaces, glob, edit, csv, text-files
 editor/         TipTap + Yjs editor bundle
 tests/          vitest
-docs/           self-hosting, API, architecture, screenshots
+docs/           self-hosting, API, architecture, spaces, screenshots
 scripts/        editor build
 wrangler.jsonc  default self-hosted config
 wrangler.1984.vc.jsonc  maintainers' production config
@@ -407,10 +429,11 @@ wrangler.1984.vc.jsonc  maintainers' production config
 ## Docs
 
 - [Self-hosting](docs/self-hosting.md) — Google OAuth, custom domains, content
-  origin, Cloudflare Access, continuous deploy
-- [HTTP API](docs/api.md) — every route, state semantics, errors
+  origin, Cloudflare Access, MCP and continuous deploy
+- [HTTP API](docs/api.md) — every route, MCP/OAuth, state semantics, errors
 - [Architecture](docs/architecture.md) — R2 manifests, Durable Objects, the
-  shell/content split, the collaborative editor
+  shell/content split, the collaborative editor, MCP
+- [Spaces and AI Search](docs/spaces.md) — space model, AI Search, planning notes
 - [Agent guide](https://stache.1984.vc/llms.txt) — the live version of what the
   server serves at `/llms.txt`
 

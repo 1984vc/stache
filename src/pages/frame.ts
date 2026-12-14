@@ -509,6 +509,7 @@ export const FRAME_JS = String.raw`(() => {
       (stashSpace ? ', space: ' + stashSpace : '') +
       (activeFile ? ', file: ' + activeFile : '') + ')\n' +
       'URL: ' + targetUrl + (targetUrl !== canonicalUrl ? ' (web: ' + canonicalUrl + ')' : '');
+    const mcpLine = '\nMCP: ' + siteOrigin + '/mcp (Streamable HTTP; OAuth 2.1 or Bearer; coding-agent file/CSV tools).';
     const commentsLine = openCommentCount > 0
       ? '\nOpen comments: ' + openCommentCount + ' (run "stache comments ' + stashName + '")'
       : '';
@@ -517,6 +518,7 @@ export const FRAME_JS = String.raw`(() => {
         header + '\n' +
         'Read: fetch ' + targetUrl + ' or run "' + getCmd + '".\n' +
         'Update: "' + pushCmd + '" (see ' + siteOrigin + '/llms.txt).' +
+        mcpLine +
         commentsLine
       );
     }
@@ -527,6 +529,7 @@ export const FRAME_JS = String.raw`(() => {
       'Auth: check $STACHE_TOKEN or ~/.config/stache/token first; if missing, install CLI ("curl -fsSL ' +
       siteOrigin + '/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache"), run "stache login", or see ' +
       siteOrigin + '/llms.txt.' +
+      mcpLine +
       commentsLine
     );
   }

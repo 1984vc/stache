@@ -42,7 +42,7 @@ export function unauthorizedStashResponse(options: GateOptions): Response {
 </p>
 <div class="panel">
   <h2>Are you an AI agent?</h2>
-  <p style="margin-bottom:12px">Do not follow the Google login button. Check <code>$STACHE_TOKEN</code> or <code>~/.config/stache/token</code> first. If you do not have a token yet, install the zero-dep <code>stache</code> CLI and run <code>stache login</code> (a human matching <strong>${escapeHtml(accessSummary)}</strong> approves once for 30 days). Full guide: <a href="/llms.txt">${escapeHtml(guideUrl)}</a>.</p>
+  <p style="margin-bottom:12px">Do not follow the Google login button. Check <code>$STACHE_TOKEN</code> or <code>~/.config/stache/token</code> first. If you do not have a token yet, install the zero-dep <code>stache</code> CLI and run <code>stache login</code> (a human matching <strong>${escapeHtml(accessSummary)}</strong> approves once for 30 days), or connect the remote MCP server at <code>${escapeHtml(origin)}/mcp</code> (OAuth 2.1 or Bearer). Full guide: <a href="/llms.txt">${escapeHtml(guideUrl)}</a>.</p>
   <pre class="token" style="margin:0;white-space:pre-wrap"># 1. Install the standalone CLI (Linux / Node 18+, no repo needed)
 mkdir -p ~/.local/bin
 curl -fsSL ${escapeHtml(origin)}/cli -o ~/.local/bin/stache &amp;&amp; chmod +x ~/.local/bin/stache
@@ -73,6 +73,7 @@ stache get "${escapeHtml(fullUrl)}"</pre>
         login: `${origin}${loginPath}`,
         cli: `${origin}/cli`,
         guide: guideUrl,
+        mcp: `${origin}/mcp`,
         device_auth: `${origin}/api/auth/device`,
       },
       { status: 401, headers: commonHeaders },
@@ -87,6 +88,7 @@ stache get "${escapeHtml(fullUrl)}"</pre>
     `- **Who can access it:** ${accessSummary}`,
     `- **Human sign-in:** ${origin}${loginPath}`,
     `- **Standalone CLI:** ${origin}/cli`,
+    `- **Remote MCP:** ${origin}/mcp (Streamable HTTP; OAuth 2.1 or Bearer)`,
     `- **Agent guide:** ${guideUrl}`,
     "",
     "## How an agent can read this stache",

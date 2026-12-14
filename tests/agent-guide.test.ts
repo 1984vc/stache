@@ -28,6 +28,8 @@ describe("agent guide", () => {
     expect(guide).toContain("publish_stache");
     expect(guide).toContain("edit_file");
     expect(guide).toContain("query_csv");
+    expect(guide).toContain("globs support");
+    expect(guide).toContain("no-op edits skip versions");
   });
 
   it("tells agents to name a stache and how to rename it", () => {

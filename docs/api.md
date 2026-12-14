@@ -5,12 +5,13 @@ All routes are served by the Worker. `/api/stashes` is the canonical prefix and
 
 ## Authentication
 
-Two credential types:
+Credential families:
 
 | Credential | Header | Notes |
 | --- | --- | --- |
 | Session cookie | sent by the browser | `__Host-stache-session`; 30-day opaque session, writes need `X-Stache-CSRF: 1` and a matching `Origin` |
 | Personal access token | `Authorization: Bearer stache_…` | created at `/settings/tokens` or with the device flow; 30 days by default, 90 max |
+| MCP OAuth token | `Authorization: Bearer stache_mcp_…` | 1-hour access token bound to `<origin>/mcp`, or 30-day rotating `stache_rt_…` refresh token; see [Remote MCP](#remote-mcp-mcp) |
 
 A signed-in user is an `Identity`: `{ sub, email, name?, picture?, roles }`.
 Tokens snapshot the roles they were created with; email rules are always live.
@@ -40,7 +41,7 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | Method | Path | Needs | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/health` | none | `{ ok, service, environment }` |
-| `GET` | `/llms.txt`, `/AGENTS.md`, `/agent.md`, `/agent.txt`, `/.well-known/agent.md` | none | Agent guide as markdown |
+| `GET` | `/llms.txt`, `/AGENTS.md`, `/agents.md`, `/agent.md`, `/agent.txt`, `/.well-known/agent.md`, `/.well-known/llms.txt` | none | Agent guide as markdown |
 | `GET` | `/robots.txt` | none | Crawl policy, points at `/llms.txt` |
 | `GET` | `/cli` | none | Standalone Node CLI |
 | `GET` | `/sdk/v1.js` | none | Browser SDK |
@@ -313,8 +314,10 @@ The 10 most recent snapshots are kept per stache, under
 snapshotted files). They are bounded and cheap:
 
 - A snapshot is taken automatically **only when an existing file is replaced or
-  deleted** through `PUT`/`DELETE /api/stashes/:name/files/…`, plus an explicit
+  deleted** through `PUT`/`DELETE /api/stashes/:name/files/…`, MCP file tools
+  (`edit_file`, `write_file`, `edit_csv`, `update_stache`), plus an explicit
   `POST /api/stashes/:name/versions` (the browser's **Save version** button).
+  No-op MCP edits return `unchanged: true` and do not create a snapshot.
 - The editor never snapshots per keystroke or per debounced save.
 - Restoring a version snapshots the current bytes first (reason `restore`), so a
   restore is itself undoable.
@@ -475,16 +478,18 @@ directly by the Worker on the shell origin.
   are needed). `read_file`, `edit_file`, `write_file`, `query_csv` and
   `edit_csv` are permission-checked (`canRead`/`canWrite`) and all writes route
   through `applyFileChanges` with version snapshots, auto-rendered markdown and
-  optional `ifMatch` CAS. `edit_file` uses exact `oldString`/`newString`
-  (unique unless `replaceAll: true`), `edits[]`, or `append`/`prepend`.
+  optional `ifMatch` CAS. `glob_files` matching supports `*`, `**`, `?`,
+  `[abc]` / `[!abc]` and `{a,b}`; patterns without `/` match basenames, and
+  invalid patterns return `bad_request`. `edit_file` uses exact
+  `oldString`/`newString` (unique unless `replaceAll: true`), `edits[]`, or
+  `append`/`prepend`. `read_file` slices preserve CRLF line endings so copied
+  text matches in `edit_file`.
   `query_csv`/`edit_csv` implement generic RFC 4180 CSV (first row is header;
   `edit_csv` supports `addColumns`, `updates` by 1-based data row, `deleteRows`,
   keyed `upsert`, and `append`; delimiter, BOM, line endings and trailing
   newline are preserved; unclosed quotes are rejected as `bad_request`).
-  Invalid glob patterns return `bad_request`; `read_file` slices preserve CRLF
-  line endings so copied text matches in `edit_file`; no-op edits return
-  `unchanged: true` without creating a version snapshot; `write_file` accepts
-  up to 10 MiB per MCP call.
+  No-op edits return `unchanged: true` without creating a version snapshot;
+  `write_file` accepts up to 10 MiB per MCP call.
 - **Resources:** `stache://guide` and `stache://{name}/{path}`.
 
 ## Live editing (WebSocket)

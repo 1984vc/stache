@@ -133,8 +133,10 @@ will be answered with `403` / `error code: 1050` before they reach the Worker.
 stache does its own authentication and permissions, so the hostname needs an
 Access application with a **Bypass** policy for everyone (or no Access app at
 all). If you want Access as an extra network gate, bypass at least
-`/auth/callback`, `/llms.txt`, `/cli`, `/api/auth/device*` and the public
-`/s/*` routes — otherwise the device flow and agents cannot reach them.
+`/auth/callback`, `/llms.txt`, `/cli`, `/api/auth/device*`, `/mcp`,
+`/.well-known/oauth-protected-resource*`, `/.well-known/oauth-authorization-server`,
+`/oauth/*` and the public `/s/*` routes — otherwise the device flow, OAuth 2.1
+MCP clients and agents cannot reach them.
 
 ## Separate content origin (recommended for untrusted authors)
 
@@ -165,6 +167,18 @@ How it works:
 
 Both hostnames need the same Access bypass treatment. External links in HTML
 staches are rewritten at serve time to open in a new tab.
+
+## Remote MCP and OAuth 2.1
+
+stache serves a remote, stateless Streamable HTTP MCP server at
+`https://<origin>/mcp` for MCP clients (Claude, Claude Code, OpenCode, Codex and
+Cursor). No extra secrets or bindings are needed: OAuth 2.1 + PKCE, RFC 9728 /
+8414 discovery, dynamic client registration and rotating refresh tokens live in
+the existing `TokenStore` Durable Object. Clients either complete the browser
+OAuth flow automatically or send `Authorization: Bearer $STACHE_TOKEN`.
+Browser session cookies are never accepted on `/mcp`. Connected OAuth clients
+can be revoked from `/settings/tokens` or with `POST /oauth/revoke`; see
+[`docs/api.md`](api.md) for the full tool list and OAuth details.
 
 ## Sign-in policy and the first admin
 
@@ -209,7 +223,7 @@ The session cookie is not `Secure` in development, which is required on http.
 
 - Deploying code is safe: Durable Objects run `CREATE TABLE IF NOT EXISTS` on
   wake, so new tables appear without a migration.
-- Stash content is not touched by a deploy. Manifests and files live in R2.
+- Stache content is not touched by a deploy. Manifests and files live in R2.
 - Markdown HTML is rendered at upload/save time. A template change only reaches
   existing markdown after the doc is re-saved or re-uploaded.
 - `src/generated/editor-assets.ts` is generated and gitignored; the npm scripts

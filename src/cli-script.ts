@@ -56,6 +56,7 @@ const USAGE = [
   '  whoami                   Show the signed-in account and admin status.',
   '  spaces                   List spaces you can see, with stache counts.',
   '  search <query>           Admin-only AI Search across passages (--space <id>, --json).',
+  '  mcp                      Print the remote MCP endpoint and auth options.',
   '  ls [--space <id>] [--folder <path>]',
   '                           List staches; with --folders, print the folder tree.',
   '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
@@ -77,7 +78,7 @@ const USAGE = [
   '',
   'Flags:',
   '  --space <id>             Space for a new stache, ls, search, or mv-folder ("me" = Personal).',
-  '  --json                   Machine-readable output (search).',
+  '  --json                   Machine-readable output (search, mcp, versions, comments).',
   '  --to <slug>              Push into an existing stache.',
   '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
   '  --exact                  Keep --name verbatim when valid and free.',
@@ -387,6 +388,19 @@ async function cmdSearch(args, flags) {
   if (data.errors && data.errors.length) {
     for (const error of data.errors) console.error('warning: ' + error.instanceId + ': ' + error.message);
   }
+  return 0;
+}
+
+async function cmdMcp(flags) {
+  const base = baseUrl(flags.url);
+  const url = base + '/mcp';
+  if (flags.json) {
+    console.log(JSON.stringify({ url: url, transport: 'streamable-http', auth: ['oauth2.1', 'bearer'] }, null, 2));
+    return 0;
+  }
+  console.log(url);
+  console.log('Remote Streamable HTTP MCP server. Add it in Claude, Claude Code, OpenCode, Codex or Cursor; OAuth 2.1 starts automatically, or use a stache Bearer token.');
+  console.log('See ' + base + '/llms.txt for tools and guides.');
   return 0;
 }
 
@@ -825,6 +839,7 @@ async function main() {
   else if (command === 'whoami') code = await cmdWhoami(flags);
   else if (command === 'spaces') code = await cmdSpaces(flags);
   else if (command === 'search') code = await cmdSearch(args, flags);
+  else if (command === 'mcp') code = await cmdMcp(flags);
   else if (command === 'ls') code = await cmdLs(flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);

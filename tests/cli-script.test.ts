@@ -26,6 +26,19 @@ describe("standalone /cli script", () => {
     expect(stdout).toContain("Approve a 30-day token");
     expect(stdout).toContain("~/.config/stache/token");
     expect(stdout).toContain("Rename a stache");
+    expect(stdout).toContain("remote MCP endpoint");
+
+    const { stdout: mcpOut } = await exec(bin, [
+      "mcp",
+      "--url",
+      "https://stache.example",
+      "--json",
+    ]);
+    expect(JSON.parse(mcpOut)).toEqual({
+      url: "https://stache.example/mcp",
+      transport: "streamable-http",
+      auth: ["oauth2.1", "bearer"],
+    });
   });
 
   it("renames an existing stache with the title command", async () => {
