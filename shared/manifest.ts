@@ -26,7 +26,14 @@ export function isStashManifest(value: unknown): value is StashManifest {
     KINDS.includes(manifest.kind as StashKind) &&
     Boolean(manifest.access) &&
     Boolean(manifest.state) &&
-    Boolean(manifest.csp)
+    Boolean(manifest.csp) &&
+    (manifest.provenance === undefined ||
+      (Boolean(manifest.provenance) &&
+        typeof manifest.provenance === "object" &&
+        !Array.isArray(manifest.provenance) &&
+        (manifest.provenance.agent === undefined || typeof manifest.provenance.agent === "string") &&
+        (manifest.provenance.sourceUrl === undefined ||
+          typeof manifest.provenance.sourceUrl === "string")))
   );
 }
 

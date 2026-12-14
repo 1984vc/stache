@@ -87,6 +87,13 @@ export interface StashCsp {
   images: string[];
 }
 
+export interface StashProvenance {
+  /** Name/identifier of the agent or workflow that published this stache. */
+  agent?: string;
+  /** Optional http(s) URL to the source thread, PR, job or prompt. */
+  sourceUrl?: string;
+}
+
 export interface StashManifest {
   schemaVersion: typeof MANIFEST_SCHEMA_VERSION;
   name: string;
@@ -113,6 +120,8 @@ export interface StashManifest {
   access: CompiledAccess;
   state: CompiledState;
   csp: StashCsp;
+  /** Optional publishing provenance (agent name, source URL). */
+  provenance?: StashProvenance;
 }
 
 export interface IndexEntry {

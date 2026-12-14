@@ -25,7 +25,24 @@ import {
   signViewGrant,
   verifyViewGrant,
 } from "./auth/view-grant";
-import { authenticate, createToken, listTokens, revokeToken } from "./auth/identity";
+import {
+  authenticate,
+  createToken,
+  listOAuthGrants,
+  listTokens,
+  revokeOAuthGrant,
+  revokeToken,
+} from "./auth/identity";
+import {
+  handleAuthServerMetadata,
+  handleOAuthAuthorize,
+  handleOAuthRegister,
+  handleOAuthRevoke,
+  handleOAuthToken,
+  handleProtectedResourceMetadata,
+  mcpOptionsResponse,
+} from "./auth/oauth";
+import { handleMcp } from "./mcp/protocol";
 import { loadIndex, loadManifest } from "./manifests";
 import { ensurePersonalSpace, loadSpace, visibleSpaces } from "./spaces";
 import { handleStashList, handleStashMeta } from "./api/stashes";
@@ -137,6 +154,44 @@ export default {
         return new Response(EDITOR_CSS, { headers: STYLE_HEADERS });
       }
 
+      if (
+        url.pathname === "/.well-known/oauth-protected-resource" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp"
+      ) {
+        if (method === "OPTIONS") return mcpOptionsResponse("GET, HEAD, OPTIONS");
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD, OPTIONS");
+        return handleProtectedResourceMetadata(request, env);
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        if (method === "OPTIONS") return mcpOptionsResponse("GET, HEAD, OPTIONS");
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD, OPTIONS");
+        return handleAuthServerMetadata(request, env);
+      }
+
+      if (url.pathname === "/oauth/register") {
+        if (method === "OPTIONS") return mcpOptionsResponse("POST, OPTIONS");
+        if (method !== "POST") return methodNotAllowed("POST, OPTIONS");
+        return handleOAuthRegister(request, env);
+      }
+      if (url.pathname === "/oauth/authorize") {
+        if (method !== "GET" && method !== "POST") return methodNotAllowed("GET, POST");
+        return handleOAuthAuthorize(request, env, method);
+      }
+      if (url.pathname === "/oauth/token") {
+        if (method === "OPTIONS") return mcpOptionsResponse("POST, OPTIONS");
+        if (method !== "POST") return methodNotAllowed("POST, OPTIONS");
+        return handleOAuthToken(request, env);
+      }
+      if (url.pathname === "/oauth/revoke") {
+        if (method === "OPTIONS") return mcpOptionsResponse("POST, OPTIONS");
+        if (method !== "POST") return methodNotAllowed("POST, OPTIONS");
+        return handleOAuthRevoke(request, env);
+      }
+
+      if (url.pathname === "/mcp") {
+        return await handleMcp(request, env);
+      }
+
       if (url.pathname === "/auth/login" && method === "GET") return handleLogin(request, env);
       if (url.pathname === "/auth/callback" && method === "GET") return handleCallback(request, env);
       if (url.pathname === "/auth/logout" && (method === "GET" || method === "POST")) {
@@ -155,6 +210,10 @@ export default {
       }
       const revoke = url.pathname.match(/^\/settings\/tokens\/([a-f0-9]{64})\/revoke$/);
       if (revoke && method === "POST") return handleRevoke(request, env, revoke[1] as string);
+      const revokeOAuth = url.pathname.match(/^\/settings\/tokens\/oauth\/([A-Za-z0-9_-]{8,64})\/revoke$/);
+      if (revokeOAuth && method === "POST") {
+        return handleRevokeOAuth(request, env, revokeOAuth[1] as string);
+      }
 
       if (url.pathname.startsWith("/api/")) return await handleApi(request, env);
 
@@ -237,7 +296,13 @@ export default {
       return errorPage(404, "Not found", "That page does not exist.", await getSession(request, env));
     } catch (error) {
       console.error("unhandled", error instanceof Error ? error.stack ?? error.message : error);
-      if (url.pathname.startsWith("/api/")) return json({ error: "server_error" }, { status: 500 });
+      if (
+        url.pathname.startsWith("/api/") ||
+        url.pathname === "/mcp" ||
+        url.pathname.startsWith("/oauth/")
+      ) {
+        return json({ error: "server_error" }, { status: 500 });
+      }
       return errorPage(500, "Something broke", "The server hit an unexpected error.", null);
     }
   },
@@ -297,26 +362,33 @@ async function handleTokens(request: Request, env: Env, method: string): Promise
   const session = await getSession(request, env);
   if (!session) return redirect("/auth/login?next=%2Fsettings%2Ftokens");
 
+  const loadAll = async () =>
+    Promise.all([listTokens(env, session.email), listOAuthGrants(env, session.email)]);
+
   if (method === "GET") {
-    return renderTokens(request, env, session, await listTokens(env, session.email));
+    const [tokens, grants] = await loadAll();
+    return renderTokens(request, env, session, tokens, null, null, grants);
   }
 
   let form: FormData;
   try {
     form = await request.formData();
   } catch {
-    return renderTokens(request, env, session, await listTokens(env, session.email), null, "Could not read the form.");
+    const [tokens, grants] = await loadAll();
+    return renderTokens(request, env, session, tokens, null, "Could not read the form.", grants);
   }
 
   const name = String(form.get("name") ?? "").trim();
   if (name.length > 80) {
+    const [tokens, grants] = await loadAll();
     return renderTokens(
       request,
       env,
       session,
-      await listTokens(env, session.email),
+      tokens,
       null,
       "That name is too long (80 characters max).",
+      grants,
     );
   }
 
@@ -324,14 +396,35 @@ async function handleTokens(request: Request, env: Env, method: string): Promise
   const ttlSeconds =
     Number.isFinite(requested) && requested > 0 ? Math.min(requested, 90 * 24 * 60 * 60) : null;
   const created = await createToken(env, session, name || "token", ttlSeconds);
-  const tokens: TokenSummary[] = await listTokens(env, session.email);
-  return renderTokens(request, env, session, tokens, { name: created.summary.name, token: created.token });
+  const [tokens, grants] = await loadAll();
+  return renderTokens(
+    request,
+    env,
+    session,
+    tokens,
+    { name: created.summary.name, token: created.token },
+    null,
+    grants,
+  );
 }
 
 async function handleRevoke(request: Request, env: Env, id: string): Promise<Response> {
   const session = await getSession(request, env);
   if (!session) return redirect("/auth/login?next=%2Fsettings%2Ftokens");
+  if (!isSameOrigin(request, env)) {
+    return errorPage(403, "Cross-origin request blocked", "Revoke tokens from stache directly.", session);
+  }
   await revokeToken(env, session.email, id);
+  return redirect("/settings/tokens");
+}
+
+async function handleRevokeOAuth(request: Request, env: Env, grantId: string): Promise<Response> {
+  const session = await getSession(request, env);
+  if (!session) return redirect("/auth/login?next=%2Fsettings%2Ftokens");
+  if (!isSameOrigin(request, env)) {
+    return errorPage(403, "Cross-origin request blocked", "Revoke MCP clients from stache directly.", session);
+  }
+  await revokeOAuthGrant(env, session.email, grantId);
   return redirect("/settings/tokens");
 }
 

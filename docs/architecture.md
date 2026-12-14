@@ -300,6 +300,10 @@ the provider token's hour.
 - Session cookie: host-only, `HttpOnly`, `SameSite=Lax`, `Secure` in production,
   thirty days. The id is random; `TokenStore` keeps only its SHA-256.
 - API tokens: `stache_` prefix, stored as SHA-256, revocable, 1 hour–90 days.
+- Remote MCP (`/mcp`): Bearer-only (no cookie auth), OAuth 2.1 + PKCE (`S256`) +
+  DCR backed by `TokenStore`. OAuth access tokens (`stache_mcp_…`, 1 hour) are
+  audience-bound to `<origin>/mcp` (rejected on `/api/*`), and refresh tokens
+  (`stache_rt_…`, 30 days) rotate on use with family revocation on replay.
 - CSRF: cookie writes need `X-Stache-CSRF: 1` and a matching `Origin`. Bearer
   writes do not, because a bearer token is not ambient.
 - CSP: `default-src 'none'`, inline styles allowed, scripts only by hash or

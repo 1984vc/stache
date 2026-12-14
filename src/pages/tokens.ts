@@ -1,7 +1,7 @@
 import { escapeHtml, html, requestOrigin } from "../http";
 import type { Env } from "../env";
 import type { Identity } from "../../shared/types";
-import type { TokenSummary } from "../durable/tokens";
+import type { OAuthGrantSummary, TokenSummary } from "../durable/tokens";
 import { PAGE_CSP, page } from "./layout";
 
 function date(iso: string | null): string {
@@ -10,7 +10,7 @@ function date(iso: string | null): string {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString().slice(0, 10) : "—";
 }
 
-function state(token: TokenSummary): string {
+function state(token: { revokedAt: string | null; expiresAt: string | null }): string {
   if (token.revokedAt) return `<span class="badge">revoked</span>`;
   if (token.expiresAt && Date.parse(token.expiresAt) <= Date.now()) {
     return `<span class="badge">expired</span>`;
@@ -25,8 +25,10 @@ export function renderTokens(
   tokens: TokenSummary[],
   created: { name: string; token: string } | null = null,
   error: string | null = null,
+  grants: OAuthGrantSummary[] = [],
 ): Response {
   const origin = requestOrigin(request, env);
+  const mcpUrl = `${origin}/mcp`;
 
   const createdBlock = created
     ? `<div class="notice">
@@ -63,10 +65,38 @@ export function renderTokens(
         .join("\n")
     : `<tr><td colspan="6" style="color:var(--muted)">No tokens yet.</td></tr>`;
 
+  const grantRows = grants.length
+    ? grants
+        .map(
+          (grant) => `<tr>
+  <td>${escapeHtml(grant.clientName)}</td>
+  <td class="mono">${escapeHtml(grant.scope)}</td>
+  <td>${escapeHtml(date(grant.lastUsedAt ?? grant.createdAt))}</td>
+  <td>${escapeHtml(date(grant.expiresAt))}</td>
+  <td>${state(grant)}</td>
+  <td style="text-align:right">
+    ${
+      grant.revokedAt
+        ? ""
+        : `<form method="post" action="/settings/tokens/oauth/${encodeURIComponent(grant.id)}/revoke" style="margin:0">
+             <button class="btn danger" type="submit">Revoke</button>
+           </form>`
+    }
+  </td>
+</tr>`,
+        )
+        .join("\n")
+    : `<tr><td colspan="6" style="color:var(--muted)">No connected MCP clients yet.</td></tr>`;
+
   const body = `<h1>API tokens</h1>
 <p class="lede">A token acts as you. Use it from an agent, a script or a bot to read state, or to write state where your account is allowed to. Admins can also create, update and delete staches with one.</p>
 ${errorBlock}
 ${createdBlock}
+<div class="panel">
+  <h2>Connect an MCP client</h2>
+  <p style="margin:8px 0 10px">Add this remote Streamable HTTP MCP server in Claude, Claude Code, OpenCode, Codex or Cursor. OAuth 2.1 sign-in starts automatically, or pass <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+  <div class="token"><code>${escapeHtml(mcpUrl)}</code><button class="btn ghost" type="button" data-copy="${escapeHtml(mcpUrl)}">Copy</button></div>
+</div>
 <div class="panel">
   <h2>Sign in from a terminal</h2>
   <p style="margin:8px 0 10px">Install the standalone CLI (Node 18+, no checkout needed) and approve the short code it prints. Saves a 30-day token to <code>~/.config/stache/token</code>.</p>
@@ -75,10 +105,11 @@ curl -fsSL ${escapeHtml(origin)}/cli -o ~/.local/bin/stache &amp;&amp; chmod +x 
 stache login</pre>
 </div>
 <div class="panel">
-  <h2>Read a stache's state</h2>
-  <pre class="token" style="margin:10px 0 0">curl -s \\
-  -H "Authorization: Bearer $STACHE_TOKEN" \\
-  ${escapeHtml(origin)}/api/stashes/&lt;stache&gt;/state</pre>
+  <h2>Connected MCP clients</h2>
+  <table style="margin-top:12px">
+    <thead><tr><th>Client</th><th>Scope</th><th>Last used</th><th>Expires</th><th>State</th><th></th></tr></thead>
+    <tbody>${grantRows}</tbody>
+  </table>
 </div>
 <div class="panel">
   <h2>Create a token</h2>

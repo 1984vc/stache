@@ -24,6 +24,8 @@ describe("agent guide", () => {
     expect(guide).toContain("Authorization: Bearer");
     expect(guide).toContain("If-Match");
     expect(guide).toContain("ADMIN_EMAILS");
+    expect(guide).toContain("https://stache.example/mcp");
+    expect(guide).toContain("publish_stache");
   });
 
   it("tells agents to name a stache and how to rename it", () => {

@@ -1,7 +1,17 @@
 import type { Env } from "./env";
 import type { Identity, IndexEntry, Space, StateDocument } from "../shared/types";
 import type { AuditEntry, CommentInput, CommentRecord, FlushResult, WriteInput, WriteOutcome } from "./durable/state";
-import type { DeviceApproval, DeviceInfo, DevicePoll, TokenIdentity, TokenSummary } from "./durable/tokens";
+import type {
+  DeviceApproval,
+  DeviceInfo,
+  DevicePoll,
+  OAuthClientRecord,
+  OAuthGrantSummary,
+  OAuthPendingRequest,
+  OAuthTokenExchangeResult,
+  TokenIdentity,
+  TokenSummary,
+} from "./durable/tokens";
 
 /**
  * Durable Object RPC return types are run through `Rpc.Serializable`, which
@@ -57,6 +67,49 @@ export interface TokenStub {
   }): Promise<DeviceApproval>;
   pollDevice(deviceCode: string): Promise<DevicePoll>;
   signingSecret(): Promise<string>;
+  registerOAuthClient(input: {
+    clientName: string;
+    redirectUris: string[];
+    tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
+  }): Promise<{ client: OAuthClientRecord; clientSecret?: string }>;
+  getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
+  createOAuthRequest(input: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    state: string | null;
+    scope: string;
+    resource: string;
+  }): Promise<OAuthPendingRequest>;
+  getOAuthRequest(id: string): Promise<OAuthPendingRequest | null>;
+  consumeOAuthRequest(id: string): Promise<OAuthPendingRequest | null>;
+  createOAuthCode(input: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    resource: string;
+    scope: string;
+    email: string;
+    sub: string;
+    roles: Record<string, boolean>;
+  }): Promise<string>;
+  exchangeOAuthCode(input: {
+    code: string;
+    clientId: string;
+    clientSecret?: string | null;
+    redirectUri: string;
+    codeVerifier: string;
+    resource?: string | null;
+  }): Promise<OAuthTokenExchangeResult>;
+  refreshOAuthToken(input: {
+    refreshToken: string;
+    clientId: string;
+    clientSecret?: string | null;
+    resource?: string | null;
+  }): Promise<OAuthTokenExchangeResult>;
+  revokeOAuthToken(input: { token: string; clientId?: string | null }): Promise<boolean>;
+  listOAuthGrants(email: string): Promise<OAuthGrantSummary[]>;
+  revokeOAuthGrant(grantId: string, email: string): Promise<boolean>;
 }
 
 export interface RegistryStub {

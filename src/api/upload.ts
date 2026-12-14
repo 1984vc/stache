@@ -2,54 +2,20 @@ import type { Env } from "../env";
 import type { AuthContext } from "../auth/identity";
 import { isSameOrigin, json } from "../http";
 import { describeAccess, canWrite } from "../../shared/permissions";
-import { invalidateManifest, loadManifest } from "../manifests";
-import { loadSpace, resolveSpace } from "../spaces";
-import { ensureSearchInstance } from "../search";
-import { registryStub, stateStub } from "../clients";
+import { loadManifest } from "../manifests";
+import { loadSpace } from "../spaces";
 import { isAdmin } from "../admin";
-import { contentTypeFor } from "../../shared/content-types";
-import { inlineScriptBodies } from "../../shared/inline-scripts";
-import { manifestBase } from "../../shared/manifest";
+import { MAX_UPLOAD_BYTES, decodeUploadPath } from "../../shared/upload";
+import { StashError } from "../../shared/config";
+import type { StashManifest } from "../../shared/types";
+import { writeStashManifest } from "../markdown-publish";
+import { readJson } from "./body";
 import {
-  MAX_UPLOAD_BYTES,
-  decodeUploadPath,
-  deriveEntry,
-  deriveKind,
-  htmlPathForMarkdown,
-  isMarkdownPath,
-  randomSuffix,
-  sanitizeUploadPath,
-  slugifyName,
-  suffixedName,
-  titleFromFilename,
-  titleFromHtml,
-} from "../../shared/upload";
-import {
-  MEMBERS_ONLY,
-  StashError,
-  compileAccessInput,
-  compileCspInput,
-} from "../../shared/config";
-import {
-  DEFAULT_MAX_STATE_BYTES,
-  MANIFEST_SCHEMA_VERSION,
-  STASH_NAME_RE,
-  type CompiledAccess,
-  type StashFile,
-  type StashManifest,
-} from "../../shared/types";
-import {
-  makeStashFile,
-  renderMarkdownSource,
-  withStashFile,
-  writeStashManifest,
-} from "../markdown-publish";
-import { folderField, readJson, stringField } from "./body";
-import { createVersion } from "../versions";
-import { parseIfMatch } from "../../shared/versions";
-
-const MAX_FILES = 500;
-const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
+  applyFileChanges,
+  applyMetadataPatch,
+  createAndPublishStash,
+  deleteStashObjects,
+} from "../publish";
 
 function forbidden(message: string): Response {
   return json({ error: "forbidden", message }, { status: 403 });
@@ -66,30 +32,11 @@ function badRequest(message: string): Response {
   return json({ error: "bad_request", message }, { status: 400 });
 }
 
-async function sha256Base64(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  let binary = "";
-  for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte);
-  return btoa(binary);
+function stashUrl(name: string): string {
+  return `/s/${name}/`;
 }
 
-function normalizeContentType(header: string | null, path: string): string {
-  const supplied = header?.split(";")[0]?.trim().toLowerCase() ?? "";
-  const type = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(supplied) ? supplied : contentTypeFor(path);
-  if (
-    (type.startsWith("text/") ||
-      type === "application/javascript" ||
-      type === "application/json" ||
-      type === "image/svg+xml") &&
-    !type.includes("charset")
-  ) {
-    return `${type}; charset=utf-8`;
-  }
-  return type;
-}
-
-
-export function requireAdmin(env: Env, manifest: StashManifest, auth: AuthContext): Response | null {
+export function requireAdmin(env: Env, _manifest: StashManifest, auth: AuthContext): Response | null {
   if (!auth.identity) return unauthorized();
   if (!isAdmin(env, auth.identity)) {
     return forbidden("Only stache admins can create, update or delete staches.");
@@ -113,20 +60,6 @@ export async function requireWritableSpace(
     return forbidden("You cannot write in this space.");
   }
   return null;
-}
-
-async function allocateName(env: Env, seed: string, exact: boolean): Promise<string> {
-  if (exact && STASH_NAME_RE.test(seed) && !(await loadManifest(env, seed))) return seed;
-  const base = slugifyName(seed);
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const candidate = suffixedName(base, randomSuffix());
-    if (STASH_NAME_RE.test(candidate) && !(await loadManifest(env, candidate))) return candidate;
-  }
-  throw new StashError("could not find a free stache name; try a different one");
-}
-
-function stashUrl(name: string): string {
-  return `/s/${name}/`;
 }
 
 /**
@@ -155,85 +88,28 @@ export async function handleCreateStash(
     throw error;
   }
 
-  try {
-    const requestedName = stringField(body.name, "name", 64) ?? "";
-    const requestedSeed = stringField(body.seed, "seed", 64) ?? "";
-    const title = stringField(body.title, "title") ?? "";
-    const description = stringField(body.description, "description", 1000) ?? "";
-    const folder = folderField(body.folder) ?? "";
-    const requestedSpace = stringField(body.space, "space", 64);
-    const space = await resolveSpace(env, identity, requestedSpace);
-    if (!space) {
-      return json({ error: "not_found", message: "No such space." }, { status: 404 });
-    }
-    if (!canWrite(space, identity, true)) {
-      return forbidden("You cannot create staches in this space.");
-    }
-    if (body.exact !== undefined && typeof body.exact !== "boolean") {
-      throw new StashError("exact must be true or false");
-    }
-    const exact = body.exact === true;
-    let access: CompiledAccess;
-    const compiled = compileAccessInput(body.access);
-    if (compiled) {
-      access = compiled;
-    } else if (body.public === true) {
-      access = { ...MEMBERS_ONLY, public: true };
-    } else {
-      access = { ...MEMBERS_ONLY };
-    }
-
-    // A name is a seed, not a lease on a URL: even a supplied name gets the
-    // four-character suffix unless the caller asks for it verbatim with
-    // `exact: true`. That stops the fifth "LP docs" from squatting the slug.
-    const seed = requestedName || requestedSeed || title || "stache";
-    const name = await allocateName(env, seed, exact);
-
-    const csp = compileCspInput(body.csp, { mode: "artifact", connect: [], images: [] });
-
-    const manifest: StashManifest = {
-      schemaVersion: MANIFEST_SCHEMA_VERSION,
-      name,
-      space: space.id,
-      title,
-      description,
-      kind: "file",
-      folder,
-      entry: "",
-      entryMode: "auto",
-      buildId: "",
-      builtAt: new Date().toISOString(),
-      tags: [],
-      files: [],
-      access,
-      state: {
-        enabled: true,
-        maxBytes: DEFAULT_MAX_STATE_BYTES,
-        // The creator may write state; everyone else must be granted it.
-        write: { public: false, members: false, emails: [identity.email], roles: [] },
-      },
-      csp: { ...csp, scriptHashes: [] },
-    };
-
-    await writeStashManifest(env, manifest);
-
+  const created = await createAndPublishStash(env, identity, body);
+  if (!created.ok) {
     return json(
-      {
-        name,
-        space: manifest.space,
-        title: manifest.title,
-        folder: manifest.folder ?? "",
-        url: stashUrl(name),
-        upload: { method: "PUT", path: `/api/stashes/${name}/files/<path>` },
-        source: "upload",
-        visibility: access.public ? "public" : "private",
-      },
-      { status: 201 },
+      { error: created.error, message: created.message },
+      { status: created.status },
     );
-  } catch (error) {
-    if (error instanceof StashError) return badRequest(error.message);
-    throw error;
   }
+  const { manifest } = created;
+  return json(
+    {
+      name: manifest.name,
+      space: manifest.space,
+      title: manifest.title,
+      folder: manifest.folder ?? "",
+      url: stashUrl(manifest.name),
+      upload: { method: "PUT", path: `/api/stashes/${manifest.name}/files/<path>` },
+      source: "upload",
+      visibility: manifest.access.public ? "public" : "private",
+      ...(manifest.provenance ? { provenance: manifest.provenance } : {}),
+    },
+    { status: 201 },
+  );
 }
 
 /**
@@ -261,21 +137,6 @@ export async function handleUpload(
   const path = decodeUploadPath(rawPathname);
   if (!path) return badRequest("That file path is not valid.");
 
-  // Optional compare-and-swap: an agent can say "only overwrite the build I
-  // read" and get a 409 instead of silently clobbering a newer human edit.
-  const ifMatch = parseIfMatch(request.headers.get("if-match"));
-  if (ifMatch && ifMatch !== manifest.buildId) {
-    return json(
-      {
-        error: "conflict",
-        message: "This stache changed since you read it.",
-        buildId: manifest.buildId,
-        updatedAt: manifest.builtAt,
-      },
-      { status: 409 },
-    );
-  }
-
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
     return json({ error: "too_large", maxBytes: MAX_UPLOAD_BYTES }, { status: 413 });
@@ -287,137 +148,39 @@ export async function handleUpload(
     return json({ error: "too_large", maxBytes: MAX_UPLOAD_BYTES }, { status: 413 });
   }
 
-  const currentPaths = new Set(manifest.files.map((file) => file.path));
-  const nextPaths = new Set(currentPaths);
-  nextPaths.add(path);
-  if (isMarkdownPath(path)) nextPaths.add(htmlPathForMarkdown(path));
-  const additions = [...nextPaths].filter((candidate) => !currentPaths.has(candidate)).length;
-  if (manifest.files.length + additions > MAX_FILES) {
-    return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
-  }
-  const total = manifest.files.reduce((sum, file) => sum + file.size, 0);
-  if (total + bytes.byteLength > MAX_TOTAL_BYTES) {
-    return json({ error: "too_large", maxBytes: MAX_TOTAL_BYTES }, { status: 413 });
-  }
-
-  const base = manifestBase(manifest);
-  const entryMode = manifest.entryMode ?? "auto";
-  const writes: { path: string; bytes: Uint8Array; contentType: string }[] = [];
-  let files = [...manifest.files];
-  let kind = manifest.kind;
-  let entry = manifest.entry;
-  let title = manifest.title;
-  let description = manifest.description;
-  const scriptHashes = new Set(manifest.csp.scriptHashes);
-
-  if (isMarkdownPath(path)) {
-    const source = new TextDecoder().decode(bytes);
-    const rendered = renderMarkdownSource({
-      stash: name,
-      path,
-      source,
-      description,
-      builtAt: new Date().toISOString(),
-    });
-    for (const write of rendered.files) {
-      const file = await makeStashFile(write.path, write.bytes, write.contentType);
-      writes.push(write);
-      files = withStashFile(files, file);
-    }
-    // The document names the stache when it has no title yet. A title given at
-    // create time, with PATCH, or in the browser is never overwritten by a
-    // later upload; rename with `PATCH /api/stashes/<slug>`.
-    if (!title) title = rendered.title;
-    if (rendered.description) description = rendered.description;
-  } else {
-    const contentType = normalizeContentType(request.headers.get("content-type"), path);
-    let documentTitle = "";
-    if (contentType.startsWith("text/html")) {
-      const html = new TextDecoder().decode(bytes);
-      documentTitle = titleFromHtml(html);
-      for (const body of inlineScriptBodies(html)) {
-        scriptHashes.add(`sha256-${await sha256Base64(body)}`);
-      }
-    }
-    const file = await makeStashFile(path, bytes, contentType);
-    writes.push({ path, bytes, contentType });
-    files = withStashFile(files, file);
-    // A single-file report usually has a real `<title>` even when it is stored
-    // as `index.html`; only fall back to the filename when it does not.
-    if (!title) title = documentTitle || titleFromFilename(path);
+  const applied = await applyFileChanges(env, manifest, auth.identity.email, {
+    uploads: [{ path, bytes, contentType: request.headers.get("content-type") }],
+    ifMatch: request.headers.get("if-match"),
+  });
+  if (!applied.ok) {
+    const payload: Record<string, unknown> = {
+      error: applied.error,
+      message: applied.message,
+    };
+    if (applied.buildId !== undefined) payload.buildId = applied.buildId;
+    if (applied.updatedAt !== undefined) payload.updatedAt = applied.updatedAt;
+    if (applied.maxBytes !== undefined) payload.maxBytes = applied.maxBytes;
+    if (applied.maxFiles !== undefined) payload.maxFiles = applied.maxFiles;
+    return json(payload, { status: applied.status });
   }
 
-  if (files.length > MAX_FILES) {
-    return json({ error: "too_many_files", maxFiles: MAX_FILES }, { status: 413 });
-  }
-
-  // History: an overwrite snapshots the bytes it replaces, so a bad iteration
-  // is always one click away from the previous good version. Bounded at 10;
-  // never triggered by editor keystrokes.
-  let versionId: string | null = null;
-  if (manifest.files.some((file) => file.path === path)) {
-    const version = await createVersion(env, manifest, {
-      paths: [path],
-      createdBy: auth.identity.email,
-      reason: "overwrite",
-    });
-    versionId = version?.id ?? null;
-  }
-
-  for (const write of writes) {
-    await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
-      httpMetadata: { contentType: write.contentType },
-    });
-  }
-
-  manifest.files = files;
-  manifest.entryMode = entryMode;
-  manifest.entry = deriveEntry(files, entry, entryMode);
-  manifest.kind = deriveKind(files, manifest.entry, kind);
-  manifest.title = title;
-  manifest.description = description;
-  manifest.csp = { ...manifest.csp, scriptHashes: [...scriptHashes] };
-  await writeStashManifest(env, manifest);
-
-  // First upload in a space provisions its AI Search instance. Failures are
-  // recorded on the space and never block the upload itself.
-  try {
-    const space = await loadSpace(env, manifest.space);
-    if (space) await ensureSearchInstance(env, space);
-  } catch (error) {
-    console.error("search provision failed", error instanceof Error ? error.message : error);
-  }
-
-  if (isMarkdownPath(path)) {
-    // A CLI/API push replaced the source under a live editor. Drop the Yjs
-    // document so the next open re-seeds from the new markdown.
-    try {
-      const sha256 = manifest.files.find((file) => file.path === path)?.sha256 ?? "";
-      await stateStub(env, manifest.name).onExternalMarkdownUpdate(sha256);
-    } catch (error) {
-      console.error(
-        "collab reset failed",
-        error instanceof Error ? error.message : error,
-      );
-    }
-  }
-
+  const updated = applied.manifest;
   return json(
     {
-      name: manifest.name,
-      space: manifest.space,
-      folder: manifest.folder ?? "",
-      url: stashUrl(manifest.name),
-      buildId: manifest.buildId,
-      kind: manifest.kind,
-      entry: manifest.entry,
-      entryMode: manifest.entryMode ?? "auto",
-      files: manifest.files.map((file) => ({
+      name: updated.name,
+      space: updated.space,
+      folder: updated.folder ?? "",
+      url: stashUrl(updated.name),
+      buildId: updated.buildId,
+      kind: updated.kind,
+      entry: updated.entry,
+      entryMode: updated.entryMode ?? "auto",
+      files: updated.files.map((file) => ({
         path: file.path,
         size: file.size,
         contentType: file.contentType,
       })),
-      versionId,
+      versionId: applied.versionId,
     },
     { status: 200 },
   );
@@ -441,46 +204,21 @@ export async function handleDeleteFile(
 
   const path = decodeUploadPath(rawPathname);
   if (!path) return badRequest("That file path is not valid.");
-  if (!manifest.files.some((file) => file.path === path)) {
-    return json({ error: "not_found", message: `No file “${path}”.` }, { status: 404 });
-  }
 
-  const base = manifestBase(manifest);
-  const removedPaths = [path];
-  // Deleting a `.md` source also removes the page rendered from it; leaving a
-  // stale `.html` behind would keep serving content the admin deleted.
-  if (isMarkdownPath(path)) {
-    const rendered = htmlPathForMarkdown(path);
-    if (manifest.files.some((file) => file.path === rendered)) removedPaths.push(rendered);
-  }
-
-  const version = await createVersion(env, manifest, {
-    paths: removedPaths,
-    createdBy: auth.identity.email,
-    reason: "delete",
+  const applied = await applyFileChanges(env, manifest, auth.identity.email, {
+    deletePaths: [path],
   });
-
-  for (const removed of removedPaths) {
-    await env.STACHE_BUCKET.delete(`${base}/${removed}`);
+  if (!applied.ok) {
+    return json({ error: applied.error, message: applied.message }, { status: applied.status });
   }
-
-  manifest.files = manifest.files.filter((file) => !removedPaths.includes(file.path));
-  const entryMode = manifest.entryMode ?? "auto";
-  if (entryMode === "pinned" && manifest.entry && removedPaths.includes(manifest.entry)) {
-    // The pinned landing page is gone; go back to deriving it.
-    manifest.entryMode = "auto";
-  }
-  manifest.entry = deriveEntry(manifest.files, manifest.entry, manifest.entryMode ?? "auto");
-  manifest.kind = deriveKind(manifest.files, manifest.entry, manifest.kind);
-  await writeStashManifest(env, manifest);
 
   return json({
-    name: manifest.name,
-    entry: manifest.entry,
-    entryMode: manifest.entryMode ?? "auto",
-    removed: removedPaths,
-    versionId: version?.id ?? null,
-    files: manifest.files.map((file) => ({ path: file.path, size: file.size })),
+    name: applied.manifest.name,
+    entry: applied.manifest.entry,
+    entryMode: applied.manifest.entryMode ?? "auto",
+    removed: applied.removed,
+    versionId: applied.versionId,
+    files: applied.manifest.files.map((file) => ({ path: file.path, size: file.size })),
   });
 }
 
@@ -513,89 +251,7 @@ export async function handleUpdateStash(
   }
 
   try {
-    const title = stringField(body.title, "title");
-    const description = stringField(body.description, "description", 1000);
-    const folder = folderField(body.folder);
-    const tags = Array.isArray(body.tags)
-      ? body.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean).slice(0, 12)
-      : undefined;
-    const access = compileAccessInput(body.access);
-    if (
-      body.entryMode !== undefined &&
-      body.entryMode !== "auto" &&
-      body.entryMode !== "pinned"
-    ) {
-      throw new StashError("entryMode must be auto or pinned");
-    }
-    if (body.entry !== undefined && typeof body.entry !== "string") {
-      throw new StashError("entry must be a file path");
-    }
-
-    if (title !== undefined) manifest.title = title;
-    if (description !== undefined) manifest.description = description;
-    if (folder !== undefined) manifest.folder = folder;
-    if (tags !== undefined) manifest.tags = tags;
-    if (access) manifest.access = access;
-    if (body.public === true) manifest.access = { ...manifest.access, public: true };
-    if (body.public === false) manifest.access = { ...manifest.access, public: false };
-
-    if (typeof body.entry === "string") {
-      const requested = body.entry.trim();
-      if (requested === "") {
-        // An empty pinned entry means "always show the folder view".
-        manifest.entry = "";
-        manifest.entryMode = "pinned";
-      } else {
-        const sanitized = sanitizeUploadPath(requested.replace(/^\/+/, ""));
-        if (!sanitized) throw new StashError("entry must be a valid file path");
-        const target = isMarkdownPath(sanitized) ? htmlPathForMarkdown(sanitized) : sanitized;
-        if (!manifest.files.some((file) => file.path === target)) {
-          throw new StashError(`No file “${requested}” in this stache.`);
-        }
-        manifest.entry = target;
-        manifest.entryMode = "pinned";
-      }
-    } else if (body.entryMode === "auto") {
-      manifest.entryMode = "auto";
-      manifest.entry = deriveEntry(manifest.files, null, "auto");
-    } else if (body.entryMode === "pinned") {
-      if (manifest.entry && !manifest.files.some((file) => file.path === manifest.entry)) {
-        throw new StashError("that pinned entry no longer exists in this stache");
-      }
-      manifest.entryMode = "pinned";
-    }
-    manifest.kind = deriveKind(manifest.files, manifest.entry, manifest.kind);
-
-    if (body.state !== undefined) {
-      if (!body.state || typeof body.state !== "object" || Array.isArray(body.state)) {
-        throw new StashError("state must be a mapping");
-      }
-      const raw = body.state as { enabled?: unknown; write?: unknown };
-      if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
-        throw new StashError("state.enabled must be true or false");
-      }
-      let write = manifest.state.write;
-      if (raw.write === true) write = { ...MEMBERS_ONLY };
-      else if (raw.write === false || raw.write === null) write = null;
-      else if (raw.write !== undefined) {
-        if (typeof raw.write !== "object" || Array.isArray(raw.write)) {
-          throw new StashError("state.write must be true, false or a mapping");
-        }
-        write = compileAccessInput(raw.write, "state.write") ?? null;
-      }
-      const enabled = typeof raw.enabled === "boolean" ? raw.enabled : manifest.state.enabled;
-      manifest.state = { ...manifest.state, enabled, write: enabled ? write : null };
-    }
-
-    if (body.csp !== undefined) {
-      const nextCsp = compileCspInput(body.csp, {
-        mode: manifest.csp.mode,
-        connect: manifest.csp.connect,
-        images: manifest.csp.images,
-      });
-      manifest.csp = { ...manifest.csp, ...nextCsp };
-    }
-
+    applyMetadataPatch(manifest, body);
     await writeStashManifest(env, manifest);
   } catch (error) {
     if (error instanceof StashError) return badRequest(error.message);
@@ -614,6 +270,7 @@ export async function handleUpdateStash(
     access: manifest.access,
     accessSummary: describeAccess(manifest.access),
     state: manifest.state,
+    ...(manifest.provenance ? { provenance: manifest.provenance } : {}),
     url: stashUrl(manifest.name),
   });
 }
@@ -638,29 +295,5 @@ export async function handleDeleteStash(
     }
   }
 
-  let objects = 0;
-  for (const prefix of [
-    `stashes/${manifest.name}/`,
-    `spaces/${manifest.space}/stashes/${manifest.name}/`,
-  ]) {
-    let cursor: string | undefined;
-    for (;;) {
-      const page = await env.STACHE_BUCKET.list({ prefix, cursor });
-      for (const object of page.objects) {
-        await env.STACHE_BUCKET.delete(object.key);
-        objects += 1;
-      }
-      if (!page.truncated || !page.cursor) break;
-      cursor = page.cursor;
-    }
-  }
-
-  invalidateManifest(name);
-  try {
-    await registryStub(env).remove(name);
-  } catch (error) {
-    console.error("registry remove failed", error instanceof Error ? error.message : error);
-  }
-
-  return json({ deleted: true, name, space: manifest.space, objects });
+  return json(await deleteStashObjects(env, manifest));
 }
