@@ -149,8 +149,11 @@ without a migration step.
 
 `StashRegistry` scans the bucket every 15 seconds and caches both the listing and
 the space records; uploads, space writes and deletes also update it directly, so
-a new stache or space appears immediately rather than after the next scan. A
-stache disappears when its manifest disappears.
+a new stache or space appears immediately rather than after the next scan. Each
+listing entry also carries a compact `files` array (`path`, `size`,
+`contentType`) derived from the manifest so `glob_files` needs no R2 reads; if
+an older cached entry lacks it, callers fall back to the manifest. A stache
+disappears when its manifest disappears.
 
 `StashState` object ids mix in `STATE_GENERATION` (`src/clients.ts`), so a reused
 stache name after a bucket wipe cannot inherit old state, audit rows or a stale
@@ -304,6 +307,13 @@ the provider token's hour.
   DCR backed by `TokenStore`. OAuth access tokens (`stache_mcp_…`, 1 hour) are
   audience-bound to `<origin>/mcp` (rejected on `/api/*`), and refresh tokens
   (`stache_rt_…`, 30 days) rotate on use with family revocation on replay.
+  File tools (`glob_files`, `grep_files`, `read_file`, `query_csv`) require
+  `stache:read` plus live `canRead`; edits (`edit_file`, `write_file`,
+  `edit_csv`) require `stache:write`, admin status and `canWrite`, and route
+  through `applyFileChanges` (versions, markdown rendering, registry upsert).
+- `grep_files` reads text bodies straight from R2 in parallel batches (no
+  secondary search index to sync); `glob_files` uses the registry's cached
+  file list. Both skip generated `.html` mirrors of `.md` files.
 - CSRF: cookie writes need `X-Stache-CSRF: 1` and a matching `Origin`. Bearer
   writes do not, because a bearer token is not ambient.
 - CSP: `default-src 'none'`, inline styles allowed, scripts only by hash or
@@ -319,9 +329,16 @@ the provider token's hour.
 
 - **Same origin by default.** Content and session share an origin unless you set
   `CONTENT_ORIGIN`. Only admins upload in v1, so the content is trusted.
-- **No file history.** Re-uploading a path replaces it in place. Use a new slug
-  when you need an archive.
-- **Last write wins on files.** State has CAS and merge patches; files do not.
+- **Bounded file history, not branches.** Replacing or deleting a path snapshots
+  the previous bytes (last 10 versions); edits still replace in place.
+- **Optimistic concurrency, not locks.** `If-Match` / `ifMatch` rejects stale
+  writes when supplied; without it HTTP uploads are last-write-wins.
+  Read-modify-write MCP tools (`edit_file`, `write_file`, `edit_csv`) always
+  CAS against the manifest buildId they read: `applyFileChanges` re-reads
+  `latest.json` from R2 before mutating and commits the manifest with an R2
+  `onlyIf` ETag precondition, returning `409 conflict` if another writer won.
+  R2 has no cross-object transaction, so file bodies are written before the
+  conditional manifest commit.
 - **Stash state is not versioned with files.** Re-uploads leave it alone.
 - **Roles are snapshotted on tokens.** Email rules are always live.
 - **One device code at a time per terminal.** The first successful poll wins.
@@ -339,7 +356,8 @@ src/api/                device flow, spaces, stashes, folders, upload, state
 src/durable/             StashState, TokenStore, StashRegistry
 src/pages/               layout, home, frame, gate, tokens, activate, error
 src/markdown-publish.ts upload/save → markdown render → manifest
-shared/                 markdown, permissions, manifests, folders, spaces, types
+shared/                 markdown, permissions, manifests, folders, spaces, types,
+                        glob, edit, csv, text-files
 editor/                 TipTap + Yjs client and provider
 scripts/build-editor.mjs  esbuild bundle → src/generated/
 tests/                   vitest

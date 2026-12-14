@@ -26,6 +26,8 @@ describe("agent guide", () => {
     expect(guide).toContain("ADMIN_EMAILS");
     expect(guide).toContain("https://stache.example/mcp");
     expect(guide).toContain("publish_stache");
+    expect(guide).toContain("edit_file");
+    expect(guide).toContain("query_csv");
   });
 
   it("tells agents to name a stache and how to rename it", () => {

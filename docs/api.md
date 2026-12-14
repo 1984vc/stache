@@ -460,12 +460,31 @@ directly by the Worker on the shell origin.
   Connected clients can be revoked at `/settings/tokens` or via `POST /oauth/revoke`.
 - **Scopes:** `stache:read` and `stache:write`. Scopes only narrow an account's
   live permissions (`canRead`, `canWrite`, `canWriteState`, `isAdmin`).
-- **Tools:** `list_spaces`, `list_staches`, `get_stache`, `read_file`,
-  `search_staches`, `publish_stache` (one-shot create + multi-file upload with
-  optional `provenance: { agent, sourceUrl }`), `update_stache` (metadata +
-  files + `ifMatch`), `delete_stache`, `get_state`, `patch_state`,
-  `list_comments`, `add_comment`, `resolve_comment`, `list_versions`,
-  `restore_version`.
+- **Tools:** `list_spaces`, `list_staches`, `get_stache`, `read_file` (with
+  optional 1-based `offset`/`limit` line slicing), `glob_files`, `grep_files`,
+  `edit_file`, `write_file`, `query_csv`, `edit_csv`, `search_staches`,
+  `publish_stache` (one-shot create + multi-file upload with optional
+  `provenance: { agent, sourceUrl }`), `update_stache` (metadata + files +
+  `ifMatch`), `delete_stache`, `get_state`, `patch_state`, `list_comments`,
+  `add_comment`, `resolve_comment`, `list_versions`, `restore_version`.
+- **Agent file tools:** `glob_files` matches file paths from the cached
+  `StashRegistry` listing (no R2 body reads; generated `.html` mirrors of `.md`
+  are omitted). `grep_files` scans text files directly from R2 in parallel
+  (skipping binaries, files over 1 MiB and generated `.html`; up to 400
+  candidate files per call, with `truncated` and a hint when narrowed filters
+  are needed). `read_file`, `edit_file`, `write_file`, `query_csv` and
+  `edit_csv` are permission-checked (`canRead`/`canWrite`) and all writes route
+  through `applyFileChanges` with version snapshots, auto-rendered markdown and
+  optional `ifMatch` CAS. `edit_file` uses exact `oldString`/`newString`
+  (unique unless `replaceAll: true`), `edits[]`, or `append`/`prepend`.
+  `query_csv`/`edit_csv` implement generic RFC 4180 CSV (first row is header;
+  `edit_csv` supports `addColumns`, `updates` by 1-based data row, `deleteRows`,
+  keyed `upsert`, and `append`; delimiter, BOM, line endings and trailing
+  newline are preserved; unclosed quotes are rejected as `bad_request`).
+  Invalid glob patterns return `bad_request`; `read_file` slices preserve CRLF
+  line endings so copied text matches in `edit_file`; no-op edits return
+  `unchanged: true` without creating a version snapshot; `write_file` accepts
+  up to 10 MiB per MCP call.
 - **Resources:** `stache://guide` and `stache://{name}/{path}`.
 
 ## Live editing (WebSocket)

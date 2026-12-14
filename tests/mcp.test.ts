@@ -22,18 +22,28 @@ const { TokenStore } = await import("../src/durable/tokens");
 const { default: worker } = await import("../src/index");
 
 class MemoryBucket {
-  readonly store = new Map<string, { bytes: Uint8Array; contentType: string }>();
+  readonly store = new Map<string, { bytes: Uint8Array; contentType: string; etag: string }>();
+  private etagCounter = 0;
 
   async put(
     key: string,
     value: Uint8Array | string,
-    options?: { httpMetadata?: { contentType?: string } },
+    options?: { httpMetadata?: { contentType?: string }; onlyIf?: { etagMatches?: string } },
   ) {
+    const expectedEtag = options?.onlyIf?.etagMatches;
+    if (expectedEtag !== undefined) {
+      const existing = this.store.get(key);
+      if (!existing || existing.etag !== expectedEtag) return null;
+    }
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+    this.etagCounter += 1;
+    const etag = `etag-${this.etagCounter}`;
     this.store.set(key, {
       bytes,
       contentType: options?.httpMetadata?.contentType ?? "application/octet-stream",
+      etag,
     });
+    return { key, etag };
   }
 
   async get(key: string) {
@@ -42,6 +52,7 @@ class MemoryBucket {
     return {
       key,
       size: found.bytes.byteLength,
+      etag: found.etag,
       body: found.bytes,
       async arrayBuffer() {
         return found.bytes.buffer.slice(
@@ -353,6 +364,7 @@ async function callTool(
 describe("Remote MCP endpoint (/mcp)", () => {
   let env: Env;
   let store: InstanceType<typeof TokenStore>;
+  let bucket: MemoryBucket;
   let aliceToken: string;
   let bobToken: string;
   let memberToken: string;
@@ -360,7 +372,7 @@ describe("Remote MCP endpoint (/mcp)", () => {
 
   beforeEach(async () => {
     invalidateSpace("1984");
-    ({ env, store } = makeHarness());
+    ({ env, store, bucket } = makeHarness());
     aliceToken = await mintPat(store, ADMIN_A, "alice");
     bobToken = await mintPat(store, ADMIN_B, "bob");
     memberToken = await mintPat(store, MEMBER, "member");
@@ -427,6 +439,12 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(names).toContain("update_stache");
     expect(names).toContain("get_stache");
     expect(names).toContain("read_file");
+    expect(names).toContain("glob_files");
+    expect(names).toContain("grep_files");
+    expect(names).toContain("edit_file");
+    expect(names).toContain("write_file");
+    expect(names).toContain("query_csv");
+    expect(names).toContain("edit_csv");
     expect(names).toContain("search_staches");
     expect(names).toContain("get_state");
     expect(names).toContain("patch_state");
@@ -604,6 +622,9 @@ describe("Remote MCP endpoint (/mcp)", () => {
       ["delete_stache", { name: "shared-doc" }],
       ["patch_state", { name: "shared-doc", patch: { a: 1 } }],
       ["add_comment", { name: "shared-doc", body: "nope" }],
+      ["edit_file", { name: "shared-doc", path: "doc.md", oldString: "Shared", newString: "Nope" }],
+      ["write_file", { name: "shared-doc", path: "extra.txt", content: "nope" }],
+      ["edit_csv", { name: "shared-doc", path: "rows.csv", append: [["a"]] }],
     ] as const) {
       const res = await callTool(env, readOnlyToken, tool, args as Record<string, unknown>);
       expect(res.isError).toBe(true);
@@ -617,6 +638,9 @@ describe("Remote MCP endpoint (/mcp)", () => {
       ["update_stache", { name: "shared-doc", title: "Nope" }],
       ["delete_stache", { name: "shared-doc" }],
       ["search_staches", { query: "shared" }],
+      ["edit_file", { name: "shared-doc", path: "doc.md", oldString: "Shared", newString: "Nope" }],
+      ["write_file", { name: "shared-doc", path: "extra.txt", content: "nope" }],
+      ["edit_csv", { name: "shared-doc", path: "rows.csv", append: [["a"]] }],
     ] as const) {
       const res = await callTool(env, memberToken, tool, args as Record<string, unknown>);
       expect(res.isError).toBe(true);
@@ -638,5 +662,689 @@ describe("Remote MCP endpoint (/mcp)", () => {
 
     invalidateManifest("shared-doc");
     invalidateManifest("alice-secret");
+  });
+
+  it("supports glob_files, grep_files, read_file slicing, edit_file and write_file", async () => {
+    const published = await callTool(env, aliceToken, "publish_stache", {
+      space: "1984",
+      name: "brain-notes",
+      exact: true,
+      title: "Brain notes",
+      folder: "brain/notes",
+      files: [
+        {
+          path: "docs/plan.md",
+          content: "# Plan\n\nline one\nline two needs updating\nline three\n",
+        },
+        { path: "docs/archive/old.md", content: "# Old\n\nstale mention of line two\n" },
+        {
+          path: "data/rows.csv",
+          content: 'id,title,status,notes\n1,"Fix, bug",open,"line one\nline two"\n2,Ship,done,\n',
+        },
+        { path: "notes.txt", content: "alpha alpha find me\n" },
+        { path: "raw.html", content: "<!doctype html><html><body>hello</body></html>" },
+        {
+          path: "assets/chart.png",
+          content: btoa("fake-png-bytes"),
+          encoding: "base64",
+          contentType: "image/png",
+        },
+      ],
+    });
+    expect(published.isError).toBe(false);
+    expect((published.data.files as { path: string }[]).map((file) => file.path)).toContain(
+      "docs/plan.html",
+    );
+    const startBuildId = String(published.data.buildId);
+
+    await callTool(env, aliceToken, "publish_stache", {
+      space: "1984",
+      name: "elsewhere",
+      exact: true,
+      title: "Elsewhere",
+      folder: "misc",
+      files: [{ path: "x.md", content: "# X\n" }],
+    });
+
+    // glob_files: cached listing, basename matching, generated HTML excluded.
+    const globMd = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      pattern: "**/*.md",
+    });
+    expect(globMd.isError).toBe(false);
+    const mdPaths = (globMd.data.matches as { stash: string; path: string }[]).map(
+      (match) => `${match.stash}:${match.path}`,
+    );
+    expect(mdPaths).toContain("brain-notes:docs/plan.md");
+    expect(mdPaths).toContain("brain-notes:docs/archive/old.md");
+    expect(mdPaths).toContain("elsewhere:x.md");
+    const globHtml = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      pattern: "**/*.html",
+    });
+    const htmlPaths = (globHtml.data.matches as { stash: string; path: string }[]).map(
+      (match) => `${match.stash}:${match.path}`,
+    );
+    expect(htmlPaths).toContain("brain-notes:raw.html");
+    expect(htmlPaths).not.toContain("brain-notes:docs/plan.html");
+
+    const globCsv = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      pattern: "*.csv",
+    });
+    expect((globCsv.data.matches as { path: string }[])[0]?.path).toBe("data/rows.csv");
+    expect(globCsv.data.matches).toHaveLength(1);
+
+    const globFolder = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      folder: "brain/notes",
+      pattern: "**/*",
+    });
+    expect((globFolder.data.matches as { stash: string }[]).every((m) => m.stash === "brain-notes")).toBe(
+      true,
+    );
+    const globMisc = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      folder: "misc",
+      pattern: "**/*",
+    });
+    expect((globMisc.data.matches as { stash: string }[]).map((m) => m.stash)).toEqual(["elsewhere"]);
+    const globTruncated = await callTool(env, aliceToken, "glob_files", {
+      space: "1984",
+      pattern: "**/*",
+      limit: 1,
+    });
+    expect(globTruncated.data.truncated).toBe(true);
+    expect((globTruncated.data.matches as unknown[]).length).toBe(1);
+
+    // grep_files: direct R2 scan, skips generated HTML and binaries.
+    const grep = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "needs updating",
+    });
+    expect(grep.isError).toBe(false);
+    const grepMatches = grep.data.matches as {
+      stash: string;
+      path: string;
+      line: number;
+      column: number;
+      text: string;
+    }[];
+    expect(grepMatches).toHaveLength(1);
+    expect(grepMatches[0]).toMatchObject({
+      stash: "brain-notes",
+      path: "docs/plan.md",
+      line: 4,
+      column: 10,
+      text: "line two needs updating",
+    });
+    expect(grep.data.truncated).toBe(false);
+
+    const grepCase = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "LINE TWO",
+      literal: true,
+      ignoreCase: true,
+    });
+    expect((grepCase.data.matches as { path: string }[]).map((m) => m.path).sort()).toEqual([
+      "data/rows.csv",
+      "docs/archive/old.md",
+      "docs/plan.md",
+    ]);
+    const grepInclude = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "line two",
+      include: "notes/**",
+    });
+    expect(grepInclude.data.matches).toHaveLength(0);
+    const grepLimit = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "line",
+      limit: 1,
+    });
+    expect(grepLimit.data.truncated).toBe(true);
+    expect(grepLimit.data.matchLimitHit).toBe(true);
+    const grepBadRegex = await callTool(env, aliceToken, "grep_files", { pattern: "(" });
+    expect(grepBadRegex.data.error).toBe("bad_request");
+    const badGlob = await callTool(env, aliceToken, "glob_files", { space: "1984", pattern: "[z-a]" });
+    expect(badGlob.isError).toBe(true);
+    expect(badGlob.data.error).toBe("bad_request");
+    const badInclude = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      pattern: "line",
+      include: "[z-a]",
+    });
+    expect(badInclude.isError).toBe(true);
+    expect(badInclude.data.error).toBe("bad_request");
+    const grepTrailing = await callTool(env, aliceToken, "grep_files", {
+      space: "1984",
+      stash: "brain-notes",
+      pattern: "^$",
+      include: "notes.txt",
+    });
+    expect(grepTrailing.isError).toBe(false);
+    expect(grepTrailing.data.matches).toHaveLength(0);
+
+    // Read scope can use glob/grep; personal space stays private to its owner.
+    expect((await callTool(env, readOnlyToken, "glob_files", { space: "1984", pattern: "**/*" })).isError).toBe(
+      false,
+    );
+    expect((await callTool(env, readOnlyToken, "grep_files", { space: "1984", pattern: "Plan" })).isError).toBe(
+      false,
+    );
+    const alicePersonal = await callTool(env, aliceToken, "publish_stache", {
+      space: "me",
+      name: "alice-brain",
+      exact: true,
+      title: "Alice brain",
+      files: [{ path: "secret.md", content: "personal secret token\n" }],
+    });
+    expect(alicePersonal.isError).toBe(false);
+    const bobGlob = await callTool(env, bobToken, "glob_files", { pattern: "**/*" });
+    expect(
+      (bobGlob.data.matches as { stash: string }[]).some((match) => match.stash === "alice-brain"),
+    ).toBe(false);
+    const bobGrep = await callTool(env, bobToken, "grep_files", { pattern: "personal secret" });
+    expect(bobGrep.data.matches).toHaveLength(0);
+    const bobGlobStash = await callTool(env, bobToken, "glob_files", {
+      stash: "alice-brain",
+      pattern: "**/*",
+    });
+    expect(bobGlobStash.isError).toBe(true);
+    expect(bobGlobStash.data.error).toBe("not_found");
+
+    // read_file with 1-based offset/limit line slicing.
+    const slice = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      offset: 4,
+      limit: 2,
+    });
+    expect(slice.isError).toBe(false);
+    expect(slice.data.content).toBe("line two needs updating\nline three");
+    expect(slice.data.startLine).toBe(4);
+    expect(slice.data.endLine).toBe(5);
+    expect(slice.data.hasMore).toBe(false);
+    expect(slice.data.totalLines).toBe(5);
+    const firstSlice = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      offset: 1,
+      limit: 2,
+    });
+    expect(firstSlice.data.content).toBe("# Plan\n");
+    expect(firstSlice.data.hasMore).toBe(true);
+    const badOffset = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      offset: 0,
+    });
+    expect(badOffset.data.error).toBe("bad_request");
+
+    // edit_file: CAS, exact-match failures, unique replacement, version snapshot, markdown re-render.
+    const staleEdit = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      oldString: "line three",
+      newString: "line three updated",
+      ifMatch: "wrong-build",
+    });
+    expect(staleEdit.isError).toBe(true);
+    expect(staleEdit.data.error).toBe("conflict");
+    expect(staleEdit.data.buildId).toBe(startBuildId);
+
+    const ambiguous = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      oldString: "line",
+      newString: "row",
+    });
+    expect(ambiguous.isError).toBe(true);
+    expect(ambiguous.data.error).toBe("ambiguous_match");
+
+    const missing = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      oldString: "does not exist",
+      newString: "x",
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.data.error).toBe("no_match");
+
+    const edited = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+      oldString: "line three",
+      newString: "line three updated",
+      ifMatch: startBuildId,
+    });
+    expect(edited.isError).toBe(false);
+    expect(edited.data.replacements).toBe(1);
+    expect(edited.data.versionId).toBeTruthy();
+    expect(edited.data.buildId).not.toBe(startBuildId);
+    const afterEdit = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "docs/plan.md",
+    });
+    expect(afterEdit.data.content).toContain("line three updated");
+    const generated = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "docs/plan.html",
+    });
+    expect(generated.data.content).toContain("line three updated");
+
+    const replacedAll = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      oldString: "alpha",
+      newString: "beta",
+      replaceAll: true,
+    });
+    expect(replacedAll.isError).toBe(false);
+    expect(replacedAll.data.replacements).toBe(2);
+    const sequenced = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      edits: [
+        { oldString: "beta beta", newString: "gamma" },
+        { oldString: "find me", newString: "found" },
+      ],
+    });
+    expect(sequenced.isError).toBe(false);
+    expect(sequenced.data.replacements).toBe(2);
+    const appended = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      prepend: "top\n",
+      append: "bottom\n",
+    });
+    expect(appended.isError).toBe(false);
+    expect((await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "notes.txt" })).data.content).toBe(
+      "top\ngamma found\nbottom\n",
+    );
+    const versionsBeforeNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
+    const noopEdit = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      oldString: "top",
+      newString: "top",
+    });
+    expect(noopEdit.isError).toBe(false);
+    expect(noopEdit.data.unchanged).toBe(true);
+    expect(noopEdit.data.versionId).toBeNull();
+    expect(noopEdit.data.buildId).toBe(appended.data.buildId);
+    const versionsAfterNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
+    expect((versionsAfterNoop.data.versions as unknown[]).length).toBe(
+      (versionsBeforeNoop.data.versions as unknown[]).length,
+    );
+
+    // CRLF files keep their line endings in read_file slices and edit_file.
+    const crlfWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      content: "line one\r\nline two\r\nline three\r\n",
+    });
+    expect(crlfWrite.isError).toBe(false);
+    const crlfSlice = await callTool(env, aliceToken, "read_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      offset: 2,
+      limit: 2,
+    });
+    expect(crlfSlice.isError).toBe(false);
+    expect(crlfSlice.data.content).toBe("line two\r\nline three");
+    const crlfEdit = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "crlf.txt",
+      oldString: String(crlfSlice.data.content),
+      newString: "line two\r\nLINE THREE",
+    });
+    expect(crlfEdit.isError).toBe(false);
+    expect(
+      (await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "crlf.txt" })).data.content,
+    ).toBe("line one\r\nline two\r\nLINE THREE\r\n");
+    expect(
+      (await callTool(env, aliceToken, "edit_file", {
+        name: "brain-notes",
+        path: "assets/chart.png",
+        oldString: "a",
+        newString: "b",
+      })).data.error,
+    ).toBe("bad_request");
+    const editGenerated = await callTool(env, aliceToken, "edit_file", {
+      name: "brain-notes",
+      path: "docs/plan.html",
+      oldString: "Plan",
+      newString: "Nope",
+    });
+    expect(editGenerated.data.error).toBe("bad_request");
+    expect(editGenerated.data.message).toContain("docs/plan.md");
+
+    // write_file: create new markdown + generated html, overwrite with version, CAS, guards.
+    const created = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "memory/todo.md",
+      content: "# Todo\n\n- item\n",
+    });
+    expect(created.isError).toBe(false);
+    expect(created.data.created).toBe(true);
+    expect(created.data.versionId).toBeNull();
+    expect((await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "memory/todo.md" })).data.content).toBe(
+      "# Todo\n\n- item\n",
+    );
+    expect((await callTool(env, aliceToken, "read_file", { name: "brain-notes", path: "memory/todo.html" })).isError).toBe(
+      false,
+    );
+    const overwritten = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      content: "replaced\n",
+      ifMatch: String(created.data.buildId),
+    });
+    expect(overwritten.isError).toBe(false);
+    expect(overwritten.data.created).toBe(false);
+    expect(overwritten.data.versionId).toBeTruthy();
+    const staleWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      content: "stale\n",
+      ifMatch: startBuildId,
+    });
+    expect(staleWrite.data.error).toBe("conflict");
+    expect(
+      (await callTool(env, aliceToken, "write_file", {
+        name: "brain-notes",
+        path: "docs/plan.html",
+        content: "<html></html>",
+      })).data.error,
+    ).toBe("bad_request");
+    expect(
+      (await callTool(env, aliceToken, "write_file", {
+        name: "brain-notes",
+        path: "empty.txt",
+        content: "",
+      })).data.error,
+    ).toBe("bad_request");
+    const tooLargeWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "huge.txt",
+      content: "x".repeat(10 * 1024 * 1024 + 1),
+    });
+    expect(tooLargeWrite.isError).toBe(true);
+    expect(tooLargeWrite.data.error).toBe("too_large");
+    const noopWrite = await callTool(env, aliceToken, "write_file", {
+      name: "brain-notes",
+      path: "notes.txt",
+      content: "replaced\n",
+    });
+    expect(noopWrite.isError).toBe(false);
+    expect(noopWrite.data.unchanged).toBe(true);
+    expect(noopWrite.data.versionId).toBeNull();
+    expect(noopWrite.data.buildId).toBe(overwritten.data.buildId);
+
+    const versions = await callTool(env, aliceToken, "list_versions", { name: "brain-notes" });
+    expect(versions.isError).toBe(false);
+    expect((versions.data.versions as unknown[]).length).toBeGreaterThanOrEqual(1);
+
+    for (const name of ["brain-notes", "elsewhere", "alice-brain"]) invalidateManifest(name);
+  });
+
+  it("supports query_csv and edit_csv with CAS, RFC 4180 preservation and permissions", async () => {
+    const csvContent =
+      'id,title,status,notes\n1,"Fix, bug",open,"line one\nline two"\n2,Ship,done,\n';
+    const published = await callTool(env, aliceToken, "publish_stache", {
+      space: "1984",
+      name: "brain-csv",
+      exact: true,
+      title: "Brain CSV",
+      files: [{ path: "data/tasks.csv", content: csvContent }],
+    });
+    expect(published.isError).toBe(false);
+    const startBuildId = String(published.data.buildId);
+
+    const initial = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      limit: 10,
+    });
+    expect(initial.isError).toBe(false);
+    expect(initial.data.columns).toEqual(["id", "title", "status", "notes"]);
+    expect(initial.data.totalRows).toBe(2);
+    expect(initial.data.rowNumbers).toEqual([1, 2]);
+    expect((initial.data.rows as Record<string, string>[])[0]).toEqual({
+      id: "1",
+      title: "Fix, bug",
+      status: "open",
+      notes: "line one\nline two",
+    });
+
+    const page = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      offset: 1,
+      limit: 1,
+    });
+    expect((page.data.rows as Record<string, string>[])[0]?.id).toBe("2");
+    expect(page.data.rowNumbers).toEqual([2]);
+    expect(page.data.hasMore).toBe(false);
+
+    const filtered = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      columns: ["id", "title"],
+      filters: [{ column: "status", equals: "OPEN" }],
+    });
+    expect(filtered.data.selectedColumns).toEqual(["id", "title"]);
+    expect(filtered.data.rows).toEqual([{ id: "1", title: "Fix, bug" }]);
+    expect(filtered.data.rowNumbers).toEqual([1]);
+
+    const emptyNotes = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      filters: [{ column: "notes", empty: true }],
+    });
+    expect((emptyNotes.data.rows as Record<string, string>[]).map((row) => row.id)).toEqual(["2"]);
+    expect(
+      (await callTool(env, aliceToken, "query_csv", {
+        name: "brain-csv",
+        path: "data/tasks.csv",
+        columns: ["missing"],
+      })).data.error,
+    ).toBe("bad_request");
+
+    // Read-only tokens and non-admin members can query.
+    expect(
+      (await callTool(env, readOnlyToken, "query_csv", {
+        name: "brain-csv",
+        path: "data/tasks.csv",
+        limit: 1,
+      })).isError,
+    ).toBe(false);
+    expect(
+      (await callTool(env, memberToken, "query_csv", {
+        name: "brain-csv",
+        path: "data/tasks.csv",
+        limit: 1,
+      })).isError,
+    ).toBe(false);
+
+    const edited = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      ifMatch: startBuildId,
+      addColumns: [{ name: "priority", defaultValue: "medium" }],
+      updates: [{ row: 1, values: { status: "done" } }],
+      upsert: {
+        key: "id",
+        rows: [
+          { id: "2", status: "shipped" },
+          { id: "3", title: "New task", status: "open", priority: "high" },
+        ],
+      },
+      append: [{ id: 4, title: "Appended", status: "open", notes: "x", priority: "low" }],
+    });
+    expect(edited.isError).toBe(false);
+    expect(edited.data.columns).toEqual(["id", "title", "status", "notes", "priority"]);
+    expect(edited.data.rowCount).toBe(4);
+    expect(edited.data.changes).toEqual({
+      addedColumns: 1,
+      updated: 1,
+      deleted: 0,
+      upserted: 1,
+      inserted: 1,
+      appended: 1,
+    });
+    expect(edited.data.versionId).toBeTruthy();
+
+    const after = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      limit: 10,
+    });
+    expect(after.data.rowNumbers).toEqual([1, 2, 3, 4]);
+    expect(after.data.rows).toEqual([
+      { id: "1", title: "Fix, bug", status: "done", notes: "line one\nline two", priority: "medium" },
+      { id: "2", title: "Ship", status: "shipped", notes: "", priority: "medium" },
+      { id: "3", title: "New task", status: "open", notes: "", priority: "high" },
+      { id: "4", title: "Appended", status: "open", notes: "x", priority: "low" },
+    ]);
+    const raw = await callTool(env, aliceToken, "read_file", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+    });
+    expect(raw.data.content).toBe(
+      'id,title,status,notes,priority\n' +
+        '1,"Fix, bug",done,"line one\nline two",medium\n' +
+        "2,Ship,shipped,,medium\n" +
+        "3,New task,open,,high\n" +
+        "4,Appended,open,x,low\n",
+    );
+
+    const deleted = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      deleteRows: [4],
+    });
+    expect(deleted.isError).toBe(false);
+    expect(deleted.data.rowCount).toBe(3);
+    expect((deleted.data.changes as { deleted: number }).deleted).toBe(1);
+    const csvVersionsBeforeNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-csv" });
+    const noopCsv = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      updates: [{ row: 1, values: { status: "done" } }],
+    });
+    expect(noopCsv.isError).toBe(false);
+    expect(noopCsv.data.unchanged).toBe(true);
+    expect(noopCsv.data.versionId).toBeNull();
+    expect(noopCsv.data.buildId).toBe(deleted.data.buildId);
+    const csvVersionsAfterNoop = await callTool(env, aliceToken, "list_versions", { name: "brain-csv" });
+    expect((csvVersionsAfterNoop.data.versions as unknown[]).length).toBe(
+      (csvVersionsBeforeNoop.data.versions as unknown[]).length,
+    );
+
+    const staleCsv = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      ifMatch: startBuildId,
+      append: [{ id: 9, title: "Stale" }],
+    });
+    expect(staleCsv.isError).toBe(true);
+    expect(staleCsv.data.error).toBe("conflict");
+
+    const invalidEdit = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/tasks.csv",
+      append: [{ nope: "x" }],
+    });
+    expect(invalidEdit.data.error).toBe("bad_request");
+    expect(
+      (await callTool(env, aliceToken, "query_csv", { name: "brain-csv", path: "data/tasks.csv" }))
+        .data.totalRows,
+    ).toBe(3);
+    expect(
+      (await callTool(env, aliceToken, "query_csv", {
+        name: "brain-csv",
+        path: "data/tasks.csv",
+        delimiter: '"',
+      })).data.error,
+    ).toBe("bad_request");
+
+    await callTool(env, aliceToken, "write_file", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+      content: 'a,b\n1,"unclosed\n',
+    });
+    const brokenQuery = await callTool(env, aliceToken, "query_csv", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+    });
+    expect(brokenQuery.isError).toBe(true);
+    expect(brokenQuery.data.error).toBe("bad_request");
+    const brokenEdit = await callTool(env, aliceToken, "edit_csv", {
+      name: "brain-csv",
+      path: "data/broken.csv",
+      append: [{ a: "2", b: "x" }],
+    });
+    expect(brokenEdit.isError).toBe(true);
+    expect(brokenEdit.data.error).toBe("bad_request");
+
+    // Personal CSV stays private even from another admin.
+    await callTool(env, aliceToken, "publish_stache", {
+      space: "me",
+      name: "alice-csv",
+      exact: true,
+      title: "Alice CSV",
+      files: [{ path: "data/secret.csv", content: "a,b\n1,2\n" }],
+    });
+    const bobQuery = await callTool(env, bobToken, "query_csv", {
+      name: "alice-csv",
+      path: "data/secret.csv",
+    });
+    expect(bobQuery.isError).toBe(true);
+    expect(bobQuery.data.error).toBe("forbidden");
+
+    for (const name of ["brain-csv", "alice-csv"]) invalidateManifest(name);
+  });
+
+  it("rejects stale read-modify-write writes against the fresh manifest", async () => {
+    const published = await callTool(env, aliceToken, "publish_stache", {
+      space: "1984",
+      name: "cas-doc",
+      exact: true,
+      title: "CAS doc",
+      files: [{ path: "a.txt", content: "v1\n" }],
+    });
+    expect(published.isError).toBe(false);
+    const { loadManifest } = await import("../src/manifests");
+    const { applyFileChanges } = await import("../src/publish");
+    const stale = await loadManifest(env, "cas-doc", { fresh: true });
+    expect(stale).not.toBeNull();
+
+    const changed = await callTool(env, aliceToken, "write_file", {
+      name: "cas-doc",
+      path: "a.txt",
+      content: "v2\n",
+    });
+    expect(changed.isError).toBe(false);
+    expect(changed.data.buildId).not.toBe(stale!.buildId);
+
+    const result = await applyFileChanges(env, stale!, "alice@1984.vc", {
+      uploads: [{ path: "a.txt", bytes: new TextEncoder().encode("stale overwrite\n"), contentType: "text/plain" }],
+      ifMatch: stale!.buildId,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.status).toBe(409);
+      expect(result.error).toBe("conflict");
+      expect(result.buildId).toBe(changed.data.buildId);
+    }
+    const stored = bucket.store.get("spaces/1984/stashes/cas-doc/files/a.txt");
+    expect(new TextDecoder().decode(stored!.bytes)).toBe("v2\n");
+    invalidateManifest("cas-doc");
   });
 });

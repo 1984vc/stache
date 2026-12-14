@@ -49,6 +49,11 @@ export function indexEntryFor(manifest: StashManifest): IndexEntry {
     access: manifest.access,
     buildId: manifest.buildId,
     builtAt: manifest.builtAt,
+    files: manifest.files.map((file) => ({
+      path: file.path,
+      size: file.size,
+      contentType: file.contentType,
+    })),
   };
 }
 

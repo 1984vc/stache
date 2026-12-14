@@ -113,12 +113,21 @@ function isHtmlPath(path: string): boolean {
  * Paths a rendered markdown page occupies. A `.html` file claimed by a
  * `.md` source is its generated output, not a second document.
  */
-export function markdownOutputPaths(files: StashFile[]): Set<string> {
+export function markdownOutputPaths(files: { path: string }[]): Set<string> {
   return new Set(files.filter((file) => isMarkdownPath(file.path)).map((file) => htmlPathForMarkdown(file.path)));
 }
 
-export function isGeneratedMarkdownPath(files: StashFile[], path: string): boolean {
+export function isGeneratedMarkdownPath(files: { path: string }[], path: string): boolean {
   return isHtmlPath(path) && markdownOutputPaths(files).has(path);
+}
+
+/** The `.md` source that generates `path`, when `path` is a rendered mirror. */
+export function markdownSourceFor(files: { path: string }[], path: string): string | null {
+  if (!isHtmlPath(path)) return null;
+  return (
+    files.find((file) => isMarkdownPath(file.path) && htmlPathForMarkdown(file.path) === path)?.path ??
+    null
+  );
 }
 
 /**
