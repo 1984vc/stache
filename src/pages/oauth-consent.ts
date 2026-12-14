@@ -1,6 +1,18 @@
 import { escapeHtml, html } from "../http";
 import type { Identity } from "../../shared/types";
-import { PAGE_CSP, page } from "./layout";
+import { page } from "./layout";
+
+/**
+ * The OAuth consent form POSTs to `/oauth/authorize` and receives a 302
+ * redirect to the client's external `redirect_uri` (e.g. `https://claude.ai`,
+ * `http://127.0.0.1:<port>`, or a native app scheme). Chromium and WebKit
+ * enforce CSP `form-action` on post-submit redirects, so `form-action 'self'`
+ * silently blocks the redirect after the request is already consumed.
+ */
+const CONSENT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; " +
+  "script-src 'self'; connect-src 'self'; " +
+  "base-uri 'none'; frame-ancestors 'none'";
 
 export interface OAuthConsentView {
   requestId: string;
@@ -45,8 +57,11 @@ ${errorBlock}
   </form>
 </div>`;
 
-  return html(page({ title: "Approve MCP client · stache", body, session }), {
+  const response = html(page({ title: "Approve MCP client · stache", body, session }), {
     status,
-    headers: { "content-security-policy": PAGE_CSP },
+    headers: { "content-security-policy": CONSENT_CSP },
   });
+  // Preserve window.opener for popup-based OAuth clients (e.g. Claude web).
+  response.headers.set("cross-origin-opener-policy", "unsafe-none");
+  return response;
 }

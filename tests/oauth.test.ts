@@ -241,6 +241,10 @@ describe("OAuth 2.1 for MCP", () => {
       headers: { cookie: sessionCookie },
     });
     expect(consentRes.status).toBe(200);
+    // CSP must not restrict form-action, or Chromium/Safari block the 302 redirect
+    // to external OAuth redirect_uris after POST /oauth/authorize consumes req.
+    expect(consentRes.headers.get("content-security-policy")).not.toContain("form-action");
+    expect(consentRes.headers.get("cross-origin-opener-policy")).toBe("unsafe-none");
     const consentHtml = await consentRes.text();
     expect(consentHtml).toContain("Connect OpenCode");
     expect(consentHtml).toContain("http://127.0.0.1:9999/cb");
