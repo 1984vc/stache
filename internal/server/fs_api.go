@@ -5,9 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
-	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
@@ -63,20 +63,23 @@ func writeStoreError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
-	if !ok {
-		return
-	}
 	raw := r.URL.Query().Get("path")
 	if raw == "" {
 		raw = "/"
 	}
-	rel, err := store.CleanPath(raw, true)
-	if err != nil {
-		writeStoreError(w, err)
+	b, _, rel, isAdmin, ok := s.requirePathRead(w, r, bucketFromQuery(r), raw, true)
+	if !ok {
 		return
 	}
-	entries, err := b.Store.ListAdmin(rel)
+	var (
+		entries []store.Entry
+		err     error
+	)
+	if isAdmin {
+		entries, err = b.Store.ListAdmin(rel)
+	} else {
+		entries, err = b.Store.List(rel)
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -108,15 +111,23 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
-	if !ok {
-		return
-	}
 	raw := r.URL.Query().Get("path")
 	if raw == "" {
 		raw = "/"
 	}
-	st, err := b.Store.StatAdmin(raw)
+	b, _, rel, isAdmin, ok := s.requirePathRead(w, r, bucketFromQuery(r), raw, true)
+	if !ok {
+		return
+	}
+	var (
+		st  store.Stat
+		err error
+	)
+	if isAdmin {
+		st, err = b.Store.StatAdmin(rel)
+	} else {
+		st, err = b.Store.Stat(rel)
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -143,12 +154,20 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSFileGet(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	b, _, rel, isAdmin, ok := s.requirePathRead(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
 	if !ok {
 		return
 	}
-	rel := r.URL.Query().Get("path")
-	f, info, err := b.Store.OpenFileAdmin(rel)
+	var (
+		f    *os.File
+		info os.FileInfo
+		err  error
+	)
+	if isAdmin {
+		f, info, err = b.Store.OpenFileAdmin(rel)
+	} else {
+		f, info, err = b.Store.OpenFile(rel)
+	}
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -165,11 +184,10 @@ func (s *Server) handleFSFileGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdminMutation(w, r, bucketFromQuery(r))
+	b, _, rel, _, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
 	if !ok {
 		return
 	}
-	rel := r.URL.Query().Get("path")
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+1)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -217,13 +235,8 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, _, rel, _, ok := s.requirePathWrite(w, r, body.Bucket, body.Path, false)
 	if !ok {
-		return
-	}
-	rel, err := store.CleanPath(body.Path, false)
-	if err != nil {
-		writeStoreError(w, err)
 		return
 	}
 	if err := b.Store.MkdirAll(rel); err != nil {
@@ -231,32 +244,6 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel)})
-}
-
-func (s *Server) requireMoveCopyBuckets(w http.ResponseWriter, r *http.Request, bodyBucket, fromBucket, toBucket string) (*buckets.Bucket, *buckets.Bucket, bool) {
-	fb, tb := strings.TrimSpace(fromBucket), strings.TrimSpace(toBucket)
-	if fb == "" {
-		fb = strings.TrimSpace(bodyBucket)
-	}
-	if tb == "" {
-		tb = strings.TrimSpace(bodyBucket)
-	}
-	if fb == "" || tb == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bucket_required", "message": "bucket (or from_bucket/to_bucket) is required."})
-		return nil, nil, false
-	}
-	src, _, ok := s.requireBucketAdminMutation(w, r, fb)
-	if !ok {
-		return nil, nil, false
-	}
-	if fb == tb {
-		return src, src, true
-	}
-	dst, _, ok := s.requireBucketAdminMutation(w, r, tb)
-	if !ok {
-		return nil, nil, false
-	}
-	return src, dst, true
 }
 
 func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
@@ -271,20 +258,28 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	src, dst, ok := s.requireMoveCopyBuckets(w, r, body.Bucket, body.FromBucket, body.ToBucket)
+	fb, tb := strings.TrimSpace(body.FromBucket), strings.TrimSpace(body.ToBucket)
+	if fb == "" {
+		fb = strings.TrimSpace(body.Bucket)
+	}
+	if tb == "" {
+		tb = strings.TrimSpace(body.Bucket)
+	}
+	src, _, from, srcAdmin, ok := s.requirePathWrite(w, r, fb, body.From, false)
 	if !ok {
 		return
 	}
-	from, err := store.CleanPath(body.From, false)
-	if err != nil {
-		writeStoreError(w, err)
+	dst, _, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
+	if !ok {
 		return
 	}
-	to, err := store.CleanPath(body.To, false)
-	if err != nil {
-		writeStoreError(w, err)
-		return
+	if !srcAdmin {
+		if sh := src.Store.ShareForPath(from); sh != nil && sh.Path == from {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Cannot move the shared root directory."})
+			return
+		}
 	}
+	var err error
 	if src == dst {
 		err = src.Store.Move(from, to)
 	} else {
@@ -310,20 +305,22 @@ func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	src, dst, ok := s.requireMoveCopyBuckets(w, r, body.Bucket, body.FromBucket, body.ToBucket)
+	fb, tb := strings.TrimSpace(body.FromBucket), strings.TrimSpace(body.ToBucket)
+	if fb == "" {
+		fb = strings.TrimSpace(body.Bucket)
+	}
+	if tb == "" {
+		tb = strings.TrimSpace(body.Bucket)
+	}
+	src, _, from, _, ok := s.requirePathRead(w, r, fb, body.From, false)
 	if !ok {
 		return
 	}
-	from, err := store.CleanPath(body.From, false)
-	if err != nil {
-		writeStoreError(w, err)
+	dst, _, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
+	if !ok {
 		return
 	}
-	to, err := store.CleanPath(body.To, false)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
+	var err error
 	if src == dst {
 		err = src.Store.Copy(from, to, body.Recursive)
 	} else {
@@ -337,14 +334,15 @@ func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSDelete(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdminMutation(w, r, bucketFromQuery(r))
+	b, _, rel, isAdmin, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
 	if !ok {
 		return
 	}
-	rel, err := store.CleanPath(r.URL.Query().Get("path"), false)
-	if err != nil {
-		writeStoreError(w, err)
-		return
+	if !isAdmin {
+		if sh := b.Store.ShareForPath(rel); sh != nil && sh.Path == rel {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Cannot delete the shared root directory."})
+			return
+		}
 	}
 	rec := r.URL.Query().Get("recursive")
 	recursive := rec == "1" || strings.EqualFold(rec, "true")

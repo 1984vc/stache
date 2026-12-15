@@ -31,11 +31,11 @@ func (s *Server) handleSQLiteQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, _, ok := s.requireBucketAdmin(w, r, body.Bucket)
+	b, _, rel, _, ok := s.requirePathRead(w, r, body.Bucket, body.Path, false)
 	if !ok {
 		return
 	}
-	res, err := sqlitefs.Query(r.Context(), b.Store, body.Path, body.SQL, body.Params, body.MaxRows)
+	res, err := sqlitefs.Query(r.Context(), b.Store, rel, body.SQL, body.Params, body.MaxRows)
 	if err != nil {
 		writeSQLiteError(w, err)
 		return
@@ -56,11 +56,11 @@ func (s *Server) handleSQLiteExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, _, rel, _, ok := s.requirePathWrite(w, r, body.Bucket, body.Path, false)
 	if !ok {
 		return
 	}
-	res, err := sqlitefs.Exec(r.Context(), b.Store, body.Path, body.SQL, body.Params, body.Create, body.ExpectedSHA256)
+	res, err := sqlitefs.Exec(r.Context(), b.Store, rel, body.SQL, body.Params, body.Create, body.ExpectedSHA256)
 	if err != nil {
 		writeSQLiteError(w, err)
 		return

@@ -20,7 +20,7 @@ interface Share {
   title: string;
   url: string;
   accessSummary: string;
-  access: { public: boolean; members?: boolean; emails?: string[]; roles?: string[] };
+  access: { public: boolean; members?: boolean; emails?: string[]; roles?: string[]; write?: boolean };
 }
 
 interface Bucket {
@@ -399,6 +399,7 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
   const copyBtn = el("button", { class: "btn", type: "button", onClick: () => copyText(webUrl) }, "Copy");
 
   let isPublic = existing ? Boolean(existing.access.public) : false;
+  let allowWrite = existing ? Boolean(existing.access.write) : false;
   const defaultDomain = user?.email.includes("@") ? `*@${user.email.split("@")[1]}` : "";
   const initialEmails = existing ? (existing.access.emails || []).join(", ") : defaultDomain;
   const initialRoles = existing ? (existing.access.roles || []).join(", ") : "";
@@ -413,7 +414,7 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
     "label",
     { class: `radio-card ${isPublic ? "selected" : ""}` },
     pubRadio,
-    el("div", {}, el("strong", {}, "Public"), el("small", {}, "Anyone with the link can view.")),
+    el("div", {}, el("strong", {}, "Public"), el("small", {}, "Anyone with the link can access.")),
   );
   const privCard = el(
     "label",
@@ -421,6 +422,33 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
     privRadio,
     el("div", {}, el("strong", {}, "Restricted"), el("small", {}, "Only people matching the rules below.")),
   );
+
+  const roRadio = el("input", { type: "radio", name: "share-perm" }) as HTMLInputElement;
+  const rwRadio = el("input", { type: "radio", name: "share-perm" }) as HTMLInputElement;
+  roRadio.checked = !allowWrite;
+  rwRadio.checked = allowWrite;
+
+  const roCard = el(
+    "label",
+    { class: `radio-card ${!allowWrite ? "selected" : ""}` },
+    roRadio,
+    el("div", {}, el("strong", {}, "Read-only"), el("small", {}, "View files and query SQLite DBs.")),
+  );
+  const rwCard = el(
+    "label",
+    { class: `radio-card ${allowWrite ? "selected" : ""}` },
+    rwRadio,
+    el("div", {}, el("strong", {}, "Read & write"), el("small", {}, "Edit docs, upload/delete files, and write SQLite DBs.")),
+  );
+
+  const syncPerm = () => {
+    allowWrite = rwRadio.checked;
+    roCard.classList.toggle("selected", !allowWrite);
+    rwCard.classList.toggle("selected", allowWrite);
+  };
+  roRadio.addEventListener("change", syncPerm);
+  rwRadio.addEventListener("change", syncPerm);
+  syncPerm();
 
   const membersCheck = el("input", { type: "checkbox" }) as HTMLInputElement;
   membersCheck.checked = initialMembers;
@@ -494,8 +522,8 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
         const emails = emailsInput.value.split(",").map((x) => x.trim()).filter(Boolean);
         const roles = rolesInput.value.split(",").map((x) => x.trim()).filter(Boolean);
         const access = isPublic
-          ? { public: true, members: false, emails: [], roles: [] }
-          : { public: false, members: membersCheck.checked, emails, roles };
+          ? { public: true, members: false, emails: [], roles: [], write: allowWrite }
+          : { public: false, members: membersCheck.checked, emails, roles, write: allowWrite };
         if (!access.public && !access.members && access.emails.length === 0 && access.roles.length === 0) {
           errSlot.replaceChildren(
             el("div", { class: "error", style: "margin:0" }, "Choose Public, allow any signed-in user, or add at least one email/role."),
@@ -537,8 +565,9 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
       { class: "modal-body" },
       errSlot,
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Web link"), el("div", { class: "copy-row" }, copyInput, copyBtn)),
-      el("div", { class: "field" }, el("span", { class: "field-label" }, "Who can view"), el("div", { class: "radio-group" }, pubCard, privCard)),
+      el("div", { class: "field" }, el("span", { class: "field-label" }, "Who can access"), el("div", { class: "radio-group" }, pubCard, privCard)),
       restrictBox,
+      el("div", { class: "field" }, el("span", { class: "field-label" }, "Permission"), el("div", { class: "radio-group" }, roCard, rwCard)),
     ),
     el(
       "div",
@@ -1146,7 +1175,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
                 renderHeader();
               }),
           },
-          containingShare.access.public ? "Public" : "Shared",
+          `${containingShare.access.public ? "Public" : "Shared"}${containingShare.access.write ? " · write" : ""}`,
         ),
       );
     }
@@ -1691,6 +1720,9 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
   let currentSearch = location.search;
   let editing = false;
   let activeEditor: EditorHandle | null = null;
+  let activeCodeSave: (() => Promise<void>) | null = null;
+  let activeCodeDirty = false;
+  let accessInfo: { bucket: string; title: string; isAdmin: boolean; canRead: boolean; canWrite: boolean; share: Share | null } | null = null;
 
   const shell = el("div", { class: "frame-shell" });
   const bar = el("header", { class: "topbar" });
@@ -1699,6 +1731,31 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
   root.replaceChildren(shell);
 
   const iframe = el("iframe", { class: "canvas-iframe", title: "Stache viewer" }) as HTMLIFrameElement;
+
+  const frameUploadInput = el("input", { type: "file", multiple: true, style: "display:none" }) as HTMLInputElement;
+  frameUploadInput.addEventListener("change", async () => {
+    const parsed = parseViewerPathname(currentPathname);
+    const files = Array.from(frameUploadInput.files || []);
+    frameUploadInput.value = "";
+    if (!parsed || !files.length) return;
+    const bSlug = accessInfo?.bucket || parsed.bucket;
+    const targetDir = parsed.isDir ? parsed.rel : parentFsPath(parsed.rel);
+    for (const f of files) {
+      try {
+        await api(`/api/fs/file?bucket=${encodeURIComponent(bSlug)}&path=${encodeURIComponent(joinFsPath(targetDir, f.name))}`, {
+          method: "PUT",
+          headers: { "Content-Type": f.type || "application/octet-stream" },
+          body: await f.arrayBuffer(),
+        });
+      } catch (err: any) {
+        toast(`Upload failed: ${err.message}`);
+        return;
+      }
+    }
+    toast(`Uploaded ${files.length} file${files.length === 1 ? "" : "s"}`);
+    loadIframe(true);
+  });
+  shell.append(frameUploadInput);
 
   const stopEditing = async () => {
     if (activeEditor) {
@@ -1710,8 +1767,30 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       activeEditor.destroy();
       activeEditor = null;
     }
+    if (activeCodeDirty && activeCodeSave) {
+      try {
+        await activeCodeSave();
+      } catch {
+        // best effort
+      }
+    }
+    activeCodeDirty = false;
+    activeCodeSave = null;
     editing = false;
   };
+
+  async function refreshAccess() {
+    const parsed = parseViewerPathname(currentPathname);
+    if (!parsed) {
+      accessInfo = null;
+      return;
+    }
+    try {
+      accessInfo = await api(`/api/access?bucket=${encodeURIComponent(parsed.bucket)}&path=${encodeURIComponent(parsed.rel)}`);
+    } catch {
+      accessInfo = null;
+    }
+  }
 
   function adminBucketFor(bucketSeg: string): Bucket | null {
     return (
@@ -1825,7 +1904,17 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         ),
       );
     } else {
-      if (adminBucket && user && !isDir && isMarkdownPath(rel)) {
+      const canWrite = Boolean(accessInfo?.canWrite || adminBucket);
+      const bucketSlug = accessInfo?.bucket || adminBucket?.slug || bucketSeg;
+      const syntheticBucket: Bucket = adminBucket || {
+        slug: bucketSlug,
+        title: accessInfo?.title || bucketSeg,
+        description: "",
+        admins: { emails: [], roles: [] },
+        isAdmin: false,
+      };
+
+      if (canWrite && !isDir && isMarkdownPath(rel)) {
         right.append(
           el(
             "button",
@@ -1835,12 +1924,12 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
                 editing = true;
                 renderBar();
                 try {
-                  const shares = await listBucketShares(adminBucket.slug);
+                  const shares = accessInfo?.share ? [accessInfo.share] : adminBucket ? await listBucketShares(adminBucket.slug) : [];
                   activeEditor = await mountMarkdownEditor({
                     container: stage,
-                    bucket: adminBucket,
+                    bucket: syntheticBucket,
                     filePath: rel,
-                    user,
+                    user: user || { email: "guest@local", name: "Guest" },
                     shares,
                     onStatus: updateStatus,
                   });
@@ -1854,6 +1943,94 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
             },
             "Edit",
           ),
+        );
+      } else if (canWrite && !isDir && isEditableTextPath(rel)) {
+        right.append(
+          el(
+            "button",
+            {
+              class: "btn primary sm",
+              onClick: async () => {
+                editing = true;
+                renderBar();
+                try {
+                  const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`);
+                  const ta = el("textarea", { class: "code-textarea", spellcheck: "false" }) as HTMLTextAreaElement;
+                  ta.value = text;
+                  let savedText = text;
+                  const saveNow = async () => {
+                    updateStatus("dirty", "Saving...");
+                    await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`, {
+                      method: "PUT",
+                      headers: { "Content-Type": "text/plain; charset=utf-8" },
+                      body: ta.value,
+                    });
+                    savedText = ta.value;
+                    activeCodeDirty = false;
+                    updateStatus("saved");
+                  };
+                  activeCodeSave = saveNow;
+                  updateStatus("saved");
+                  ta.addEventListener("input", () => {
+                    activeCodeDirty = ta.value !== savedText;
+                    updateStatus(activeCodeDirty ? "dirty" : "saved");
+                  });
+                  ta.addEventListener("keydown", (e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                      e.preventDefault();
+                      void saveNow().catch((err: any) => updateStatus("error", err.message));
+                    }
+                  });
+                  stage.replaceChildren(
+                    el(
+                      "div",
+                      { class: "code-stage" },
+                      el(
+                        "div",
+                        { class: "code-bar" },
+                        el("span", { class: "mono" }, rel),
+                        el("button", { class: "btn primary sm", onClick: () => void saveNow().catch((err: any) => updateStatus("error", err.message)) }, "Save (⌘S)"),
+                      ),
+                      ta,
+                    ),
+                  );
+                  ta.focus();
+                } catch (err: any) {
+                  editing = false;
+                  toast(`Edit failed: ${err.message}`);
+                  loadIframe(false);
+                  renderBar();
+                }
+              },
+            },
+            "Edit",
+          ),
+        );
+      } else if (canWrite && isDir) {
+        right.append(
+          el(
+            "button",
+            {
+              class: "btn sm",
+              onClick: async () => {
+                const name = await promptModal("New file", "e.g. notes.md or app.html", "", "Create");
+                if (!name) return;
+                const dest = joinFsPath(rel, name);
+                try {
+                  await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(dest)}`, {
+                    method: "PUT",
+                    headers: { "Content-Type": isMarkdownPath(dest) ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" },
+                    body: isMarkdownPath(dest) ? `# ${name.replace(/\.[^.]+$/, "")}\n\n` : "",
+                  });
+                  await goTo(viewerUrl(bucketSlug, dest, false), "", true);
+                } catch (err: any) {
+                  toast(err.message);
+                }
+              },
+            },
+            "+ New file",
+          ),
+          el("button", { class: "btn sm primary", onClick: () => frameUploadInput.click() }, "Upload"),
         );
       }
 
@@ -1906,6 +2083,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     if (push && location.pathname + location.search !== full) {
       history.pushState(null, "", full);
     }
+    await refreshAccess();
     renderBar();
     loadIframe(false);
   }
@@ -1923,7 +2101,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         currentPathname = payload.path;
         currentSearch = nextSearch;
         history.replaceState(null, "", currentPathname + currentSearch);
-        renderBar();
+        void refreshAccess().then(() => renderBar());
       }
     }
   });
@@ -1932,6 +2110,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     void goTo(location.pathname, location.search, false);
   });
 
+  await refreshAccess();
   renderBar();
   loadIframe(false);
 }

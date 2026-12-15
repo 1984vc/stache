@@ -120,3 +120,111 @@ func TestCleanWorkspaceURLsAndFrameChrome(t *testing.T) {
 		t.Fatalf("listing missing in-frame rule: %d", rec.Code)
 	}
 }
+
+func TestShareReadOnlyAndWritePermissionsIncludingSQLite(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		switch r.Header.Get("X-Test-User") {
+		case "admin":
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		case "member":
+			return &Identity{Email: "member@1984.vc", Name: "Member", Via: "bearer"}
+		case "outsider":
+			return &Identity{Email: "outsider@example.org", Name: "Outsider", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+	member := map[string]string{"X-Test-User": "member"}
+	outsider := map[string]string{"X-Test-User": "outsider"}
+
+	// Seed a shared folder with a markdown file and a SQLite database, plus an unshared sibling.
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/collab/doc.md", []byte("# Hello\n"), admin); rec.Code != 200 {
+		t.Fatalf("put doc: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/secret/private.md", []byte("secret"), admin); rec.Code != 200 {
+		t.Fatalf("put secret: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","create":true,"sql":"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('seed');"}`), admin); rec.Code != 200 {
+		t.Fatalf("seed sqlite: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Read-only share for *@1984.vc (write omitted -> defaults to false).
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/collab","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}`), admin); rec.Code != 201 {
+		t.Fatalf("create ro share: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Member can read files, list (without .stache), and query SQLite.
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/collab/doc.md", nil, member); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canRead":true`) || !strings.Contains(rec.Body.String(), `"canWrite":false`) {
+		t.Fatalf("ro access check: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/collab", nil, member); rec.Code != 200 || strings.Contains(rec.Body.String(), ".stache") {
+		t.Fatalf("ro list: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/collab/doc.md", nil, member); rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Hello") {
+		t.Fatalf("ro file get: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/query",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"SELECT name FROM items"}`), member); rec.Code != 200 || !strings.Contains(rec.Body.String(), "seed") {
+		t.Fatalf("ro sqlite query: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Member cannot write files or exec SQLite on a read-only share, nor read outside the share.
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/collab/doc.md", []byte("hacked"), member); rec.Code != 403 {
+		t.Fatalf("expected 403 on ro file put, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"INSERT INTO items (name) VALUES ('nope')"}`), member); rec.Code != 403 {
+		t.Fatalf("expected 403 on ro sqlite exec, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/secret/private.md", nil, member); rec.Code != 403 {
+		t.Fatalf("expected 403 reading outside share, got %d", rec.Code)
+	}
+
+	// 2. Upgrade share to read & write (write: true).
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/collab","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[],"write":true}}`), admin); rec.Code != 200 {
+		t.Fatalf("upgrade rw share: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/collab/doc.md", nil, member); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canWrite":true`) {
+		t.Fatalf("rw access check: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Member can write files, mkdir, copy/move/delete inside share, and exec SQLite (existing & new DB).
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/collab/doc.md", []byte("# Updated by member\n"), member); rec.Code != 200 {
+		t.Fatalf("rw file put: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"bucket":"main","path":"/collab/sub"}`), member); rec.Code != 201 {
+		t.Fatalf("rw mkdir: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"INSERT INTO items (name) VALUES ('from-member')"}`), member); rec.Code != 200 {
+		t.Fatalf("rw sqlite exec existing: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/collab/sub/new.sqlite","create":true,"sql":"CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok');"}`), member); rec.Code != 200 {
+		t.Fatalf("rw sqlite create new: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/query",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"SELECT name FROM items ORDER BY id"}`), member); rec.Code != 200 || !strings.Contains(rec.Body.String(), "from-member") {
+		t.Fatalf("rw sqlite verify: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Member STILL cannot delete the share root, touch .stache, or write outside the share.
+	if rec := doReq(srv, "DELETE", "stache.example.com", "/api/fs?bucket=main&path=/collab&recursive=1", nil, member); rec.Code != 403 {
+		t.Fatalf("expected 403 deleting share root, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/collab/.stache/share.json", nil, member); rec.Code == 200 {
+		t.Fatalf("non-admin must never read .stache/share.json, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/secret/pwn.md", []byte("no"), member); rec.Code != 403 {
+		t.Fatalf("expected 403 writing outside share, got %d", rec.Code)
+	}
+	// Outsider is completely blocked.
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"DELETE FROM items"}`), outsider); rec.Code != 403 {
+		t.Fatalf("expected 403 for outsider sqlite exec, got %d", rec.Code)
+	}
+}

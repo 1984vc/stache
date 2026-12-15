@@ -31,8 +31,12 @@ type shareSummary struct {
 }
 
 func describeAccess(a store.Access) string {
+	suffix := ""
+	if a.Write {
+		suffix = " · write"
+	}
 	if a.Public {
-		return "Public"
+		return "Public" + suffix
 	}
 	var parts []string
 	if a.Members {
@@ -47,7 +51,7 @@ func describeAccess(a store.Access) string {
 	if len(parts) == 0 {
 		return "Admins only"
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, "; ") + suffix
 }
 
 func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {

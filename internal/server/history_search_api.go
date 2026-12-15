@@ -12,7 +12,11 @@ import (
 )
 
 func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	basePath := r.URL.Query().Get("path")
+	if basePath == "" {
+		basePath = "/"
+	}
+	b, _, rel, _, ok := s.requirePathRead(w, r, bucketFromQuery(r), basePath, true)
 	if !ok {
 		return
 	}
@@ -21,7 +25,6 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "query": "", "matches": []search.GrepMatch{}, "truncated": false})
 		return
 	}
-	basePath := r.URL.Query().Get("path")
 	include := r.URL.Query().Get("include")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 200 {
@@ -29,7 +32,7 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	matches, truncated, err := search.Grep(r.Context(), b.Store, search.GrepOptions{
 		Pattern:       q,
-		BasePath:      basePath,
+		BasePath:      rel,
 		Include:       include,
 		CaseSensitive: r.URL.Query().Get("case") == "1",
 		Literal:       r.URL.Query().Get("regex") != "1",

@@ -133,17 +133,103 @@ func (s *Server) canReadShare(b *buckets.Bucket, sh *store.Share, id *Identity) 
 	if s.isBucketAdmin(b, id) {
 		return true
 	}
-	return accessAllows(sh.Access, id)
+	return sh != nil && accessAllows(sh.Access, id)
+}
+
+func (s *Server) canWriteShare(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if s.isBucketAdmin(b, id) {
+		return true
+	}
+	return sh != nil && sh.Access.Write && accessAllows(sh.Access, id)
 }
 
 func (s *Server) canWriteState(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
-	if s.isBucketAdmin(b, id) {
+	if s.canWriteShare(b, sh, id) {
 		return true
 	}
 	if sh.State.Write == nil {
 		return false
 	}
 	return accessAllows(*sh.State.Write, id)
+}
+
+func (s *Server) resolveBucketForAPI(w http.ResponseWriter, bucketSlug string) (*buckets.Bucket, bool) {
+	bucketSlug = strings.TrimSpace(bucketSlug)
+	if bucketSlug == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bucket_required", "message": "A bucket is required for this operation."})
+		return nil, false
+	}
+	b := s.findBucketBySegment(bucketSlug)
+	if b == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bucket_not_found", "message": "Bucket not found."})
+		return nil, false
+	}
+	return b, true
+}
+
+// requirePathRead authorizes reading a path in a bucket: allowed for bucket
+// admins (including .stache metadata) or any caller allowed by a share covering
+// the path (never .stache metadata).
+func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketSlug, rawPath string, allowRoot bool) (*buckets.Bucket, *Identity, string, bool, bool) {
+	b, ok := s.resolveBucketForAPI(w, bucketSlug)
+	if !ok {
+		return nil, nil, "", false, false
+	}
+	id := s.authenticate(r)
+	if s.isBucketAdmin(b, id) {
+		rel, err := store.CleanPathMeta(rawPath, allowRoot)
+		if err != nil {
+			writeStoreError(w, err)
+			return nil, nil, "", false, false
+		}
+		return b, id, rel, true, true
+	}
+	rel, err := store.CleanPath(rawPath, allowRoot)
+	if err != nil {
+		writeStoreError(w, err)
+		return nil, nil, "", false, false
+	}
+	sh := b.Store.ShareForPath(rel)
+	if sh != nil && accessAllows(sh.Access, id) {
+		return b, id, rel, false, true
+	}
+	s.writeAccessDenied(w, id)
+	return nil, nil, "", false, false
+}
+
+// requirePathWrite authorizes mutating a path in a bucket: allowed for bucket
+// admins or any caller allowed by a share covering the path with Access.Write.
+func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucketSlug, rawPath string, allowRoot bool) (*buckets.Bucket, *Identity, string, bool, bool) {
+	b, ok := s.resolveBucketForAPI(w, bucketSlug)
+	if !ok {
+		return nil, nil, "", false, false
+	}
+	id := s.authenticate(r)
+	if s.isBucketAdmin(b, id) {
+		if !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+			return nil, nil, "", false, false
+		}
+		rel, err := store.CleanPath(rawPath, allowRoot)
+		if err != nil {
+			writeStoreError(w, err)
+			return nil, nil, "", false, false
+		}
+		return b, id, rel, true, true
+	}
+	rel, err := store.CleanPath(rawPath, allowRoot)
+	if err != nil {
+		writeStoreError(w, err)
+		return nil, nil, "", false, false
+	}
+	sh := b.Store.ShareForPath(rel)
+	if sh != nil && sh.Access.Write && accessAllows(sh.Access, id) {
+		if id != nil && !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+			return nil, nil, "", false, false
+		}
+		return b, id, rel, false, true
+	}
+	s.writeAccessDenied(w, id)
+	return nil, nil, "", false, false
 }
 
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity, bool) {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -167,6 +168,78 @@ func (h *Handler) isInstanceAdmin(actor *Actor) bool {
 	return actor.IsAdmin || actor.Via == "admin-token"
 }
 
+func actorMatchesAccess(a store.Access, actor *Actor) bool {
+	if a.Public {
+		return true
+	}
+	if actor == nil {
+		return false
+	}
+	if a.Members && actor.Email != "" {
+		return true
+	}
+	email := strings.ToLower(strings.TrimSpace(actor.Email))
+	for _, pat := range a.Emails {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == email {
+			return true
+		}
+		if ok, err := path.Match(p, email); err == nil && ok {
+			return true
+		}
+	}
+	if len(a.Roles) > 0 && len(actor.Roles) > 0 {
+		roleSet := make(map[string]bool, len(actor.Roles))
+		for _, r := range actor.Roles {
+			roleSet[strings.ToLower(strings.TrimSpace(r))] = true
+		}
+		for _, want := range a.Roles {
+			if roleSet[strings.ToLower(strings.TrimSpace(want))] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoot, write bool) (*buckets.Bucket, string, bool, error) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return nil, "", false, errors.New("bucket is required")
+	}
+	b := h.buckets.Get(strings.ToLower(slug))
+	if b == nil {
+		return nil, "", false, fmt.Errorf("bucket %q not found", slug)
+	}
+	if h.isBucketAdmin(actor, b) {
+		var (
+			rel string
+			err error
+		)
+		if write {
+			rel, err = store.CleanPath(rawPath, allowRoot)
+		} else {
+			rel, err = store.CleanPathMeta(rawPath, allowRoot)
+		}
+		if err != nil {
+			return nil, "", false, err
+		}
+		return b, rel, true, nil
+	}
+	rel, err := store.CleanPath(rawPath, allowRoot)
+	if err != nil {
+		return nil, "", false, err
+	}
+	sh := b.Store.ShareForPath(rel)
+	if sh == nil || !actorMatchesAccess(sh.Access, actor) {
+		return nil, "", false, fmt.Errorf("forbidden: no access to %s/%s", b.Slug, rel)
+	}
+	if write && !sh.Access.Write {
+		return nil, "", false, fmt.Errorf("forbidden: share %q is read-only", sh.Slug)
+	}
+	return b, rel, false, nil
+}
+
 func (h *Handler) requireBucket(actor *Actor, slug string) (*buckets.Bucket, error) {
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
@@ -281,15 +354,20 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Path   string `json:"path"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, true, false)
 		if err != nil {
 			return fail(err)
 		}
-		entries, err := b.Store.ListAdmin(a.Path)
+		var entries []store.Entry
+		if isAdmin {
+			entries, err = b.Store.ListAdmin(rel)
+		} else {
+			entries, err = b.Store.List(rel)
+		}
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "path": apiPath(a.Path), "entries": entries}, false
+		return map[string]any{"bucket": b.Slug, "path": apiPath(rel), "entries": entries}, false
 
 	case "stat":
 		var a struct {
@@ -297,11 +375,16 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Path   string `json:"path"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, true, false)
 		if err != nil {
 			return fail(err)
 		}
-		st, err := b.Store.StatAdmin(a.Path)
+		var st store.Stat
+		if isAdmin {
+			st, err = b.Store.StatAdmin(rel)
+		} else {
+			st, err = b.Store.Stat(rel)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -313,14 +396,14 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Path   string `json:"path"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		if err := b.Store.MkdirAll(a.Path); err != nil {
+		if err := b.Store.MkdirAll(rel); err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(a.Path)}, false
+		return map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel)}, false
 
 	case "mv":
 		var a struct {
@@ -331,17 +414,25 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			To         string `json:"to"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		src, dst, err := h.resolveMoveCopy(actor, a.Bucket, a.FromBucket, a.ToBucket)
+		fb, tb := strings.TrimSpace(a.FromBucket), strings.TrimSpace(a.ToBucket)
+		if fb == "" {
+			fb = strings.TrimSpace(a.Bucket)
+		}
+		if tb == "" {
+			tb = strings.TrimSpace(a.Bucket)
+		}
+		src, from, srcAdmin, err := h.requirePathAccess(actor, fb, a.From, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		from, err := store.CleanPath(a.From, false)
+		dst, to, _, err := h.requirePathAccess(actor, tb, a.To, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		to, err := store.CleanPath(a.To, false)
-		if err != nil {
-			return fail(err)
+		if !srcAdmin {
+			if sh := src.Store.ShareForPath(from); sh != nil && sh.Path == from {
+				return fail(errors.New("forbidden: cannot move the shared root directory"))
+			}
 		}
 		if src == dst {
 			err = src.Store.Move(from, to)
@@ -363,15 +454,18 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Recursive  bool   `json:"recursive"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		src, dst, err := h.resolveMoveCopy(actor, a.Bucket, a.FromBucket, a.ToBucket)
+		fb, tb := strings.TrimSpace(a.FromBucket), strings.TrimSpace(a.ToBucket)
+		if fb == "" {
+			fb = strings.TrimSpace(a.Bucket)
+		}
+		if tb == "" {
+			tb = strings.TrimSpace(a.Bucket)
+		}
+		src, from, _, err := h.requirePathAccess(actor, fb, a.From, false, false)
 		if err != nil {
 			return fail(err)
 		}
-		from, err := store.CleanPath(a.From, false)
-		if err != nil {
-			return fail(err)
-		}
-		to, err := store.CleanPath(a.To, false)
+		dst, to, _, err := h.requirePathAccess(actor, tb, a.To, false, true)
 		if err != nil {
 			return fail(err)
 		}
@@ -392,14 +486,19 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Recursive bool   `json:"recursive"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		if err := b.Store.Delete(a.Path, a.Recursive); err != nil {
+		if !isAdmin {
+			if sh := b.Store.ShareForPath(rel); sh != nil && sh.Path == rel {
+				return fail(errors.New("forbidden: cannot delete the shared root directory"))
+			}
+		}
+		if err := b.Store.Delete(rel, a.Recursive); err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "deleted": true, "path": apiPath(a.Path)}, false
+		return map[string]any{"bucket": b.Slug, "deleted": true, "path": apiPath(rel)}, false
 
 	case "read_file":
 		var a struct {
@@ -409,15 +508,24 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Limit  int    `json:"limit"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, false)
 		if err != nil {
 			return fail(err)
 		}
-		data, err := b.Store.ReadFileAdmin(a.Path)
+		var (
+			data []byte
+			st   store.Stat
+		)
+		if isAdmin {
+			data, err = b.Store.ReadFileAdmin(rel)
+			st, _ = b.Store.StatAdmin(rel)
+		} else {
+			data, err = b.Store.ReadFile(rel)
+			st, _ = b.Store.Stat(rel)
+		}
 		if err != nil {
 			return fail(err)
 		}
-		st, _ := b.Store.StatAdmin(a.Path)
 		lines := strings.Split(string(data), "\n")
 		total := len(lines)
 		start := 0
@@ -450,11 +558,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			CreateOnly     bool    `json:"create_only"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		st, err := b.Store.WriteFileCAS(a.Path, []byte(a.Content), "", a.ExpectedSHA256, a.CreateOnly)
+		st, err := b.Store.WriteFileCAS(rel, []byte(a.Content), "", a.ExpectedSHA256, a.CreateOnly)
 		if err != nil {
 			return fail(err)
 		}
@@ -470,10 +578,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			ExpectedSHA256 *string `json:"expected_sha256"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
+		a.Path = rel
 		if a.OldText == "" {
 			return fail(errors.New("old_text is required"))
 		}
@@ -593,11 +702,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			MaxRows int    `json:"max_rows"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, false)
 		if err != nil {
 			return fail(err)
 		}
-		res, err := sqlitefs.Query(ctx, b.Store, a.Path, a.SQL, a.Params, a.MaxRows)
+		res, err := sqlitefs.Query(ctx, b.Store, rel, a.SQL, a.Params, a.MaxRows)
 		if err != nil {
 			return fail(err)
 		}
@@ -613,11 +722,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			ExpectedSHA256 *string `json:"expected_sha256"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		res, err := sqlitefs.Exec(ctx, b.Store, a.Path, a.SQL, a.Params, a.Create, a.ExpectedSHA256)
+		res, err := sqlitefs.Exec(ctx, b.Store, rel, a.SQL, a.Params, a.Create, a.ExpectedSHA256)
 		if err != nil {
 			return fail(err)
 		}

@@ -40,6 +40,7 @@ type Access struct {
 	Members bool     `json:"members"`
 	Emails  []string `json:"emails"`
 	Roles   []string `json:"roles"`
+	Write   bool     `json:"write,omitempty"`
 }
 
 type StateConfig struct {

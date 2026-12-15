@@ -91,8 +91,9 @@ func (s *Server) registerRoutes() {
 	// Clean workspace URLs: /<bucket> and /<bucket>/<path>
 	s.shellMux.HandleFunc("/", s.handleWorkspaceShell)
 
-	// Path-based viewer content-open handshake (shell host only)
+	// Path-based viewer content-open handshake & access check (shell host only)
 	s.shellMux.HandleFunc("GET /api/open", s.handleOpenContent)
+	s.shellMux.HandleFunc("GET /api/access", s.handlePathAccess)
 
 	// Agent surfaces (shell host only)
 	s.shellMux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
@@ -207,8 +208,8 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if !s.isBucketAdmin(b, id) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Bucket admin access required."})
+	if !s.canWriteShare(b, sh, id) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Write access required."})
 		return
 	}
 	relSub := r.URL.Query().Get("path")
@@ -223,6 +224,41 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.resolveBucketForAPI(w, bucketFromQuery(r))
+	if !ok {
+		return
+	}
+	raw := r.URL.Query().Get("path")
+	if raw == "" {
+		raw = "/"
+	}
+	rel, err := store.CleanPath(raw, true)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	id := s.authenticate(r)
+	isAdmin := s.isBucketAdmin(b, id)
+	sh := b.Store.ShareForPath(rel)
+	canRead := isAdmin || (sh != nil && accessAllows(sh.Access, id))
+	canWrite := isAdmin || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id))
+	var shareOut *shareSummary
+	if canRead && sh != nil {
+		sum := toShareSummary(b, *sh)
+		shareOut = &sum
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":   b.Slug,
+		"title":    b.Title,
+		"path":     apiPath(rel),
+		"isAdmin":  isAdmin,
+		"canRead":  canRead,
+		"canWrite": canWrite,
+		"share":    shareOut,
+	})
 }
 
 func (s *Server) handleWorkspaceShell(w http.ResponseWriter, r *http.Request) {
