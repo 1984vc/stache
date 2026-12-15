@@ -35,6 +35,7 @@ var listingTmpl = template.Must(template.New("listing").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>if(window!==window.top)document.documentElement.classList.add("in-frame");</script>
 <style>
 .in-frame .top{display:none}
@@ -119,6 +120,7 @@ var gateTmpl = template.Must(template.New("gate").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9}
 @media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff}}

@@ -106,6 +106,7 @@ var markdownPage = template.Must(template.New("md").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>if(window!==window.top)document.documentElement.classList.add("in-frame");</script>
 <style>
 .in-frame .top{display:none}

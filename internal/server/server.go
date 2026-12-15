@@ -101,8 +101,12 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /skills/stache-apps/SKILL.md", s.handleAppsSkill)
 	s.shellMux.HandleFunc("GET /guides/apps", s.handleAppsSkill)
 	s.shellMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+	s.shellMux.HandleFunc("GET /favicon.svg", s.handleFavicon)
+	s.shellMux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	s.shellMux.HandleFunc("GET /cli", s.handleCLIScript)
 	s.contentMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+	s.contentMux.HandleFunc("GET /favicon.svg", s.handleFavicon)
+	s.contentMux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 
 	// Auth & OAuth 2.1 routes
 	if s.auth != nil {
