@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/collab"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/mcp"
@@ -19,6 +20,7 @@ type Server struct {
 	cfg        config.Config
 	store      *store.Store
 	stateCache *state.StoreCache
+	collab     *collab.Manager
 	auth       *auth.Handler
 	history    *history.Manager
 	authFn     Authenticator
@@ -40,6 +42,7 @@ func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache, authH
 		cfg:        cfg,
 		store:      st,
 		stateCache: stateCache,
+		collab:     collab.NewManager(st, stateCache),
 		auth:       ah,
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
@@ -132,6 +135,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /api/stashes/{slug}/comments", s.handleCommentsList)
 	s.shellMux.HandleFunc("POST /api/stashes/{slug}/comments", s.handleCommentsCreate)
 	s.shellMux.HandleFunc("PATCH /api/stashes/{slug}/comments/{id}", s.handleCommentPatch)
+	s.shellMux.HandleFunc("GET /api/stashes/{slug}/collab", s.handleCollabWS)
 
 	// Content host routes
 	s.contentMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
@@ -171,7 +175,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Close() {
+	if s.collab != nil {
+		s.collab.Close()
+	}
 	s.stateCache.CloseAll()
+}
+
+func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	slug := r.PathValue("slug")
+	sh := s.store.ResolveShare(slug)
+	if sh == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	relSub := r.URL.Query().Get("path")
+	if relSub == "" {
+		relSub = sh.Entry
+	}
+	if relSub == "" {
+		relSub = "index.md"
+	}
+	s.collab.ServeWS(w, r, sh, relSub, id.Email, id.Name)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

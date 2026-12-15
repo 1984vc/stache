@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS comments (
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) DB() *sql.DB  { return s.db }
 
 func (s *Store) Get(ctx context.Context) (Document, error) {
 	var raw, updatedAt, updatedBy string
