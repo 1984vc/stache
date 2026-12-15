@@ -68,6 +68,8 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
 	s.shellMux.HandleFunc("POST /api/fs/lua", s.handleFSLua)
+	s.shellMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
+	s.shellMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
 
 	// Search & Git history API (shell host only)
 	s.shellMux.HandleFunc("GET /api/search", s.handleSearchAPI)

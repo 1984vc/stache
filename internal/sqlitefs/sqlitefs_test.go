@@ -1,0 +1,91 @@
+package sqlitefs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/1984vc/1984-stache/internal/store"
+)
+
+func TestSQLiteFileQueryExecCAS(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	// create with multi-statement schema
+	res, err := Exec(ctx, st, "crm/contacts.db",
+		`CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, score REAL);
+		 CREATE INDEX idx_contacts_name ON contacts(name);`, nil, true, nil)
+	if err != nil {
+		t.Fatalf("Exec create: %v", err)
+	}
+	if res.SHA256 == "" || res.Size == 0 || res.Path != "/crm/contacts.db" {
+		t.Fatalf("unexpected create result: %+v", res)
+	}
+	sha := res.SHA256
+	// insert with params
+	res2, err := Exec(ctx, st, "crm/contacts.db",
+		`INSERT INTO contacts (name, email, score) VALUES (?, ?, ?)`,
+		[]any{"Ada", "ada@example.com", 9.5}, false, &sha)
+	if err != nil {
+		t.Fatalf("Exec insert: %v", err)
+	}
+	if res2.RowsAffected != 1 || res2.LastInsertRowID != 1 || res2.SHA256 == sha {
+		t.Fatalf("unexpected insert result: %+v", res2)
+	}
+	// stale CAS must conflict
+	if _, err := Exec(ctx, st, "crm/contacts.db", `DELETE FROM contacts`, nil, false, &sha); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+	// query returns rows and JSON
+	q, err := Query(ctx, st, "crm/contacts.db", `SELECT id, name, email, score FROM contacts ORDER BY id`, nil, 10)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if q.RowCount != 1 || len(q.Columns) != 4 {
+		t.Fatalf("unexpected query: %+v", q)
+	}
+	raw, _ := json.Marshal(q)
+	if !strings.Contains(string(raw), "ada@example.com") {
+		t.Fatalf("query JSON missing value: %s", raw)
+	}
+	// read-only query must reject writes even through query endpoint
+	if _, err := Query(ctx, st, "crm/contacts.db", `DELETE FROM contacts`, nil, 10); err == nil {
+		t.Fatalf("expected read-only query to reject write")
+	}
+	// missing without create
+	if _, err := Exec(ctx, st, "crm/nope.db", `CREATE TABLE x(a)`, nil, false, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected not found, got %v", err)
+	}
+	// create_only via expected ""
+	empty := ""
+	if _, err := Exec(ctx, st, "crm/contacts.db", `CREATE TABLE x(a)`, nil, true, &empty); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected conflict for existing file with expected empty, got %v", err)
+	}
+}
+
+func TestSQLiteBytesForLua(t *testing.T) {
+	ctx := context.Background()
+	data, res, err := ExecBytes(ctx, nil, `CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES ('one'); INSERT INTO t(name) VALUES ('two');`, nil)
+	if err != nil {
+		t.Fatalf("ExecBytes create: %v", err)
+	}
+	if res.RowsAffected < 1 || len(data) == 0 {
+		t.Fatalf("unexpected exec bytes result: %+v len=%d", res, len(data))
+	}
+	q, err := QueryBytes(ctx, data, `SELECT count(*) AS n FROM t`, nil, 10)
+	if err != nil {
+		t.Fatalf("QueryBytes: %v", err)
+	}
+	if q.RowCount != 1 {
+		t.Fatalf("row count = %d", q.RowCount)
+	}
+	// bad SQL leaves input unchanged
+	if _, _, err := ExecBytes(ctx, data, `INSERT INTO missing VALUES (1)`, nil); err == nil {
+		t.Fatalf("expected error for invalid SQL")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/store"
 	glua "github.com/yuin/gopher-lua"
 )
@@ -94,6 +95,7 @@ func Run(ctx context.Context, st *store.Store, code string, opts Options) (Resul
 	registerFS(L, st, tx)
 	registerJSON(L)
 	registerCSV(L)
+	registerSQLite(L, tx)
 
 	if err := L.DoString(code); err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -229,6 +231,138 @@ func registerFS(L *glua.LState, st *store.Store, tx *store.Tx) {
 	}))
 
 	L.SetGlobal("fs", mod)
+}
+
+func registerSQLite(L *glua.LState, tx *store.Tx) {
+	mod := L.NewTable()
+
+	L.SetField(mod, "query", L.NewFunction(func(L *glua.LState) int {
+		p := L.CheckString(1)
+		sqlText := L.CheckString(2)
+		params := luaSQLParams(L, 3)
+		data, err := tx.ReadFile(p)
+		if err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		res, err := sqlitefs.QueryBytes(L.Context(), data, sqlText, params, 500)
+		if err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		tbl := L.NewTable()
+		cols := L.NewTable()
+		for i, c := range res.Columns {
+			cols.RawSetInt(i+1, glua.LString(c))
+		}
+		rows := L.NewTable()
+		for i, row := range res.Rows {
+			rowTbl := L.NewTable()
+			for j, v := range row {
+				rowTbl.RawSetInt(j+1, toLua(L, v))
+			}
+			rows.RawSetInt(i+1, rowTbl)
+		}
+		tbl.RawSetString("columns", cols)
+		tbl.RawSetString("rows", rows)
+		tbl.RawSetString("rowCount", glua.LNumber(res.RowCount))
+		tbl.RawSetString("truncated", glua.LBool(res.Truncated))
+		L.Push(tbl)
+		return 1
+	}))
+
+	L.SetField(mod, "exec", L.NewFunction(func(L *glua.LState) int {
+		p := L.CheckString(1)
+		sqlText := L.CheckString(2)
+		params := luaSQLParams(L, 3)
+		data, err := tx.ReadFile(p)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		updated, res, err := sqlitefs.ExecBytes(L.Context(), data, sqlText, params)
+		if err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		if err := tx.WriteFile(p, updated); err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		tbl := L.NewTable()
+		tbl.RawSetString("sha256", glua.LString(res.SHA256))
+		tbl.RawSetString("size", glua.LNumber(res.Size))
+		tbl.RawSetString("rowsAffected", glua.LNumber(res.RowsAffected))
+		tbl.RawSetString("lastInsertRowid", glua.LNumber(res.LastInsertRowID))
+		L.Push(tbl)
+		return 1
+	}))
+
+	L.SetField(mod, "tables", L.NewFunction(func(L *glua.LState) int {
+		p := L.CheckString(1)
+		data, err := tx.ReadFile(p)
+		if err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		res, err := sqlitefs.QueryBytes(L.Context(), data,
+			"SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name", nil, 1000)
+		if err != nil {
+			L.Push(glua.LNil)
+			L.Push(glua.LString(err.Error()))
+			return 2
+		}
+		tbl := L.NewTable()
+		for i, row := range res.Rows {
+			tbl.RawSetInt(i+1, glua.LString(fmt.Sprint(row[0])))
+		}
+		L.Push(tbl)
+		return 1
+	}))
+
+	L.SetGlobal("sqlite", mod)
+}
+
+func luaSQLParams(L *glua.LState, index int) []any {
+	if L.GetTop() < index || L.Get(index) == glua.LNil {
+		return nil
+	}
+	tbl, ok := L.Get(index).(*glua.LTable)
+	if !ok {
+		return nil
+	}
+	n := tbl.Len()
+	out := make([]any, 0, n)
+	for i := 1; i <= n; i++ {
+		v := tbl.RawGetInt(i)
+		switch x := v.(type) {
+		case *glua.LNilType:
+			out = append(out, nil)
+		case glua.LBool:
+			if bool(x) {
+				out = append(out, int64(1))
+			} else {
+				out = append(out, int64(0))
+			}
+		case glua.LNumber:
+			if float64(int64(x)) == float64(x) {
+				out = append(out, int64(x))
+			} else {
+				out = append(out, float64(x))
+			}
+		case glua.LString:
+			out = append(out, string(x))
+		default:
+			out = append(out, v.String())
+		}
+	}
+	return out
 }
 
 func registerJSON(L *glua.LState) {

@@ -56,35 +56,35 @@ type CSP struct {
 }
 
 type Share struct {
-	SchemaVersion int          `json:"schemaVersion"`
-	Slug          string       `json:"slug"`
-	Path          string       `json:"-"`
-	Title         string       `json:"title"`
-	Description   string       `json:"description"`
-	Kind          string       `json:"kind"`
-	Entry         string       `json:"entry"`
-	EntryMode     string       `json:"entryMode"`
-	Tags          []string     `json:"tags"`
-	Access        Access       `json:"access"`
-	State         StateConfig  `json:"state"`
-	CSP           CSP          `json:"csp"`
-	CreatedAt     string       `json:"createdAt"`
-	UpdatedAt     string       `json:"updatedAt"`
+	SchemaVersion int         `json:"schemaVersion"`
+	Slug          string      `json:"slug"`
+	Path          string      `json:"-"`
+	Title         string      `json:"title"`
+	Description   string      `json:"description"`
+	Kind          string      `json:"kind"`
+	Entry         string      `json:"entry"`
+	EntryMode     string      `json:"entryMode"`
+	Tags          []string    `json:"tags"`
+	Access        Access      `json:"access"`
+	State         StateConfig `json:"state"`
+	CSP           CSP         `json:"csp"`
+	CreatedAt     string      `json:"createdAt"`
+	UpdatedAt     string      `json:"updatedAt"`
 }
 
 type ShareInput struct {
-	Slug        *string `json:"slug"`
-	Exact       bool    `json:"exact"`
-	Title       *string `json:"title"`
-	Description *string `json:"description"`
-	Entry       *string `json:"entry"`
-	EntryMode   *string `json:"entryMode"`
-	Kind        *string `json:"kind"`
-	Tags        *[]string `json:"tags"`
-	Access      *Access `json:"access"`
-	Public      *bool   `json:"public"`
+	Slug        *string      `json:"slug"`
+	Exact       bool         `json:"exact"`
+	Title       *string      `json:"title"`
+	Description *string      `json:"description"`
+	Entry       *string      `json:"entry"`
+	EntryMode   *string      `json:"entryMode"`
+	Kind        *string      `json:"kind"`
+	Tags        *[]string    `json:"tags"`
+	Access      *Access      `json:"access"`
+	Public      *bool        `json:"public"`
 	State       *StateConfig `json:"state"`
-	CSP         *CSP    `json:"csp"`
+	CSP         *CSP         `json:"csp"`
 }
 
 type Entry struct {
@@ -153,9 +153,32 @@ func New(root string) (*Store, error) {
 
 func (s *Store) Root() string { return s.root }
 
+// AbsPath resolves a store-relative path to an absolute filesystem path after
+// validating it and rejecting symlinks.
+func (s *Store) AbsPath(rel string) (string, error) {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return "", err
+	}
+	return s.absPath(rel), nil
+}
+
 // CleanPath validates and normalizes a slash-separated path relative to the
 // filesystem root. The empty string is the root.
 func CleanPath(raw string, allowRoot bool) (string, error) {
+	return cleanPath(raw, allowRoot, false)
+}
+
+// CleanPathMeta validates a path for admin-only metadata access. It is identical
+// to CleanPath except that '.stache' metadata directories are allowed.
+func CleanPathMeta(raw string, allowRoot bool) (string, error) {
+	return cleanPath(raw, allowRoot, true)
+}
+
+func cleanPath(raw string, allowRoot, allowMeta bool) (string, error) {
 	value := strings.TrimSpace(raw)
 	value = strings.TrimPrefix(value, "/")
 	value = strings.TrimSuffix(value, "/")
@@ -171,7 +194,7 @@ func CleanPath(raw string, allowRoot bool) (string, error) {
 		if part == "" || part == "." || part == ".." {
 			return "", ErrInvalidPath
 		}
-		if part == metaDirName || part == ".env" || part == ".dev.vars" || part == ".npmrc" || part == ".git" {
+		if (!allowMeta && part == metaDirName) || part == ".env" || part == ".dev.vars" || part == ".npmrc" || part == ".git" {
 			return "", ErrInvalidPath
 		}
 		if len(part) > 128 || strings.ContainsAny(part, "\\\x00\r\n") {
@@ -236,7 +259,17 @@ func (s *Store) IsDir(rel string) bool {
 }
 
 func (s *Store) List(rel string) ([]Entry, error) {
-	rel, err := CleanPath(rel, true)
+	return s.list(rel, false)
+}
+
+// ListAdmin lists a directory for admins. Unlike List, it exposes the hidden
+// '.stache' metadata directory so admins can inspect share settings and access.
+func (s *Store) ListAdmin(rel string) ([]Entry, error) {
+	return s.list(rel, true)
+}
+
+func (s *Store) list(rel string, allowMeta bool) ([]Entry, error) {
+	rel, err := cleanPath(rel, true, allowMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +287,10 @@ func (s *Store) List(rel string) ([]Entry, error) {
 	entries := make([]Entry, 0, len(items))
 	for _, item := range items {
 		name := item.Name()
-		if name == metaDirName || name == ".git" || name == ".gitignore" {
+		if name == ".git" || name == ".gitignore" || strings.HasPrefix(name, ".stache-tmp-") {
+			continue
+		}
+		if name == metaDirName && !allowMeta {
 			continue
 		}
 		if item.Type()&os.ModeSymlink != 0 {
@@ -295,7 +331,16 @@ func (s *Store) List(rel string) ([]Entry, error) {
 }
 
 func (s *Store) Stat(rel string) (Stat, error) {
-	rel, err := CleanPath(rel, true)
+	return s.stat(rel, false)
+}
+
+// StatAdmin inspects a path for admins, including '.stache' metadata files.
+func (s *Store) StatAdmin(rel string) (Stat, error) {
+	return s.stat(rel, true)
+}
+
+func (s *Store) stat(rel string, allowMeta bool) (Stat, error) {
+	rel, err := cleanPath(rel, true, allowMeta)
 	if err != nil {
 		return Stat{}, err
 	}
@@ -376,7 +421,16 @@ func (s *Store) WriteFile(rel string, data []byte, contentType string) (Stat, er
 }
 
 func (s *Store) ReadFile(rel string) ([]byte, error) {
-	rel, err := CleanPath(rel, false)
+	return s.readFile(rel, false)
+}
+
+// ReadFileAdmin reads a file for admins, including '.stache' metadata files.
+func (s *Store) ReadFileAdmin(rel string) ([]byte, error) {
+	return s.readFile(rel, true)
+}
+
+func (s *Store) readFile(rel string, allowMeta bool) ([]byte, error) {
+	rel, err := cleanPath(rel, false, allowMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +445,16 @@ func (s *Store) ReadFile(rel string) ([]byte, error) {
 }
 
 func (s *Store) OpenFile(rel string) (*os.File, fs.FileInfo, error) {
-	rel, err := CleanPath(rel, false)
+	return s.openFile(rel, false)
+}
+
+// OpenFileAdmin opens a file for admins, including '.stache' metadata files.
+func (s *Store) OpenFileAdmin(rel string) (*os.File, fs.FileInfo, error) {
+	return s.openFile(rel, true)
+}
+
+func (s *Store) openFile(rel string, allowMeta bool) (*os.File, fs.FileInfo, error) {
+	rel, err := cleanPath(rel, false, allowMeta)
 	if err != nil {
 		return nil, nil, err
 	}

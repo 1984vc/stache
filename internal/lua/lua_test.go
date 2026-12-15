@@ -2,10 +2,12 @@ package lua
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
@@ -87,5 +89,62 @@ error("boom")
 	_, err = Run(context.Background(), st, `while true do end`, Options{Timeout: 50 * time.Millisecond})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
+func TestLuaSQLiteModule(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	script := `
+assert(sqlite.exec("/crm/contacts.sqlite", "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT)"))
+assert(sqlite.exec("/crm/contacts.sqlite", "INSERT INTO contacts (name, email) VALUES (?, ?)", {"Ada", "ada@example.com"}))
+assert(sqlite.exec("/crm/contacts.sqlite", "INSERT INTO contacts (name, email) VALUES (?, ?)", {"Grace", "grace@example.com"}))
+local tables = assert(sqlite.tables("/crm/contacts.sqlite"))
+assert(#tables == 1 and tables[1] == "contacts")
+local res = assert(sqlite.query("/crm/contacts.sqlite", "SELECT name FROM contacts ORDER BY id"))
+assert(res.rowCount == 2)
+assert(res.columns[1] == "name")
+assert(res.rows[1][1] == "Ada")
+assert(fs.write("/crm/names.txt", res.rows[1][1] .. "," .. res.rows[2][1]))
+return res.rowCount
+`
+	res, err := Run(ctx, st, script, Options{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Committed {
+		t.Fatalf("expected commit: %+v", res)
+	}
+	q, err := sqlitefs.Query(ctx, st, "crm/contacts.sqlite", "SELECT name, email FROM contacts ORDER BY id", nil, 10)
+	if err != nil || q.RowCount != 2 {
+		t.Fatalf("query committed sqlite: %+v %v", q, err)
+	}
+	names, _ := st.ReadFile("crm/names.txt")
+	if string(names) != "Ada,Grace" {
+		t.Fatalf("names.txt = %q", string(names))
+	}
+
+	// SQLite changes roll back together with fs changes if the script errors.
+	_, err = Run(ctx, st, `
+assert(sqlite.exec("/crm/contacts.sqlite", "DELETE FROM contacts WHERE name = 'Ada'"))
+assert(fs.write("/crm/names.txt", "changed"))
+error("boom")
+`, Options{})
+	if err == nil {
+		t.Fatalf("expected script error")
+	}
+	q, err = sqlitefs.Query(ctx, st, "crm/contacts.sqlite", "SELECT count(*) AS n FROM contacts", nil, 10)
+	if err != nil {
+		t.Fatalf("query after rollback: %v", err)
+	}
+	if fmt.Sprint(q.Rows[0][0]) != "2" {
+		t.Fatalf("expected sqlite rollback to keep 2 rows, got %+v", q.Rows)
+	}
+	names, _ = st.ReadFile("crm/names.txt")
+	if string(names) != "Ada,Grace" {
+		t.Fatalf("expected fs rollback, got %q", string(names))
 	}
 }

@@ -210,3 +210,67 @@ func TestRenderMarkdownHTML(t *testing.T) {
 		t.Fatalf("missing GFM table in html: %s", html)
 	}
 }
+
+func TestAdminMetadataAccess(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := s.WriteFile("team/q4/index.md", []byte("# Q4\n"), ""); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	slug := "q4"
+	pub := false
+	if _, _, err := s.ShareDirectory("team/q4", ShareInput{Slug: &slug, Public: &pub}, "alice@example.com"); err != nil {
+		t.Fatalf("ShareDirectory: %v", err)
+	}
+
+	// Default listing (public/general) hides .stache.
+	entries, err := s.List("team/q4")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name == ".stache" {
+			t.Fatalf("List must hide .stache")
+		}
+	}
+
+	// Admin listing exposes .stache and its files.
+	entries, err = s.ListAdmin("team/q4")
+	if err != nil {
+		t.Fatalf("ListAdmin: %v", err)
+	}
+	foundMeta := false
+	for _, e := range entries {
+		if e.Name == ".stache" {
+			foundMeta = true
+		}
+		if e.Name == ".git" || e.Name == ".gitignore" {
+			t.Fatalf("ListAdmin must still hide %s", e.Name)
+		}
+	}
+	if !foundMeta {
+		t.Fatalf("ListAdmin should expose .stache")
+	}
+	metaEntries, err := s.ListAdmin("team/q4/.stache")
+	if err != nil || len(metaEntries) == 0 || metaEntries[0].Name != "share.json" {
+		t.Fatalf("ListAdmin .stache: %+v %v", metaEntries, err)
+	}
+	raw, err := s.ReadFileAdmin("team/q4/.stache/share.json")
+	if err != nil || !strings.Contains(string(raw), `"slug": "q4"`) || !strings.Contains(string(raw), `"access"`) {
+		t.Fatalf("ReadFileAdmin share.json: %q %v", string(raw), err)
+	}
+	st, err := s.StatAdmin("team/q4/.stache/share.json")
+	if err != nil || st.SHA256 == "" {
+		t.Fatalf("StatAdmin share.json: %+v %v", st, err)
+	}
+
+	// Non-admin read and all writes to metadata stay blocked.
+	if _, err := s.ReadFile("team/q4/.stache/share.json"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ReadFile to reject .stache, got %v", err)
+	}
+	if _, err := s.WriteFile("team/q4/.stache/share.json", []byte("{}"), ""); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected WriteFile to reject .stache, got %v", err)
+	}
+}

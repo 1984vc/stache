@@ -28,18 +28,27 @@ Stache is a regular filesystem with whole-subtree directory shares:
 - Admins have full filesystem access under '/'.
 - Sharing a directory creates one stache at '/s/<slug>/' exposing its entire subtree.
 - Shares cannot be nested; moving a shared directory carries its share and per-stache SQLite state automatically.
-- Internal metadata ('.stache/', '.git/') is hidden from listings, search, and public serving.
+- Every shared directory has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, access control, write rules, CSP) and 'state.db'. Admins can list, stat, and read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
+- '.git/' is hidden everywhere; git history captures the filesystem including '.stache/share.json' (runtime SQLite DBs are gitignored).
+
+## SQLite files in the filesystem
+
+SQLite databases are ordinary files (for example '/crm/contacts.sqlite'). Agents can create, query, and update them in place:
+- Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
+- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. Supports optimistic CAS on the database file sha256 and returns the new sha256.
+- In 'run_lua', the 'sqlite' module provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
 
 ## Concurrency & Scripting
 
 - File reads and stats return 'sha256' (and HTTP 'ETag').
 - Single-file writes ('write_file', 'edit_file', 'PUT /api/fs/file') support optimistic CAS via 'expected_sha256' / 'If-Match' and 'create_only' / 'If-None-Match: *', returning '409 Conflict' with the current 'sha256' on mismatch.
-- Multi-file transforms, CSV/JSON rewrites, and batch edits use 'run_lua': a sandboxed Lua runtime with 'fs', 'json', and 'csv' modules running inside an optimistic transaction (commits atomically or rolls back on error/conflict).
+- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_lua': a sandboxed Lua runtime with 'fs', 'json', 'csv', and 'sqlite' modules running inside an optimistic transaction (commits atomically or rolls back on error/conflict).
 
 ## MCP Tools
 
-- Filesystem: ls, stat, mkdir, mv, cp, rm
+- Filesystem: ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for admins)
 - Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_lua
+- SQLite files: sqlite_query, sqlite_exec
 - Shares: share_directory, update_share, get_share, list_shares, unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
 
@@ -53,6 +62,8 @@ Stache is a regular filesystem with whole-subtree directory shares:
 - POST /api/fs/copy  {"from": "/a", "to": "/b", "recursive": true}
 - DELETE /api/fs?path=/x&recursive=1
 - POST /api/fs/lua   {"code": "...", "dry_run": false}
+- POST /api/fs/sqlite/query {"path": "...", "sql": "SELECT ...", "params": []}
+- POST /api/fs/sqlite/exec  {"path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
 - GET|POST /api/shares, GET|PATCH|DELETE /api/shares/:slug
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments

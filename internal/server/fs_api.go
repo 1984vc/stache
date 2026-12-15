@@ -74,7 +74,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	entries, err := s.store.List(rel)
+	entries, err := s.store.ListAdmin(rel)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -112,7 +112,7 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 	if raw == "" {
 		raw = "/"
 	}
-	st, err := s.store.Stat(raw)
+	st, err := s.store.StatAdmin(raw)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -142,7 +142,7 @@ func (s *Server) handleFSFileGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := r.URL.Query().Get("path")
-	f, info, err := s.store.OpenFile(rel)
+	f, info, err := s.store.OpenFileAdmin(rel)
 	if err != nil {
 		writeStoreError(w, err)
 		return

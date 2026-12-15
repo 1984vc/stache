@@ -92,3 +92,58 @@ return #rows
 		t.Fatalf("unexpected data.csv after run_lua: %q", string(got))
 	}
 }
+
+func TestMCPSQLiteTools(t *testing.T) {
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+		AdminEmails:  []string{"admin@1984.vc"},
+	}
+	_ = cfg.Validate()
+	st, err := store.New(cfg.DataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cache := state.NewCache()
+	defer cache.CloseAll()
+	h := New(cfg, st, cache, func(r *http.Request) *Actor {
+		if r.Header.Get("Authorization") == "Bearer good" {
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
+		}
+		return nil
+	})
+	call := func(body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://stache.example.com/mcp", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer good")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := call(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name": "sqlite_exec",
+			"arguments": map[string]any{
+				"path":   "/crm/contacts.sqlite",
+				"create": true,
+				"sql":    "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO contacts (name) VALUES (?)",
+				"params": []any{"Ada"},
+			},
+		},
+	})
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+		t.Fatalf("mcp sqlite_exec failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = call(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "sqlite_query",
+			"arguments": map[string]any{"path": "/crm/contacts.sqlite", "sql": "SELECT name FROM contacts"},
+		},
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Ada") || strings.Contains(rec.Body.String(), `"isError":true`) {
+		t.Fatalf("mcp sqlite_query failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

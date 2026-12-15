@@ -14,6 +14,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/lua"
 	"github.com/1984vc/1984-stache/internal/search"
+	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -112,7 +113,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"protocolVersion": "2025-03-26",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "stache", "version": "0.2.0"},
-				"instructions":    "Stache is a regular filesystem with whole-subtree directory shares. Use ls/stat/read_file/write_file/edit_file/glob_files/grep_files for everyday edits, run_lua for transactional multi-file or CSV/JSON transforms, and share_directory/update_share/unshare_directory to publish directories.",
+				"instructions":    "Stache is a regular filesystem with whole-subtree directory shares. Use ls/stat/read_file/write_file/edit_file/glob_files/grep_files for everyday edits, sqlite_query/sqlite_exec for SQLite database files in the filesystem, run_lua for transactional multi-file or CSV/JSON/SQLite transforms, and share_directory/update_share/unshare_directory to publish directories. Per-stache access and settings live in the hidden .stache/share.json file (readable by admins).",
 			},
 		})
 	case "ping":
@@ -170,25 +171,31 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 
 	switch name {
 	case "ls":
-		var a struct{ Path string `json:"path"` }
+		var a struct {
+			Path string `json:"path"`
+		}
 		_ = json.Unmarshal(rawArgs, &a)
-		entries, err := h.store.List(a.Path)
+		entries, err := h.store.ListAdmin(a.Path)
 		if err != nil {
 			return fail(err)
 		}
 		return map[string]any{"path": apiPath(a.Path), "entries": entries}, false
 
 	case "stat":
-		var a struct{ Path string `json:"path"` }
+		var a struct {
+			Path string `json:"path"`
+		}
 		_ = json.Unmarshal(rawArgs, &a)
-		st, err := h.store.Stat(a.Path)
+		st, err := h.store.StatAdmin(a.Path)
 		if err != nil {
 			return fail(err)
 		}
 		return st, false
 
 	case "mkdir":
-		var a struct{ Path string `json:"path"` }
+		var a struct {
+			Path string `json:"path"`
+		}
 		_ = json.Unmarshal(rawArgs, &a)
 		if err := h.store.MkdirAll(a.Path); err != nil {
 			return fail(err)
@@ -236,11 +243,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Limit  int    `json:"limit"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		data, err := h.store.ReadFile(a.Path)
+		data, err := h.store.ReadFileAdmin(a.Path)
 		if err != nil {
 			return fail(err)
 		}
-		st, _ := h.store.Stat(a.Path)
+		st, _ := h.store.StatAdmin(a.Path)
 		lines := strings.Split(string(data), "\n")
 		total := len(lines)
 		start := 0
@@ -381,6 +388,35 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		return res, false
 
+	case "sqlite_query":
+		var a struct {
+			Path    string `json:"path"`
+			SQL     string `json:"sql"`
+			Params  []any  `json:"params"`
+			MaxRows int    `json:"max_rows"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		res, err := sqlitefs.Query(ctx, h.store, a.Path, a.SQL, a.Params, a.MaxRows)
+		if err != nil {
+			return fail(err)
+		}
+		return res, false
+
+	case "sqlite_exec":
+		var a struct {
+			Path           string  `json:"path"`
+			SQL            string  `json:"sql"`
+			Params         []any   `json:"params"`
+			Create         bool    `json:"create"`
+			ExpectedSHA256 *string `json:"expected_sha256"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		res, err := sqlitefs.Exec(ctx, h.store, a.Path, a.SQL, a.Params, a.Create, a.ExpectedSHA256)
+		if err != nil {
+			return fail(err)
+		}
+		return res, false
+
 	case "share_directory":
 		var a struct {
 			Path string `json:"path"`
@@ -406,7 +442,9 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		return map[string]any{"share": sh, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + "/s/" + sh.Slug + "/"}, false
 
 	case "get_share":
-		var a struct{ Slug string `json:"slug"` }
+		var a struct {
+			Slug string `json:"slug"`
+		}
 		_ = json.Unmarshal(rawArgs, &a)
 		sh := h.store.ResolveShare(a.Slug)
 		if sh == nil {
@@ -429,7 +467,9 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		return map[string]any{"shares": out}, false
 
 	case "unshare_directory":
-		var a struct{ Slug string `json:"slug"` }
+		var a struct {
+			Slug string `json:"slug"`
+		}
 		_ = json.Unmarshal(rawArgs, &a)
 		sh, err := h.store.Unshare(a.Slug)
 		if err != nil {
@@ -563,20 +603,23 @@ func toolDefinitions() []toolDef {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	boolT := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 	intT := func(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
+	paramsT := map[string]any{"type": "array", "description": "Positional SQL bind parameters (?, ?)", "items": map[string]any{}}
 
 	return []toolDef{
-		{Name: "ls", Description: "List entries in a directory.", InputSchema: objSchema(map[string]any{"path": str("Directory path, default /")})},
+		{Name: "ls", Description: "List entries in a directory (admin calls include the hidden .stache metadata directory).", InputSchema: objSchema(map[string]any{"path": str("Directory path, default /")})},
 		{Name: "stat", Description: "Inspect metadata (including sha256) for a file or directory.", InputSchema: objSchema(map[string]any{"path": str("Target path")}, "path")},
 		{Name: "mkdir", Description: "Create a directory (and any missing parents).", InputSchema: objSchema(map[string]any{"path": str("Directory path")}, "path")},
 		{Name: "mv", Description: "Move or rename a file or directory.", InputSchema: objSchema(map[string]any{"from": str("Source path"), "to": str("Destination path")}, "from", "to")},
 		{Name: "cp", Description: "Copy a file or directory.", InputSchema: objSchema(map[string]any{"from": str("Source path"), "to": str("Destination path"), "recursive": boolT("Copy directory recursively")}, "from", "to")},
 		{Name: "rm", Description: "Remove a file or directory.", InputSchema: objSchema(map[string]any{"path": str("Target path"), "recursive": boolT("Remove non-empty directory")}, "path")},
-		{Name: "read_file", Description: "Read a text file with optional 1-based line offset/limit and sha256.", InputSchema: objSchema(map[string]any{"path": str("File path"), "offset": intT("1-based start line"), "limit": intT("Max lines")}, "path")},
+		{Name: "read_file", Description: "Read a text file with optional 1-based line offset/limit and sha256 (admins can read .stache/share.json).", InputSchema: objSchema(map[string]any{"path": str("File path"), "offset": intT("1-based start line"), "limit": intT("Max lines")}, "path")},
 		{Name: "write_file", Description: "Write a text file with optional expected_sha256 or create_only CAS.", InputSchema: objSchema(map[string]any{"path": str("File path"), "content": str("File content"), "expected_sha256": str("Optional expected current sha256 for CAS"), "create_only": boolT("Fail if file already exists")}, "path", "content")},
 		{Name: "edit_file", Description: "Replace exact text in a file with optimistic concurrency.", InputSchema: objSchema(map[string]any{"path": str("File path"), "old_text": str("Exact text to find"), "new_text": str("Replacement text"), "replace_all": boolT("Replace all occurrences"), "expected_sha256": str("Optional expected current sha256")}, "path", "old_text", "new_text")},
 		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **).", InputSchema: objSchema(map[string]any{"pattern": str("Glob pattern"), "path": str("Base directory"), "limit": intT("Max matches")}, "pattern")},
 		{Name: "grep_files", Description: "Search file contents (uses rg if available).", InputSchema: objSchema(map[string]any{"pattern": str("Regex or literal pattern"), "path": str("Base directory"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches")}, "pattern")},
-		{Name: "run_lua", Description: "Run a sandboxed Lua script with transactional fs, json, and csv modules. Commits atomically with optimistic concurrency or rolls back on error/conflict.", InputSchema: objSchema(map[string]any{"code": str("Lua source code"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "code")},
+		{Name: "run_lua", Description: "Run a sandboxed Lua script with transactional fs, json, csv, and sqlite modules. Commits atomically with optimistic concurrency or rolls back on error/conflict.", InputSchema: objSchema(map[string]any{"code": str("Lua source code"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "code")},
+		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file stored in the filesystem (e.g. /crm/contacts.sqlite).", InputSchema: objSchema(map[string]any{"path": str("Path to the SQLite file"), "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)")}, "path", "sql")},
+		{Name: "sqlite_exec", Description: "Run transactional write SQL against a SQLite file in the filesystem. Supports create and expected_sha256 CAS; returns the new file sha256.", InputSchema: objSchema(map[string]any{"path": str("Path to the SQLite file"), "sql": str("SQL statement(s) to execute"), "params": paramsT, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS")}, "path", "sql")},
 		{Name: "share_directory", Description: "Share a directory as a stache (whole subtree, no nested shares).", InputSchema: objSchema(map[string]any{"path": str("Directory path"), "slug": str("Optional URL slug"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
 		{Name: "update_share", Description: "Update an existing share's metadata or access.", InputSchema: objSchema(map[string]any{"slug": str("Share slug or path"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
 		{Name: "get_share", Description: "Inspect a share by slug or path.", InputSchema: objSchema(map[string]any{"slug": str("Share slug or path")}, "slug")},
