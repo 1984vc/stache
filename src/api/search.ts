@@ -6,12 +6,14 @@ import { isAdmin } from "../admin";
 import { loadManifest } from "../manifests";
 import {
   ensurePersonalSpace,
+  fsRootSpace,
   loadSpace,
   resolveSpace,
   searchEnabled,
   visibleSpaces,
   writeSpace,
 } from "../spaces";
+import { listShares } from "../fs";
 import { canRead, canSeeSpace } from "../../shared/permissions";
 import { isMarkdownPath, htmlPathForMarkdown } from "../../shared/upload";
 import { folderIsWithin } from "../../shared/folders";
@@ -161,6 +163,11 @@ export async function runSearch(
     };
   }
 
+  const fsShares = await listShares(env);
+  if (fsShares.length > 0) {
+    return runFsSearch(env, identity, params, backend, fsShares);
+  }
+
   let targets: Space[];
   if (params.space) {
     const space = await resolveSpace(env, identity, params.space);
@@ -282,6 +289,83 @@ export async function runSearch(
       hits: sorted,
       count: sorted.length,
       spaces: searchable.map((space) => ({ id: space.id, name: space.name })),
+      errors,
+    },
+  };
+}
+
+async function runFsSearch(
+  env: Env,
+  identity: MaybeIdentity,
+  params: SearchParams,
+  backend: NonNullable<ReturnType<typeof searchBackend>>,
+  shares: Awaited<ReturnType<typeof listShares>>,
+): Promise<SearchOutcome> {
+  if (params.space && params.space !== "fs") {
+    return { ok: false, status: 404, error: "not_found", message: "No such space." };
+  }
+  const space = await ensureSearchInstance(env, {
+    ...fsRootSpace(env),
+    search: { ...fsRootSpace(env).search, enabled: true },
+  });
+  if (!space?.search.instanceId) {
+    return {
+      ok: false,
+      status: 502,
+      error: "search_unavailable",
+      message: space?.search.lastError ?? "Could not provision the filesystem search index.",
+    };
+  }
+  const overFetch = Math.min(Math.max(params.limit * 3, params.limit), 50);
+  const result = await backend.search([space.search.instanceId], params.q, overFetch);
+  const errors: SearchError[] = (result.errors ?? []).map((error) => ({
+    instanceId: error.instance_id ?? space.search.instanceId ?? "search",
+    message: error.message ?? "Search failed.",
+  }));
+  const sortedShares = [...shares].sort((a, b) => b.path.length - a.path.length);
+  const hits = new Map<string, SearchHit>();
+  for (const chunk of result.chunks ?? []) {
+    const key = chunk.item?.key ?? "";
+    if (!key.startsWith("fs/files/")) continue;
+    const fullPath = key.slice("fs/files/".length);
+    if (!fullPath) continue;
+    const share = sortedShares.find((item) =>
+      item.path === "" ? true : fullPath.startsWith(`${item.path}/`),
+    );
+    if (!share) continue;
+    const relation = share.path ? fullPath.slice(share.path.length + 1) : fullPath;
+    const manifest = await loadManifest(env, share.slug);
+    if (!manifest) continue;
+    if (!manifest.files.some((file) => file.path === relation)) continue;
+    if (params.stash && manifest.name !== params.stash) continue;
+    if (params.folder) {
+      const folder = params.folder.replace(/^\/+|\/+$/g, "");
+      if (folder && !fullPath.startsWith(`${folder}/`) && fullPath !== folder) continue;
+    }
+    const target = resultTarget(manifest, relation);
+    const score = typeof chunk.score === "number" ? chunk.score : 0;
+    const current = hits.get(target.key);
+    if (current && current.score >= score) continue;
+    hits.set(target.key, {
+      space: "fs",
+      spaceName: "Filesystem",
+      stash: manifest.name,
+      title: manifest.title || manifest.name,
+      folder: "",
+      path: target.served,
+      url: stashUrl(manifest.name, target.served),
+      score,
+      snippet: snippet(chunk.text),
+    });
+  }
+  const sorted = [...hits.values()].sort((a, b) => b.score - a.score).slice(0, params.limit);
+  return {
+    ok: true,
+    data: {
+      query: params.q,
+      hits: sorted,
+      count: sorted.length,
+      spaces: [{ id: "fs", name: "Filesystem" }],
       errors,
     },
   };
@@ -481,7 +565,8 @@ export async function handleSearchPage(
   const url = new URL(request.url);
   const query = (url.searchParams.get("q") ?? "").trim();
   const spaceParam = url.searchParams.get("space");
-  const spaces = await visibleSpaces(env, session, true);
+  const fsShares = await listShares(env);
+  const spaces = fsShares.length > 0 ? [fsRootSpace(env)] : await visibleSpaces(env, session, true);
 
   let data: SearchData | null = null;
   let problem: string | null = null;

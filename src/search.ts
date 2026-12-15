@@ -96,7 +96,7 @@ class CloudflareSearchBackend implements SearchBackend {
         id,
         type: "r2",
         source: this.bucketName,
-        source_params: { prefix: `spaces/${space.id}/` },
+        source_params: { prefix: space.id === "fs" ? "fs/files/" : `spaces/${space.id}/` },
         // 15 minutes is Cloudflare's minimum scheduled sync.
         sync_interval: 900,
         // Mandatory: per-stache ACLs differ per caller.

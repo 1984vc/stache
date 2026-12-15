@@ -76,6 +76,7 @@ import {
   handleVersionList,
   handleVersionRestore,
 } from "./api/versions";
+import { handleFsApi, handleSharesApi } from "./api/fs";
 import { LOCATION_JS, opensFolderView, serveStash } from "./serve";
 import { SDK_SOURCE } from "./sdk";
 import { isAdmin } from "./admin";
@@ -88,6 +89,7 @@ import { markdownSourceFile } from "./markdown-publish";
 import { stateObjectName, stateStub } from "./clients";
 import { signInLabel } from "./site";
 import { renderSignInPage } from "./pages/home";
+import { renderFsHome } from "./pages/fs-home";
 
 export { StashState } from "./durable/state";
 export { TokenStore } from "./durable/tokens";
@@ -261,34 +263,8 @@ export default {
           response.headers.set("vary", "Accept");
           return response;
         }
-        const folderParam = url.searchParams.get("folder");
-        const folder = folderParam === null ? "" : normalizeFolderPath(folderParam);
-        if (folder === null) {
-          return errorPage(400, "Bad folder", "That folder path is not valid.", session);
-        }
         const admin = isAdmin(env, session);
-        if (admin) {
-          try {
-            await ensurePersonalSpace(env, session);
-          } catch (error) {
-            console.error("personal space provisioning failed", error instanceof Error ? error.message : error);
-          }
-        }
-        const spaces = await visibleSpaces(env, session, admin);
-        const spaceParam = url.searchParams.get("space");
-        let current: Space | null = null;
-        if (spaceParam) {
-          current = spaces.find((space) => space.id === spaceParam) ?? null;
-          if (!current) {
-            return errorPage(404, "No such space", "That space does not exist or you cannot see it.", session);
-          }
-        }
-        const index = await loadIndex(env);
-        const response = renderHome(index, session, admin, folder, {
-          spaces,
-          space: current?.id ?? null,
-        });
-        response.headers.set("vary", "Accept");
+        const response = await renderFsHome(env, session, admin, url.searchParams.get("path"));
         response.headers.set("link", `<${requestOrigin(request, env)}/llms.txt>; rel="llms"`);
         return response;
       }
@@ -443,6 +419,13 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
   }
 
   const auth = await authenticate(request, env);
+
+  if (parts[1] === "fs") {
+    return handleFsApi(request, env, url, parts, auth);
+  }
+  if (parts[1] === "shares") {
+    return handleSharesApi(request, env, url, parts, auth);
+  }
 
   if (parts[1] === "me" && parts.length === 2) {
     if (method !== "GET") return methodNotAllowed("GET");
@@ -791,7 +774,7 @@ async function handleStashFrame(
 
   return renderStashFrame({
     manifest,
-    space,
+    space: manifest.space === "fs" ? undefined : space,
     session,
     admin: isAdmin(env, session),
     iframeSrc,

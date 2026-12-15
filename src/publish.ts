@@ -6,7 +6,8 @@ import { ensureSearchInstance } from "./search";
 import { registryStub, stateStub } from "./clients";
 import { contentTypeFor } from "../shared/content-types";
 import { inlineScriptBodies } from "../shared/inline-scripts";
-import { manifestBase } from "../shared/manifest";
+import { manifestBase, shareKey } from "../shared/manifest";
+import { deleteFsPath } from "./fs";
 import {
   MAX_UPLOAD_BYTES,
   deriveEntry,
@@ -312,7 +313,7 @@ export async function applyFileChanges(
   }
 
   const base = manifestBase(manifest);
-  const writes: { path: string; bytes: Uint8Array; contentType: string }[] = [];
+  const writes: { path: string; bytes: Uint8Array; contentType: string; sha256: string }[] = [];
   const updatedMarkdownPaths: string[] = [];
   let files: StashFile[] = manifest.files.filter((file) => !removedSet.has(file.path));
   let title = manifest.title;
@@ -336,7 +337,7 @@ export async function applyFileChanges(
       });
       for (const write of rendered.files) {
         const file = await makeStashFile(write.path, write.bytes, write.contentType);
-        writes.push(write);
+        writes.push({ ...write, sha256: file.sha256 });
         files = withStashFile(files, file);
       }
       if (!title) title = rendered.title;
@@ -352,7 +353,7 @@ export async function applyFileChanges(
         }
       }
       const file = await makeStashFile(item.path, item.bytes, contentType);
-      writes.push({ path: item.path, bytes: item.bytes, contentType });
+      writes.push({ path: item.path, bytes: item.bytes, contentType, sha256: file.sha256 });
       files = withStashFile(files, file);
       if (!title) title = documentTitle || titleFromFilename(item.path);
     }
@@ -430,6 +431,7 @@ export async function applyFileChanges(
   for (const write of writes) {
     await env.STACHE_BUCKET.put(`${base}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
+      customMetadata: { sha256: write.sha256 },
     });
   }
   for (const path of removed) {
@@ -591,6 +593,25 @@ export async function deleteStashObjects(
   env: Env,
   manifest: StashManifest,
 ): Promise<{ deleted: true; name: string; space: string; objects: number }> {
+  if (manifest.rootPath !== undefined) {
+    let objects = 0;
+    if (manifest.rootPath) {
+      try {
+        const removed = await deleteFsPath(env, manifest.rootPath, { recursive: true });
+        objects = removed.files + removed.dirs;
+      } catch (error) {
+        console.error("fs delete failed", manifest.rootPath, error instanceof Error ? error.message : error);
+      }
+    }
+    await env.STACHE_BUCKET.delete(shareKey(manifest.name));
+    invalidateManifest(manifest.name);
+    try {
+      await registryStub(env).remove(manifest.name);
+    } catch (error) {
+      console.error("registry remove failed", error instanceof Error ? error.message : error);
+    }
+    return { deleted: true, name: manifest.name, space: manifest.space, objects };
+  }
   let objects = 0;
   for (const prefix of [
     `stashes/${manifest.name}/`,

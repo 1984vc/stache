@@ -22,6 +22,27 @@ import {
   normalizeCommentInput,
 } from "../../shared/comments";
 import { isVersionId, parseIfMatch } from "../../shared/versions";
+import {
+  FsError,
+  copyFsPath,
+  deleteFsPath,
+  fsFileExists,
+  fsListDir,
+  fsMkdir,
+  fsStat,
+  isStashShare,
+  listFsFilesRecursive,
+  listShares,
+  moveFsPath,
+  normalizeFsPath,
+  readFsFile,
+  resolveShare,
+  shareDirectory,
+  unshareDirectory,
+  updateShare,
+  writeFsFile,
+  type ShareInput,
+} from "../fs";
 import { listVersions, restoreVersion } from "../versions";
 import {
   applyFileChanges,
@@ -171,14 +192,14 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "read_file",
     description:
-      "Read a text file from a stache (Markdown, HTML, JSON, SVG, CSV, code). Use offset/limit (1-based line numbers) to read a slice of a large file. For binary files like PDFs or images, returns metadata and URL.",
+      "Read a text file (Markdown, HTML, JSON, SVG, CSV, code). Pass an absolute filesystem path like /team/reports/q4/notes.md, or pass name + relative path to read inside a shared stache. Use offset/limit (1-based line numbers) to read a slice.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Optional stache slug (legacy relative read); omit when path is absolute." },
         path: {
           type: "string",
-          description: "Relative file path. Omit to read the single markdown/text source file when unambiguous.",
+          description: "Absolute filesystem path, or relative path inside the stache when name is set.",
         },
         offset: {
           type: "integer",
@@ -192,20 +213,23 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: `Optional max lines to return when slicing (default ${DEFAULT_READ_LINES}, max ${MAX_READ_LINES}).`,
         },
       },
-      required: ["name"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "glob_files",
     description:
-      "Find files across staches by glob pattern (e.g. '**/*.md', 'data/*.csv', '*.json'). Patterns without '/' match basenames; generated .html mirrors of .md files are omitted. Returns paths, sizes, content types and URLs. Fast: uses the cached stache listing and reads no file contents.",
+      "Find files by glob pattern (e.g. '**/*.md', '*.csv', 'q4/*.pdf') in the filesystem. Scope with path (default /), or use the legacy space/stash/folder filters. Patterns without '/' match basenames; generated .html mirrors of .md files are omitted.",
     inputSchema: {
       type: "object",
       properties: {
         pattern: {
           type: "string",
           description: "Glob pattern supporting *, **, ?, [abc] and {a,b}. Defaults to '**/*'.",
+        },
+        path: {
+          type: "string",
+          description: "Optional root directory path to search under, e.g. /team/reports. Defaults to /.",
         },
         space: {
           type: "string",
@@ -229,13 +253,17 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "grep_files",
     description:
-      "Search text files for a regular expression (or literal string) across staches you can read. Scans R2 directly, skipping binary files, files over 1 MiB and generated .html mirrors of .md. Returns matches with stache, path, 1-based line/column, line text and URL. Narrow with space, stash, folder or include; unfiltered spaces may stop after 400 candidate files (use search_staches for semantic search).",
+      "Search text files for a regular expression (or literal string). Pass path to search a filesystem subtree (default /), or use the legacy space/stash/folder filters. Scans R2 directly, skipping binary files, files over 1 MiB and generated .html mirrors of .md; returns 1-based line/column and line text.",
     inputSchema: {
       type: "object",
       properties: {
         pattern: {
           type: "string",
           description: "JavaScript regular expression, or a literal string when literal: true.",
+        },
+        path: {
+          type: "string",
+          description: "Optional root directory path to search under, e.g. /team/reports. Defaults to /.",
         },
         space: {
           type: "string",
@@ -266,12 +294,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "edit_file",
     description:
-      "Edit a text file in place with exact string replacement (admin-only; requires stache:write). Familiar coding-agent semantics: oldString must match exactly once unless replaceAll is true, or pass edits[] to apply several edits in order, or append/prepend. Creates a bounded version snapshot and keeps R2 as the source of truth. No-op edits return unchanged: true without creating a version. Pass ifMatch (buildId) to detect concurrent changes.",
+      "Edit a text file in place with exact string replacement (admin-only; requires stache:write). Pass an absolute filesystem path like /team/reports/q4/notes.md, or name + relative path for a stache. Familiar coding-agent semantics: oldString must match exactly once unless replaceAll is true, or pass edits[] to apply several edits in order, or append/prepend.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
-        path: { type: "string", description: "Relative path of an existing text file." },
+        name: { type: "string", description: "Optional stache slug (legacy relative edit); omit when path is absolute." },
+        path: { type: "string", description: "Absolute filesystem path, or relative path inside the stache when name is set." },
         oldString: {
           type: "string",
           description: "Exact text to replace; must appear exactly once unless replaceAll: true.",
@@ -301,19 +329,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
       },
-      required: ["name", "path"],
+      required: ["path"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "write_file",
     description:
-      "Create or overwrite a text file in an existing stache (admin-only; requires stache:write). Markdown (.md) is automatically rendered to .html next to the source. Overwrites are snapshotted into version history; writing identical content returns unchanged: true without a snapshot. Content is capped at 10 MiB per MCP call. Pass ifMatch (buildId) to prevent clobbering concurrent edits; use publish_stache to create a new stache.",
+      "Create or overwrite a file (admin-only; requires stache:write). Pass an absolute filesystem path like /team/reports/q4/notes.md, or name + relative path for a stache. Markdown (.md) is automatically rendered to .html next to the source. Content is capped at 10 MiB per MCP call.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
-        path: { type: "string", description: "Relative path inside the stache, e.g. 'notes.md' or 'data/rows.csv'." },
+        name: { type: "string", description: "Optional stache slug (legacy relative write); omit when path is absolute." },
+        path: { type: "string", description: "Absolute filesystem path, or relative path inside the stache when name is set." },
         content: { type: "string", description: "Full UTF-8 file contents." },
         contentType: {
           type: "string",
@@ -321,19 +349,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
       },
-      required: ["name", "path", "content"],
+      required: ["path", "content"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "query_csv",
     description:
-      "Query a CSV/TSV file in a stache: returns header columns, rows as objects and their 1-based data row numbers (for edit_csv). Supports offset/limit paging, column projection and simple AND filters. The first row is the header; RFC 4180 quoting is supported.",
+      "Query a CSV/TSV file: returns header columns, rows as objects and their 1-based data row numbers (for edit_csv). Pass an absolute filesystem path, or name + relative path for a stache. Supports offset/limit paging, projection and simple AND filters; RFC 4180 quoting.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
-        path: { type: "string", description: "Relative path of a CSV/TSV file." },
+        name: { type: "string", description: "Optional stache slug (legacy relative query); omit when path is absolute." },
+        path: { type: "string", description: "Absolute filesystem path, or relative path inside the stache when name is set." },
         offset: {
           type: "integer",
           minimum: 0,
@@ -373,19 +401,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: "Optional single-character delimiter; defaults to ',' (or tab for .tsv).",
         },
       },
-      required: ["name", "path"],
+      required: ["path"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "edit_csv",
     description:
-      "Edit a CSV/TSV file in place (admin-only; requires stache:write): add columns, update rows by 1-based data row number, delete rows, upsert rows by key column(s), and/or append rows. Preserves RFC 4180 quoting, delimiter, BOM, line endings and trailing newline; malformed CSV is rejected. Operations run in order: addColumns, updates, deleteRows, upsert, append. No-op edits return unchanged: true without creating a version. Pass ifMatch (buildId) to detect concurrent changes.",
+      "Edit a CSV/TSV file in place (admin-only; requires stache:write): add columns, update rows by 1-based data row number, delete rows, upsert rows by key column(s), and/or append rows. Pass an absolute filesystem path, or name + relative path for a stache. Preserves RFC 4180 quoting, delimiter, BOM, line endings and trailing newline.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
-        path: { type: "string", description: "Relative path of an existing CSV/TSV file." },
+        name: { type: "string", description: "Optional stache slug (legacy relative edit); omit when path is absolute." },
+        path: { type: "string", description: "Absolute filesystem path, or relative path inside the stache when name is set." },
         addColumns: {
           type: "array",
           items: {
@@ -442,7 +470,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         ifMatch: { type: "string", description: "Optional buildId for compare-and-swap conflict detection." },
       },
-      required: ["name", "path"],
+      required: ["path"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
@@ -554,84 +582,86 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "get_state",
-    description: "Read a stache's JSON state document ({ value, version, updatedAt, updatedBy }).",
+    description: "Read a shared stache's JSON state document ({ value, version, updatedAt, updatedBy }). Identify it by share slug (name) or shared directory path.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
       },
-      required: ["name"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "patch_state",
     description:
-      "Write a stache's JSON state: apply an RFC 7396 merge `patch`, replace with `value`, or `reset: true`. Optional `ifMatch` version integer for compare-and-swap.",
+      "Write a shared stache's JSON state: apply an RFC 7396 merge `patch`, replace with `value`, or `reset: true`. Identify it by share slug (name) or shared directory path. Optional `ifMatch` version integer for compare-and-swap.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
         patch: { type: "object", description: "RFC 7396 JSON merge patch object." },
         value: { description: "Full replacement JSON value (mutually exclusive with patch/reset)." },
         reset: { type: "boolean", description: "Set true to reset state to null." },
         ifMatch: { type: "integer", description: "Optional expected state version for compare-and-swap." },
       },
-      required: ["name"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "list_comments",
-    description: "List review comments on a stache (open notes by default, or all with includeResolved: true).",
+    description: "List review comments on a shared stache (open notes by default, or all with includeResolved: true).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
         includeResolved: { type: "boolean", description: "Include resolved comments (default false)." },
       },
-      required: ["name"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "add_comment",
-    description: "Add a review comment on a stache (optionally pointing at a file and heading/quote anchor).",
+    description: "Add a review comment on a shared stache (optionally pointing at a file and heading/quote anchor).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
         body: { type: "string", description: "Comment text (max 4000 chars)." },
         file: { type: "string", description: "Optional relative file path in the stache." },
         anchor: { type: "string", description: "Optional heading or quoted text." },
       },
-      required: ["name", "body"],
+      required: ["body"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "resolve_comment",
-    description: "Resolve or reopen a review comment on a stache.",
+    description: "Resolve or reopen a review comment on a shared stache.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
         id: { type: "string", description: "Comment id." },
         resolved: { type: "boolean", description: "true to resolve, false to reopen." },
       },
-      required: ["name", "id", "resolved"],
+      required: ["id", "resolved"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "list_versions",
-    description: "List saved version snapshots for a stache (up to 10, newest first).",
+    description: "List saved version snapshots for a shared stache (up to 10, newest first).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
       },
-      required: ["name"],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -641,12 +671,174 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Stache slug." },
+        name: { type: "string", description: "Stache share slug." },
+        path: { type: "string", description: "Shared directory path (alternative to name)." },
         versionId: { type: "string", description: "Version id from list_versions." },
       },
-      required: ["name", "versionId"],
+      required: ["versionId"],
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "ls",
+    description: "List files and directories at an absolute filesystem path (default /). The bucket root is /; admins can use it like a normal filesystem.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute directory path, e.g. /team/reports. Defaults to /." },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "stat",
+    description: "Get metadata for a filesystem path (file size/contentType/sha256 or directory/share status).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute path, e.g. /team/reports/q4/notes.md." },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "mkdir",
+    description: "Create a directory (with parents) in the admin filesystem. Use / for the bucket root.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute directory path to create." },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "mv",
+    description: "Move or rename a file or directory subtree in the filesystem. Share bindings follow moved directories; share slugs/URLs stay put.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: "string", description: "Source absolute path." },
+        to: { type: "string", description: "Destination absolute path." },
+      },
+      required: ["from", "to"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "cp",
+    description: "Copy a file or directory subtree in the filesystem (directory copies require recursive: true). Share bindings are not copied.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: "string", description: "Source absolute path." },
+        to: { type: "string", description: "Destination absolute path." },
+        recursive: { type: "boolean", description: "Copy non-empty directories recursively (default false)." },
+      },
+      required: ["from", "to"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "rm",
+    description: "Delete a file or directory from the filesystem. Non-empty directories require recursive: true; deleting a shared directory removes its stache too.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute path to delete." },
+        recursive: { type: "boolean", description: "Delete directory contents recursively (default false)." },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: "share_directory",
+    description:
+      "Share a directory as a stache (admin-only). The directory and its entire subtree become available at /s/<slug>/; share access applies uniformly to everything inside. A directory creates a stache or updates the existing share at that path. Staches cannot be nested.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute directory path to share, e.g. /team/reports/q4." },
+        slug: { type: "string", description: "Optional URL slug (lowercase letters, digits, . _ -)." },
+        exact: { type: "boolean", description: "Keep a generated slug verbatim when available." },
+        title: { type: "string", description: "Human title for the stache." },
+        description: { type: "string", description: "Short description." },
+        entry: { type: "string", description: "Landing file path relative to the shared directory; empty string pins folder view." },
+        entryMode: { type: "string", enum: ["auto", "pinned"] },
+        kind: { type: "string", enum: ["auto", "app", "markdown", "static", "file", "collection"] },
+        tags: { type: "array", items: { type: "string" } },
+        public: { type: "boolean", description: "Allow anonymous access via the slug URL." },
+        access: {
+          type: "object",
+          description: "Share access rule: { public?, members?, emails?, roles? }.",
+        },
+        state: {
+          type: "object",
+          description: "State config: { enabled?, maxBytes?, write? }.",
+        },
+        csp: {
+          type: "object",
+          description: "App CSP: { mode?, connect?, images? }.",
+        },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "update_share",
+    description: "Update an existing stache share (by path or slug): title, description, entry, kind, tags, access/public, state or CSP config.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Directory path or stache slug identifying the share." },
+        title: { type: "string" },
+        description: { type: "string" },
+        entry: { type: "string" },
+        entryMode: { type: "string", enum: ["auto", "pinned"] },
+        kind: { type: "string", enum: ["auto", "app", "markdown", "static", "file", "collection"] },
+        tags: { type: "array", items: { type: "string" } },
+        public: { type: "boolean" },
+        access: { type: "object" },
+        state: { type: "object" },
+        csp: { type: "object" },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "unshare_directory",
+    description: "Stop sharing a directory as a stache (removes the public view/slug; files remain in the filesystem).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Directory path or stache slug." },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "list_shares",
+    description: "List all shared directories (staches) with their path, slug, URL, title, kind and access summary.",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "get_share",
+    description: "Get the share configuration for a directory path or stache slug.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Directory path or stache slug." },
+      },
+      required: ["path"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
   },
 ];
 
@@ -1044,6 +1236,101 @@ export async function readStashTextFile(
   };
 }
 
+function fsToolError(error: unknown): McpToolResult {
+  if (error instanceof FsError) return err(error.code, error.message);
+  if (error instanceof StashError) return err("bad_request", error.message);
+  return err("server_error", error instanceof Error ? error.message : String(error));
+}
+
+function fsPathArg(
+  rawArgs: Record<string, unknown>,
+  key = "path",
+  allowRoot = true,
+): { ok: true; path: string } | { ok: false; result: McpToolResult } {
+  if (rawArgs[key] !== undefined && typeof rawArgs[key] !== "string") {
+    return { ok: false, result: err("bad_request", `${key} must be a string.`) };
+  }
+  const raw = (asString(rawArgs[key]) ?? (allowRoot ? "/" : "")).trim();
+  const path = normalizeFsPath(raw, { allowRoot });
+  if (path === null) return { ok: false, result: err("bad_request", `Invalid filesystem path “${raw}”.`) };
+  return { ok: true, path };
+}
+
+function fsApiPath(path: string): string {
+  return path ? `/${path}` : "/";
+}
+
+function shareToolSummary(share: {
+  slug: string;
+  path: string;
+  title: string;
+  description: string;
+  kind: string;
+  entry: string;
+  entryMode: string;
+  tags: string[];
+  access: unknown;
+  state: unknown;
+  csp: unknown;
+  createdAt: string;
+  updatedAt: string;
+}) {
+  return {
+    slug: share.slug,
+    path: share.path ? `/${share.path}` : "/",
+    title: share.title,
+    description: share.description,
+    kind: share.kind,
+    entry: share.entry,
+    entryMode: share.entryMode,
+    tags: share.tags,
+    access: share.access,
+    state: share.state,
+    csp: share.csp,
+    url: `/s/${share.slug}/`,
+    createdAt: share.createdAt,
+    updatedAt: share.updatedAt,
+  };
+}
+
+async function readFsTextFile(
+  env: Env,
+  path: string,
+): Promise<{ ok: true; text: string; size: number; contentType: string } | { ok: false; result: McpToolResult }> {
+  const stat = await fsStat(env, path);
+  if (!stat || stat.type !== "file") {
+    return { ok: false, result: err("not_found", `No file at ${fsApiPath(path)}.`) };
+  }
+  if (!isTextContentType(stat.contentType, path)) {
+    return {
+      ok: false,
+      result: err("bad_request", `File “${fsApiPath(path)}” is binary (${stat.contentType}); expected text.`),
+    };
+  }
+  const object = await readFsFile(env, path);
+  if (!object) return { ok: false, result: err("not_found", `No file at ${fsApiPath(path)}.`) };
+  return { ok: true, text: await object.text(), size: stat.size, contentType: stat.contentType };
+}
+
+async function generatedMarkdownConflict(env: Env, path: string): Promise<string | null> {
+  if (!/\.html?$/i.test(path)) return null;
+  const stem = path.replace(/\.html?$/i, "");
+  for (const ext of [".md", ".markdown"]) {
+    const source = `${stem}${ext}`;
+    if (await fsFileExists(env, source)) return source;
+  }
+  return null;
+}
+
+async function toolStashName(env: Env, rawArgs: Record<string, unknown>): Promise<string | undefined> {
+  const name = asString(rawArgs.name)?.trim();
+  if (name) return name;
+  const path = asString(rawArgs.path)?.trim();
+  if (!path) return undefined;
+  const share = await resolveShare(env, path);
+  return share?.slug;
+}
+
 export async function callMcpTool(
   env: Env,
   origin: string,
@@ -1148,7 +1435,7 @@ export async function callMcpTool(
     }
 
     case "get_stache": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -1196,7 +1483,81 @@ export async function callMcpTool(
     }
 
     case "read_file": {
-      const name = asString(rawArgs.name)?.trim();
+      if (rawArgs.name === undefined && typeof rawArgs.path === "string") {
+        const pathArg = fsPathArg(rawArgs, "path", false);
+        if (!pathArg.ok) return pathArg.result;
+        const path = pathArg.path;
+        let offset: number | undefined;
+        if (rawArgs.offset !== undefined) {
+          if (typeof rawArgs.offset !== "number" || !Number.isInteger(rawArgs.offset) || rawArgs.offset < 1) {
+            return err("bad_request", "offset must be a positive integer (1-based line number).");
+          }
+          offset = rawArgs.offset;
+        }
+        let limit: number | undefined;
+        if (rawArgs.limit !== undefined) {
+          if (typeof rawArgs.limit !== "number" || !Number.isInteger(rawArgs.limit) || rawArgs.limit < 1) {
+            return err("bad_request", "limit must be a positive integer.");
+          }
+          limit = Math.min(rawArgs.limit, MAX_READ_LINES);
+        }
+        const stat = await fsStat(env, path);
+        if (!stat) return err("not_found", `No path at ${fsApiPath(path)}.`);
+        if (stat.type === "dir") {
+          return err("bad_request", `${fsApiPath(path)} is a directory; use ls to list it.`);
+        }
+        if (!isTextContentType(stat.contentType, path)) {
+          return ok({
+            path: fsApiPath(path),
+            contentType: stat.contentType,
+            size: stat.size,
+            binary: true,
+          });
+        }
+        const sliceMode = offset !== undefined || limit !== undefined;
+        if (sliceMode) {
+          if (stat.size > MAX_SLICE_SOURCE_BYTES) {
+            return err("too_large", `File is ${stat.size} bytes (max ${MAX_SLICE_SOURCE_BYTES} for line slicing).`);
+          }
+        } else if (stat.size > MAX_READ_TEXT_BYTES) {
+          return err("too_large", `File is ${stat.size} bytes (max ${MAX_READ_TEXT_BYTES} for inline read). Use offset/limit.`);
+        }
+        const object = await readFsFile(env, path);
+        if (!object) return err("not_found", `No file at ${fsApiPath(path)}.`);
+        const text = await object.text();
+        const lines = splitTextLines(text);
+        if (!sliceMode) {
+          return ok({
+            path: fsApiPath(path),
+            contentType: stat.contentType,
+            size: stat.size,
+            binary: false,
+            content: text,
+            totalLines: lines.length,
+          });
+        }
+        const start = offset ?? 1;
+        const count = Math.min(limit ?? DEFAULT_READ_LINES, MAX_READ_LINES);
+        const slice = lines.slice(start - 1, start - 1 + count);
+        const eol = text.includes("\r\n") ? "\r\n" : "\n";
+        const sliceText = slice.join(eol);
+        if (new TextEncoder().encode(sliceText).byteLength > MAX_READ_SLICE_BYTES) {
+          return err("too_large", `The requested slice exceeds ${MAX_READ_SLICE_BYTES} bytes; use a smaller limit.`);
+        }
+        const endLine = slice.length > 0 ? start + slice.length - 1 : start - 1;
+        return ok({
+          path: fsApiPath(path),
+          contentType: stat.contentType,
+          size: stat.size,
+          binary: false,
+          content: sliceText,
+          totalLines: lines.length,
+          startLine: start,
+          endLine,
+          hasMore: endLine < lines.length,
+        });
+      }
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       if (rawArgs.path !== undefined && typeof rawArgs.path !== "string") {
         return err("bad_request", "path must be a string.");
@@ -1254,6 +1615,46 @@ export async function callMcpTool(
       const matchesGlob = compiled.match;
       const rawLimit = typeof rawArgs.limit === "number" ? rawArgs.limit : 200;
       const limit = Math.min(Math.max(Math.floor(rawLimit) || 200, 1), 1000);
+      const isFsScope =
+        rawArgs.path !== undefined ||
+        (rawArgs.space === undefined && rawArgs.stash === undefined && rawArgs.folder === undefined);
+      if (isFsScope) {
+        const pathArg = fsPathArg(rawArgs, "path", true);
+        if (!pathArg.ok) return pathArg.result;
+        const root = pathArg.path;
+        const files = await listFsFilesRecursive(env, root);
+        const generated = markdownOutputPaths(files.map((file) => ({ path: file.path })));
+        const matches: {
+          path: string;
+          size: number;
+          contentType: string;
+          sha256: string;
+          updatedAt?: string;
+        }[] = [];
+        let total = 0;
+        for (const file of files) {
+          if (generated.has(file.path)) continue;
+          if (!matchesGlob(file.path) && !matchesGlob(file.fullPath)) continue;
+          total += 1;
+          if (matches.length < limit) {
+            matches.push({
+              path: fsApiPath(file.fullPath),
+              size: file.size,
+              contentType: file.contentType,
+              sha256: file.sha256,
+              ...(file.updatedAt ? { updatedAt: file.updatedAt } : {}),
+            });
+          }
+        }
+        return ok({
+          pattern,
+          root: fsApiPath(root),
+          matches,
+          count: matches.length,
+          total,
+          truncated: total > matches.length,
+        });
+      }
       const resolved = await resolveFileTargets(env, identity, admin, rawArgs);
       if (!resolved.ok) return resolved.result;
 
@@ -1326,6 +1727,86 @@ export async function callMcpTool(
       }
       const rawLimit = typeof rawArgs.limit === "number" ? rawArgs.limit : 100;
       const limit = Math.min(Math.max(Math.floor(rawLimit) || 100, 1), 500);
+      const isFsScope =
+        rawArgs.path !== undefined ||
+        (rawArgs.space === undefined && rawArgs.stash === undefined && rawArgs.folder === undefined);
+      if (isFsScope) {
+        const pathArg = fsPathArg(rawArgs, "path", true);
+        if (!pathArg.ok) return pathArg.result;
+        const root = pathArg.path;
+        const files = await listFsFilesRecursive(env, root);
+        const generated = markdownOutputPaths(files.map((file) => ({ path: file.path })));
+        const candidates = files.filter((file) => {
+          if (generated.has(file.path)) return false;
+          if (!isTextContentType(file.contentType, file.fullPath)) return false;
+          if (matchesInclude && !matchesInclude(file.path) && !matchesInclude(file.fullPath)) return false;
+          if (file.size > MAX_GREP_FILE_BYTES) return false;
+          return true;
+        });
+        const filesTruncated = candidates.length > MAX_GREP_FILES;
+        const scanList = candidates.slice(0, MAX_GREP_FILES);
+        const matches: {
+          path: string;
+          line: number;
+          column: number;
+          text: string;
+        }[] = [];
+        let filesScanned = 0;
+        let matchLimitHit = false;
+        outerFs: for (let start = 0; start < scanList.length; start += GREP_BATCH_SIZE) {
+          const batch = scanList.slice(start, start + GREP_BATCH_SIZE);
+          const loaded = await Promise.all(
+            batch.map(async (file) => {
+              try {
+                const object = await readFsFile(env, file.fullPath);
+                return object ? await object.text() : null;
+              } catch {
+                return null;
+              }
+            }),
+          );
+          for (let index = 0; index < batch.length; index += 1) {
+            const text = loaded[index];
+            if (text === null || text === undefined) continue;
+            const candidate = batch[index]!;
+            filesScanned += 1;
+            const lines = splitTextLines(text);
+            for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+              const line = lines[lineIndex]!;
+              const at = line.search(regex);
+              if (at === -1) continue;
+              matches.push({
+                path: fsApiPath(candidate.fullPath),
+                line: lineIndex + 1,
+                column: at + 1,
+                text: truncateGrepLine(line),
+              });
+              if (matches.length >= limit) {
+                matchLimitHit = true;
+                break outerFs;
+              }
+            }
+          }
+        }
+        const truncated = filesTruncated || matchLimitHit;
+        const hint = filesTruncated
+          ? `Only the ${MAX_GREP_FILES} most recently updated candidate files were scanned; narrow with path or include.`
+          : matchLimitHit
+            ? `Stopped after ${limit} matches; increase limit or narrow with path or include.`
+            : undefined;
+        return ok({
+          pattern: rawPattern,
+          root: fsApiPath(root),
+          matches,
+          count: matches.length,
+          filesScanned,
+          candidates: candidates.length,
+          truncated,
+          filesTruncated,
+          matchLimitHit,
+          ...(hint ? { hint } : {}),
+        });
+      }
       const resolved = await resolveFileTargets(env, identity, admin, rawArgs);
       if (!resolved.ok) return resolved.result;
 
@@ -1423,7 +1904,51 @@ export async function callMcpTool(
     }
 
     case "edit_file": {
-      const name = asString(rawArgs.name)?.trim();
+      if (rawArgs.name === undefined && typeof rawArgs.path === "string") {
+        const pathArg = fsPathArg(rawArgs, "path", false);
+        if (!pathArg.ok) return pathArg.result;
+        const path = pathArg.path;
+        const conflict = await generatedMarkdownConflict(env, path);
+        if (conflict) {
+          return err("bad_request", `“${fsApiPath(path)}” is generated from “${fsApiPath(conflict)}”; edit the markdown source instead.`);
+        }
+        const stat = await fsStat(env, path);
+        if (!stat) return err("not_found", `No file at ${fsApiPath(path)}. Use write_file to create it.`);
+        if (stat.type === "dir") return err("bad_request", `${fsApiPath(path)} is a directory.`);
+        if (!isTextContentType(stat.contentType, path)) {
+          return err("bad_request", `File “${fsApiPath(path)}” is binary (${stat.contentType}).`);
+        }
+        if (stat.size > MAX_EDIT_FILE_BYTES) {
+          return err("too_large", `File is ${stat.size} bytes (max ${MAX_EDIT_FILE_BYTES} for edit_file).`);
+        }
+        const stored = await readFsTextFile(env, path);
+        if (!stored.ok) return stored.result;
+        const outcome = applyTextEdits(stored.text, rawArgs);
+        if (!outcome.ok) return err(outcome.code, outcome.message);
+        if (outcome.text.length === 0) {
+          return err("bad_request", "The edit would leave the file empty; leave at least one character.");
+        }
+        if (outcome.text === stored.text) {
+          return ok({ path: fsApiPath(path), unchanged: true, replacements: outcome.replacements, size: stat.size });
+        }
+        const bytes = new TextEncoder().encode(outcome.text);
+        if (bytes.byteLength > MAX_EDIT_FILE_BYTES) {
+          return err("too_large", `The edited file would be ${bytes.byteLength} bytes (max ${MAX_EDIT_FILE_BYTES}).`);
+        }
+        try {
+          const result = await writeFsFile(env, path, bytes, stat.contentType);
+          return ok({
+            path: fsApiPath(path),
+            replacements: outcome.replacements,
+            size: result.size,
+            sha256: result.sha256,
+            contentType: result.contentType,
+          });
+        } catch (error) {
+          return fsToolError(error);
+        }
+      }
+      const name = await toolStashName(env, rawArgs);
       const rawPath = asString(rawArgs.path)?.trim();
       if (!name || !rawPath) return err("bad_request", "name and path are required.");
       const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
@@ -1501,7 +2026,34 @@ export async function callMcpTool(
     }
 
     case "write_file": {
-      const name = asString(rawArgs.name)?.trim();
+      if (rawArgs.name === undefined && typeof rawArgs.path === "string") {
+        const pathArg = fsPathArg(rawArgs, "path", false);
+        if (!pathArg.ok) return pathArg.result;
+        if (typeof rawArgs.content !== "string") return err("bad_request", "content must be a string.");
+        if (rawArgs.contentType !== undefined && typeof rawArgs.contentType !== "string") {
+          return err("bad_request", "contentType must be a string.");
+        }
+        const bytes = new TextEncoder().encode(rawArgs.content);
+        if (bytes.byteLength > MAX_MCP_TOTAL_BYTES) {
+          return err("too_large", `File content is ${bytes.byteLength} bytes (max ${MAX_MCP_TOTAL_BYTES}).`);
+        }
+        const conflict = await generatedMarkdownConflict(env, pathArg.path);
+        if (conflict) {
+          return err("bad_request", `“${fsApiPath(pathArg.path)}” is generated from “${fsApiPath(conflict)}”; edit the markdown source instead.`);
+        }
+        try {
+          const result = await writeFsFile(env, pathArg.path, bytes, asString(rawArgs.contentType) ?? null);
+          return ok({
+            path: fsApiPath(result.path),
+            size: result.size,
+            sha256: result.sha256,
+            contentType: result.contentType,
+          });
+        } catch (error) {
+          return fsToolError(error);
+        }
+      }
+      const name = await toolStashName(env, rawArgs);
       const rawPath = asString(rawArgs.path)?.trim();
       if (!name || !rawPath) return err("bad_request", "name and path are required.");
       if (typeof rawArgs.content !== "string") {
@@ -1573,7 +2125,36 @@ export async function callMcpTool(
     }
 
     case "query_csv": {
-      const name = asString(rawArgs.name)?.trim();
+      if (rawArgs.name === undefined && typeof rawArgs.path === "string") {
+        const pathArg = fsPathArg(rawArgs, "path", false);
+        if (!pathArg.ok) return pathArg.result;
+        const path = pathArg.path;
+        const stat = await fsStat(env, path);
+        if (!stat || stat.type !== "file") return err("not_found", `No file at ${fsApiPath(path)}.`);
+        if (stat.size > MAX_CSV_BYTES) {
+          return err("too_large", `File is ${stat.size} bytes (max ${MAX_CSV_BYTES} for query_csv).`);
+        }
+        const delimiterResult = parseDelimiter(rawArgs.delimiter, path);
+        if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
+        const stored = await readFsTextFile(env, path);
+        if (!stored.ok) return stored.result;
+        const parsed = parseCsvDocument(stored.text, delimiterResult.delimiter);
+        if (!parsed.ok) return err("bad_request", parsed.message);
+        const outcome = queryCsv(parsed.doc, {
+          offset: rawArgs.offset,
+          limit: rawArgs.limit,
+          columns: rawArgs.columns,
+          filters: rawArgs.filters,
+        });
+        if (!outcome.ok) return err("bad_request", outcome.message);
+        return ok({
+          path: fsApiPath(path),
+          sha256: stat.sha256,
+          delimiter: delimiterResult.delimiter,
+          ...outcome.data,
+        });
+      }
+      const name = await toolStashName(env, rawArgs);
       const rawPath = asString(rawArgs.path)?.trim();
       if (!name || !rawPath) return err("bad_request", "name and path are required.");
       const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
@@ -1612,7 +2193,61 @@ export async function callMcpTool(
     }
 
     case "edit_csv": {
-      const name = asString(rawArgs.name)?.trim();
+      if (rawArgs.name === undefined && typeof rawArgs.path === "string") {
+        const pathArg = fsPathArg(rawArgs, "path", false);
+        if (!pathArg.ok) return pathArg.result;
+        const path = pathArg.path;
+        const stat = await fsStat(env, path);
+        if (!stat || stat.type !== "file") return err("not_found", `No file at ${fsApiPath(path)}.`);
+        if (stat.size > MAX_CSV_BYTES) {
+          return err("too_large", `File is ${stat.size} bytes (max ${MAX_CSV_BYTES} for edit_csv).`);
+        }
+        const delimiterResult = parseDelimiter(rawArgs.delimiter, path);
+        if (!delimiterResult.ok) return err("bad_request", delimiterResult.message);
+        const stored = await readFsTextFile(env, path);
+        if (!stored.ok) return stored.result;
+        const parsed = parseCsvDocument(stored.text, delimiterResult.delimiter);
+        if (!parsed.ok) return err("bad_request", parsed.message);
+        const outcome = editCsv(parsed.doc, {
+          addColumns: rawArgs.addColumns,
+          updates: rawArgs.updates,
+          deleteRows: rawArgs.deleteRows,
+          upsert: rawArgs.upsert,
+          append: rawArgs.append,
+        });
+        if (!outcome.ok) return err("bad_request", outcome.message);
+        const serialized = serializeCsv(outcome.doc);
+        if (serialized === stored.text) {
+          return ok({
+            path: fsApiPath(path),
+            unchanged: true,
+            delimiter: delimiterResult.delimiter,
+            columns: outcome.header,
+            rowCount: outcome.doc.rows.length - 1,
+            changes: outcome.counts,
+            size: stat.size,
+          });
+        }
+        const bytes = new TextEncoder().encode(serialized);
+        if (bytes.byteLength > MAX_CSV_BYTES) {
+          return err("too_large", `The edited CSV would be ${bytes.byteLength} bytes (max ${MAX_CSV_BYTES}).`);
+        }
+        try {
+          const result = await writeFsFile(env, path, bytes, stat.contentType);
+          return ok({
+            path: fsApiPath(path),
+            delimiter: delimiterResult.delimiter,
+            columns: outcome.header,
+            rowCount: outcome.doc.rows.length - 1,
+            changes: outcome.counts,
+            size: result.size,
+            sha256: result.sha256,
+          });
+        } catch (error) {
+          return fsToolError(error);
+        }
+      }
+      const name = await toolStashName(env, rawArgs);
       const rawPath = asString(rawArgs.path)?.trim();
       if (!name || !rawPath) return err("bad_request", "name and path are required.");
       const path = sanitizeUploadPath(rawPath.replace(/^\/+/, ""));
@@ -1744,7 +2379,7 @@ export async function callMcpTool(
     }
 
     case "update_stache": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadWritable(env, name, auth, identity);
       if ("content" in loaded) return loaded;
@@ -1858,7 +2493,7 @@ export async function callMcpTool(
     }
 
     case "delete_stache": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadWritable(env, name, auth, identity);
       if ("content" in loaded) return loaded;
@@ -1866,7 +2501,7 @@ export async function callMcpTool(
     }
 
     case "get_state": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -1880,7 +2515,7 @@ export async function callMcpTool(
       if (!hasScope(auth, "stache:write")) {
         return err("insufficient_scope", "This token only has stache:read access.");
       }
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -1936,7 +2571,7 @@ export async function callMcpTool(
     }
 
     case "list_comments": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -1950,7 +2585,7 @@ export async function callMcpTool(
       if (!hasScope(auth, "stache:write")) {
         return err("insufficient_scope", "This token only has stache:read access.");
       }
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -1978,7 +2613,7 @@ export async function callMcpTool(
       if (!hasScope(auth, "stache:write")) {
         return err("insufficient_scope", "This token only has stache:read access.");
       }
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       const id = asString(rawArgs.id)?.trim();
       if (!name || !id) return err("bad_request", "name and id are required.");
       if (typeof rawArgs.resolved !== "boolean") {
@@ -1992,7 +2627,7 @@ export async function callMcpTool(
     }
 
     case "list_versions": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       if (!name) return err("bad_request", "name is required.");
       const loaded = await loadReadable(env, name, identity);
       if ("content" in loaded) return loaded;
@@ -2001,7 +2636,7 @@ export async function callMcpTool(
     }
 
     case "restore_version": {
-      const name = asString(rawArgs.name)?.trim();
+      const name = await toolStashName(env, rawArgs);
       const versionId = asString(rawArgs.versionId)?.trim();
       if (!name || !versionId) return err("bad_request", "name and versionId are required.");
       if (!isVersionId(versionId)) return err("bad_request", "Invalid versionId.");
@@ -2016,6 +2651,191 @@ export async function callMcpTool(
         buildId: restored.buildId,
         url: `${origin}/s/${loaded.manifest.name}/`,
       });
+    }
+
+    case "ls": {
+      const pathArg = fsPathArg(rawArgs, "path", true);
+      if (!pathArg.ok) return pathArg.result;
+      try {
+        const entries = await fsListDir(env, pathArg.path);
+        const shares = await listShares(env);
+        const share = shares.find((item) => item.path === pathArg.path) ?? null;
+        return ok({
+          path: fsApiPath(pathArg.path),
+          parent: pathArg.path ? fsApiPath(pathArg.path.split("/").slice(0, -1).join("/")) : null,
+          share: share ? shareToolSummary(share) : null,
+          entries: entries.map((entry) => ({
+            name: entry.name,
+            path: fsApiPath(entry.path),
+            type: entry.type,
+            ...(entry.type === "file"
+              ? {
+                  size: entry.size,
+                  contentType: entry.contentType,
+                  sha256: entry.sha256,
+                  ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
+                }
+              : { shared: Boolean(entry.share), ...(entry.share ? { slug: entry.share } : {}) }),
+          })),
+        });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "stat": {
+      const pathArg = fsPathArg(rawArgs, "path", true);
+      if (!pathArg.ok) return pathArg.result;
+      try {
+        const stat = await fsStat(env, pathArg.path);
+        if (!stat) return err("not_found", `No path at ${fsApiPath(pathArg.path)}.`);
+        let share = null;
+        if (stat.type === "dir" && stat.share) {
+          const found = (await listShares(env)).find((item) => item.slug === stat.share);
+          share = found ? shareToolSummary(found) : null;
+        }
+        return ok({ ...stat, path: fsApiPath(stat.path), share });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "mkdir": {
+      const pathArg = fsPathArg(rawArgs, "path", false);
+      if (!pathArg.ok) return pathArg.result;
+      try {
+        await fsMkdir(env, pathArg.path);
+        return ok({ created: true, path: fsApiPath(pathArg.path) });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "mv": {
+      const fromArg = fsPathArg(rawArgs, "from", false);
+      if (!fromArg.ok) return fromArg.result;
+      const toArg = fsPathArg(rawArgs, "to", false);
+      if (!toArg.ok) return toArg.result;
+      try {
+        const result = await moveFsPath(env, fromArg.path, toArg.path);
+        return ok({ ok: true, from: fsApiPath(fromArg.path), to: fsApiPath(toArg.path), ...result });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "cp": {
+      const fromArg = fsPathArg(rawArgs, "from", false);
+      if (!fromArg.ok) return fromArg.result;
+      const toArg = fsPathArg(rawArgs, "to", false);
+      if (!toArg.ok) return toArg.result;
+      try {
+        const result = await copyFsPath(env, fromArg.path, toArg.path, { recursive: rawArgs.recursive === true });
+        return ok({ ok: true, from: fsApiPath(fromArg.path), to: fsApiPath(toArg.path), ...result });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "rm": {
+      const pathArg = fsPathArg(rawArgs, "path", false);
+      if (!pathArg.ok) return pathArg.result;
+      try {
+        const result = await deleteFsPath(env, pathArg.path, { recursive: rawArgs.recursive === true });
+        return ok({ deleted: true, path: fsApiPath(pathArg.path), ...result });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "share_directory": {
+      if (!hasScope(auth, "stache:write")) {
+        return err("insufficient_scope", "This token only has stache:read access.");
+      }
+      const pathArg = fsPathArg(rawArgs, "path", true);
+      if (!pathArg.ok) return pathArg.result;
+      const input: ShareInput = {};
+      for (const key of [
+        "slug",
+        "exact",
+        "title",
+        "description",
+        "entry",
+        "entryMode",
+        "kind",
+        "tags",
+        "access",
+        "public",
+        "state",
+        "csp",
+      ] as const) {
+        if (rawArgs[key] !== undefined) (input as Record<string, unknown>)[key] = rawArgs[key];
+      }
+      try {
+        const result = await shareDirectory(env, pathArg.path, input, identity.email);
+        return ok({
+          created: result.created,
+          share: shareToolSummary(result.share),
+        });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "update_share": {
+      if (!hasScope(auth, "stache:write")) {
+        return err("insufficient_scope", "This token only has stache:read access.");
+      }
+      const target = asString(rawArgs.path)?.trim();
+      if (!target) return err("bad_request", "path is required.");
+      const input: ShareInput = {};
+      for (const key of [
+        "title",
+        "description",
+        "entry",
+        "entryMode",
+        "kind",
+        "tags",
+        "access",
+        "public",
+        "state",
+        "csp",
+      ] as const) {
+        if (rawArgs[key] !== undefined) (input as Record<string, unknown>)[key] = rawArgs[key];
+      }
+      try {
+        const share = await updateShare(env, target, input, identity.email);
+        return ok({ share: shareToolSummary(share) });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "unshare_directory": {
+      if (!hasScope(auth, "stache:write")) {
+        return err("insufficient_scope", "This token only has stache:read access.");
+      }
+      const target = asString(rawArgs.path)?.trim();
+      if (!target) return err("bad_request", "path is required.");
+      try {
+        const share = await unshareDirectory(env, target);
+        return ok({ unshared: true, slug: share.slug, path: fsApiPath(share.path) });
+      } catch (error) {
+        return fsToolError(error);
+      }
+    }
+
+    case "list_shares": {
+      const shares = await listShares(env);
+      return ok({ shares: shares.map(shareToolSummary) });
+    }
+
+    case "get_share": {
+      const target = asString(rawArgs.path)?.trim();
+      if (!target) return err("bad_request", "path is required.");
+      const share = await resolveShare(env, target);
+      if (!share) return err("not_found", `No shared stache at “${target}”.`);
+      return ok({ share: shareToolSummary(share) });
     }
 
     default:

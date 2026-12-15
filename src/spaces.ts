@@ -7,6 +7,7 @@ import {
   isValidSpaceId,
   slugifySpaceId,
 } from "../shared/spaces";
+import { SPACE_SCHEMA_VERSION } from "../shared/types";
 import { canSeeSpace } from "../shared/permissions";
 import { invalidateManifest, loadIndex } from "./manifests";
 import { registryStub } from "./clients";
@@ -25,7 +26,23 @@ function spaceKey(id: string): string {
   return `spaces/${id}/space.json`;
 }
 
+/** Synthetic root space backing the filesystem-backed staches (`space: "fs"`). */
+export function fsRootSpace(env: Env): Space {
+  return {
+    schemaVersion: SPACE_SCHEMA_VERSION,
+    id: "fs",
+    name: "Filesystem",
+    kind: "team",
+    access: { public: true, members: false, emails: [], roles: [] },
+    allowPublic: true,
+    search: defaultSpaceSearch(searchEnabled(env)),
+    createdAt: "2026-12-15T00:00:00.000Z",
+    createdBy: "system",
+  };
+}
+
 export async function loadSpace(env: Env, id: string): Promise<Space | null> {
+  if (id === "fs") return fsRootSpace(env);
   if (!isValidSpaceId(id)) return null;
 
   const cached = spaceCache.get(id);

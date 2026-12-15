@@ -1,8 +1,9 @@
 import type { Env } from "./env";
-import { manifestRoot } from "../shared/manifest";
+import { manifestBase, manifestRoot } from "../shared/manifest";
 import {
   makeStashFile,
   renderMarkdownSource,
+  sha256Hex,
   withStashFile,
   writeStashManifest,
 } from "./markdown-publish";
@@ -138,7 +139,7 @@ export async function createVersion(
     if (!known) continue;
     let object: R2ObjectBody | null;
     try {
-      object = await env.STACHE_BUCKET.get(`${manifestRoot(manifest)}/files/${path}`);
+      object = await env.STACHE_BUCKET.get(`${manifestBase(manifest)}/${path}`);
     } catch {
       object = null;
     }
@@ -255,8 +256,9 @@ export async function restoreVersion(
         builtAt: new Date().toISOString(),
       });
       for (const write of rendered.files) {
-        await env.STACHE_BUCKET.put(`${manifestRoot(manifest)}/files/${write.path}`, write.bytes, {
+        await env.STACHE_BUCKET.put(`${manifestBase(manifest)}/${write.path}`, write.bytes, {
           httpMetadata: { contentType: write.contentType },
+          customMetadata: { sha256: await sha256Hex(write.bytes) },
         });
         manifest.files = withStashFile(
           manifest.files,
@@ -265,8 +267,9 @@ export async function restoreVersion(
       }
       markdownPaths.push(entry.path);
     } else {
-      await env.STACHE_BUCKET.put(`${manifestRoot(manifest)}/files/${entry.path}`, bytes, {
+      await env.STACHE_BUCKET.put(`${manifestBase(manifest)}/${entry.path}`, bytes, {
         httpMetadata: { contentType: entry.contentType },
+        customMetadata: { sha256: await sha256Hex(bytes) },
       });
       manifest.files = withStashFile(
         manifest.files,

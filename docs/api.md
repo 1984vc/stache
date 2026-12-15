@@ -65,7 +65,17 @@ Codes live ten minutes and are handed out once. The CLI does this for you.
 | `GET` | `/s/:name/` | view | Entry page in the shell |
 | `GET` | `/s/:name/*` | view | Any file in the stache |
 | `GET` | `/api/me` | none | `{ signedIn, viewer }` for standalone artifacts and clients |
-| `GET` | `/api/spaces` | session | Spaces you can see, with counts |
+| `GET` | `/api/fs/list?path=/dir` | admin | List filesystem directory entries |
+| `GET` | `/api/fs/stat?path=/x` | admin | File/directory metadata and share status |
+| `GET`, `PUT` | `/api/fs/file?path=/x` | admin | Read/stream or write a file |
+| `POST` | `/api/fs/dir` | admin | Create directory (`{path}` with parents) |
+| `POST` | `/api/fs/move` | admin | Move/rename `{from,to}` |
+| `POST` | `/api/fs/copy` | admin | Copy `{from,to,recursive}` |
+| `DELETE` | `/api/fs?path=/x&recursive=1` | admin | Delete a file or directory subtree |
+| `GET` | `/api/shares` | admin | List shared directories (staches) |
+| `POST` | `/api/shares` | admin | Create/update a share on `{path,...}` |
+| `GET`, `PATCH`, `DELETE` | `/api/shares/:slug` | admin | Read, update or unshare a stache |
+| `GET` | `/api/spaces` | session | Legacy: spaces you can see |
 | `POST` | `/api/spaces` | admin | Create a team space |
 | `PATCH` | `/api/spaces/:id` | admin | Name, access, `allowPublic`, search state |
 | `DELETE` | `/api/spaces/:id?force=1` | admin | Delete an empty team space, or all of its staches |
@@ -143,9 +153,39 @@ returns just that folder's staches (the `folders` tree is still complete). An
 invalid folder filter is a `400`, an invisible space is a `404`. Anonymous
 callers get a `401`; nothing is listed until sign-in.
 
-## Spaces
+## Filesystem API (admins)
 
-Spaces are the top-level container. Every stache belongs to exactly one.
+The admin filesystem is rooted at `/` in R2. Admins have full access to every
+path; non-admins only see shared staches (`/s/<slug>/`). Any directory can be
+shared as a stache; sharing exposes its entire subtree with one access rule,
+and sharing a directory inside another shared directory returns `409
+nested_share` (no nested staches). Storage lives under `fs/dirs/`, `fs/files/`
+and `fs/shares/<slug>.json`. See [docs/filesystem.md](filesystem.md) for the
+model and examples.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/fs/list?path=/dir` | Entries of a directory |
+| `GET` | `/api/fs/stat?path=/x` | File/directory metadata and share status |
+| `GET`, `PUT` | `/api/fs/file?path=/x` | Read/stream or write bytes |
+| `POST` | `/api/fs/dir` | Create directory `{path}` |
+| `POST` | `/api/fs/move` | `{from,to}` |
+| `POST` | `/api/fs/copy` | `{from,to,recursive}` |
+| `DELETE` | `/api/fs?path=/x&recursive=1` | Delete file or subtree |
+| `GET`, `POST` | `/api/shares` | List or create/update a share |
+| `GET`, `PATCH`, `DELETE` | `/api/shares/:slug` | Read/update/unshare a stache |
+
+Share fields: `path`, optional `slug`/`exact`, `title`, `description`, `entry`,
+`entryMode`, `kind` (`auto|app|markdown|static|file|collection`), `tags`,
+`public`, `access`, `state`, `csp`. Public staches keep the `/s/<slug>/...`
+URLs, state stays at `/api/stashes/<slug>/state`, and versions/comments resolve
+the shared directory by slug.
+
+## Spaces (legacy)
+
+Spaces are the previous top-level container model; existing space-scoped data
+and endpoints remain readable, but new work uses the admin filesystem and
+directory shares.
 
 - **Personal** (`kind: "personal"`) is provisioned for admins on sign-in and
   lazily on `GET /api/spaces` or `--space me`. It is owner-only, invisible to
