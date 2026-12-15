@@ -254,7 +254,7 @@ func (s *Store) List(rel string) ([]Entry, error) {
 	entries := make([]Entry, 0, len(items))
 	for _, item := range items {
 		name := item.Name()
-		if name == metaDirName {
+		if name == metaDirName || name == ".git" || name == ".gitignore" {
 			continue
 		}
 		if item.Type()&os.ModeSymlink != 0 {
@@ -642,7 +642,7 @@ func copyDir(from, to string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name() == metaDirName || entry.Type()&os.ModeSymlink != 0 {
+		if entry.Name() == metaDirName || entry.Name() == ".git" || entry.Name() == ".gitignore" || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		src := filepath.Join(from, entry.Name())

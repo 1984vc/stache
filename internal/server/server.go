@@ -13,6 +13,7 @@ type Server struct {
 	cfg        config.Config
 	store      *store.Store
 	stateCache *state.StoreCache
+	authFn     Authenticator
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
@@ -32,8 +33,46 @@ func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache) *Serv
 }
 
 func (s *Server) registerRoutes() {
+	// Health
 	s.shellMux.HandleFunc("GET /health", s.handleHealth)
 	s.contentMux.HandleFunc("GET /health", s.handleHealth)
+
+	// Admin filesystem API (shell host only)
+	s.shellMux.HandleFunc("GET /api/fs/list", s.handleFSList)
+	s.shellMux.HandleFunc("GET /api/fs/stat", s.handleFSStat)
+	s.shellMux.HandleFunc("GET /api/fs/file", s.handleFSFileGet)
+	s.shellMux.HandleFunc("HEAD /api/fs/file", s.handleFSFileGet)
+	s.shellMux.HandleFunc("PUT /api/fs/file", s.handleFSFilePut)
+	s.shellMux.HandleFunc("POST /api/fs/dir", s.handleFSMkdir)
+	s.shellMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
+	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
+	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
+
+	// Shares API (shell host only)
+	s.shellMux.HandleFunc("GET /api/shares", s.handleSharesList)
+	s.shellMux.HandleFunc("POST /api/shares", s.handleSharesCreate)
+	s.shellMux.HandleFunc("GET /api/shares/{slug}", s.handleShareGet)
+	s.shellMux.HandleFunc("PATCH /api/shares/{slug}", s.handleSharePatch)
+	s.shellMux.HandleFunc("DELETE /api/shares/{slug}", s.handleShareDelete)
+
+	// Per-stache state & comments API (shell host only)
+	s.shellMux.HandleFunc("GET /api/stashes/{slug}/state", s.handleStateGet)
+	s.shellMux.HandleFunc("PUT /api/stashes/{slug}/state", s.handleStatePut)
+	s.shellMux.HandleFunc("PATCH /api/stashes/{slug}/state", s.handleStatePatch)
+	s.shellMux.HandleFunc("DELETE /api/stashes/{slug}/state", s.handleStateDelete)
+	s.shellMux.HandleFunc("GET /api/stashes/{slug}/comments", s.handleCommentsList)
+	s.shellMux.HandleFunc("POST /api/stashes/{slug}/comments", s.handleCommentsCreate)
+	s.shellMux.HandleFunc("PATCH /api/stashes/{slug}/comments/{id}", s.handleCommentPatch)
+
+	// Content host routes
+	s.contentMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
+	s.contentMux.HandleFunc("/s/", s.handleServeShare)
+
+	// In single-origin mode (local dev), expose content routes on shellMux as well.
+	if !s.cfg.SeparateContentHost() {
+		s.shellMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
+		s.shellMux.HandleFunc("/s/", s.handleServeShare)
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
