@@ -10,20 +10,18 @@ permissions:
 
 concurrency:
   group: deploy-stache
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
-    # Optional: a fork without Cloudflare credentials still passes CI.
+    # Optional: a fork without INSTABOX_API_KEY still passes the build/test steps.
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      # The maintainers point this at wrangler.1984.vc.jsonc. Forks can leave
-      # it unset and deploy the generic wrangler.jsonc, or set their own file.
-      WRANGLER_CONFIG: ${{ vars.WRANGLER_CONFIG || 'wrangler.jsonc' }}
+      INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+      INSTABOX_MACHINE: ${{ vars.INSTABOX_MACHINE || 'stache' }}
+      INSTABOX_NO_UPDATE_CHECK: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -33,13 +31,28 @@ jobs:
           node-version: 22
           cache: npm
 
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      # The deploy token is an account-owned token scoped to the Worker
-      # (Workers Editor) plus Workers Routes Write on the zone, if you use a
-      # custom domain. It cannot touch other Workers or read R2.
-      - name: Deploy
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        run: npx wrangler deploy --config "$WRANGLER_CONFIG"
+      - name: Build UI assets
+        run: |
+          npm ci
+          npm run build:ui
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Build static Linux binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/stache ./cmd/stache
+
+      - name: Install Instabox CLI
+        if: env.INSTABOX_API_KEY != ''
+        run: npm install -g instabox@latest
+
+      - name: Deploy to Instabox
+        if: env.INSTABOX_API_KEY != ''
+        run: |
+          instabox push "$INSTABOX_MACHINE" /tmp/stache /data/stache/bin/stache.new
+          instabox exec "$INSTABOX_MACHINE" -- 'sudo install -m 755 /data/stache/bin/stache.new /data/stache/bin/stache && rm -f /data/stache/bin/stache.new && sudo systemctl restart stache && sleep 1 && sudo systemctl is-active stache'
