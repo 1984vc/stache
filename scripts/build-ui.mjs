@@ -1,5 +1,6 @@
 import { build } from "esbuild";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,6 +28,11 @@ await build({
   },
 });
 
+const hashOf = async (name) =>
+  createHash("sha256").update(await readFile(path.join(outDir, name))).digest("hex").slice(0, 10);
+const cssHash = await hashOf("app.css");
+const jsHash = await hashOf("app.js");
+
 const indexHTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -34,11 +40,11 @@ const indexHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>stache</title>
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/app.css?v=${cssHash}">
 </head>
 <body>
 <div id="app"></div>
-<script type="module" src="/assets/app.js"></script>
+<script type="module" src="/assets/app.js?v=${jsHash}"></script>
 </body>
 </html>
 `;
