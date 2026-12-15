@@ -24,6 +24,9 @@ type Config struct {
 	AuthBrokerClientID string
 	AuthBrokerSecret   string
 	SessionSecret      string
+	// AdminToken is an explicit static bearer token that grants admin access.
+	// Intended for local testing only; leave empty in production.
+	AdminToken string
 
 	publicURL  *url.URL
 	contentURL *url.URL
@@ -44,6 +47,7 @@ func FromEnv() (Config, error) {
 		AuthBrokerClientID: strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
 		AuthBrokerSecret:   strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
 		SessionSecret:      strings.TrimSpace(os.Getenv("SESSION_SECRET")),
+		AdminToken:         strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err

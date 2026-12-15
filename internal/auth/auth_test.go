@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/1984vc/1984-stache/internal/config"
 )
 
 func TestSessionsTokensDeviceAndOAuth21(t *testing.T) {
@@ -160,5 +162,25 @@ func TestGoogleOIDCWithFakeJWKS(t *testing.T) {
 	}
 	if _, err := v.VerifyIDToken(context.Background(), tok, "wrong-aud", "1984.vc"); err == nil {
 		t.Fatalf("expected error for wrong aud")
+	}
+}
+
+func TestStaticAdminToken(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{AdminToken: "test-admin-token"}
+	h := NewHandler(cfg, st)
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer test-admin-token")
+	p := h.AuthenticateBearer(req)
+	if p == nil || p.Via != "admin-token" || p.Email != "admin@local" {
+		t.Fatalf("expected admin token principal, got %+v", p)
+	}
+	req.Header.Set("Authorization", "Bearer wrong")
+	if p := h.AuthenticateBearer(req); p != nil {
+		t.Fatalf("wrong token should not authenticate: %+v", p)
 	}
 }

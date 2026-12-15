@@ -44,10 +44,14 @@ func main() {
 	fs.StringVar(&cfg.PublicOrigin, "public-origin", cfg.PublicOrigin, "shell public origin")
 	fs.StringVar(&cfg.ContentOrigin, "content-origin", cfg.ContentOrigin, "content public origin")
 	fs.BoolVar(&cfg.DevMode, "dev", cfg.DevMode, "enable development mode (/dev/login)")
+	fs.StringVar(&cfg.AdminToken, "admin-token", cfg.AdminToken, "static bearer token granting admin access (local testing only; env STACHE_ADMIN_TOKEN)")
 	_ = fs.Parse(args)
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	if cfg.AdminToken != "" {
+		log.Printf("WARNING: static admin bearer token enabled (testing only; unset STACHE_ADMIN_TOKEN / -admin-token in production)")
 	}
 
 	st, err := store.New(cfg.DataDir)

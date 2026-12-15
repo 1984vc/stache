@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -94,6 +95,16 @@ func (h *Handler) AuthenticateBearer(r *http.Request) *Principal {
 		return nil
 	}
 	raw := strings.TrimSpace(authz[7:])
+	if h.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(raw), []byte(h.cfg.AdminToken)) == 1 {
+		return &Principal{
+			Email: "admin@local",
+			Name:  "Local Admin",
+			Sub:   "static-admin-token",
+			Roles: []string{"admin"},
+			Scope: "full",
+			Via:   "admin-token",
+		}
+	}
 	p, err := h.store.VerifyBearerToken(r.Context(), raw)
 	if err != nil {
 		return nil
@@ -530,9 +541,9 @@ func (h *Handler) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"client_id":                cli.ClientID,
-		"client_name":              cli.ClientName,
-		"redirect_uris":            cli.RedirectURIs,
+		"client_id":                  cli.ClientID,
+		"client_name":                cli.ClientName,
+		"redirect_uris":              cli.RedirectURIs,
 		"token_endpoint_auth_method": "none",
 	})
 }

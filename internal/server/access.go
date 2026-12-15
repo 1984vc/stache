@@ -51,7 +51,13 @@ func principalToIdentity(p *auth.Principal) *Identity {
 }
 
 func (s *Server) isAdmin(id *Identity) bool {
-	if id == nil || id.Email == "" || len(s.cfg.AdminEmails) == 0 {
+	if id == nil {
+		return false
+	}
+	if id.Via == "admin-token" {
+		return true
+	}
+	if id.Email == "" || len(s.cfg.AdminEmails) == 0 {
 		return false
 	}
 	email := strings.ToLower(strings.TrimSpace(id.Email))
