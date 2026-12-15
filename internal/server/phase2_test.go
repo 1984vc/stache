@@ -87,9 +87,12 @@ func TestPhase2FailClosedAndCSRF(t *testing.T) {
 	}); rec.Code != 201 {
 		t.Fatalf("expected 201 with CSRF, got %d: %s", rec.Code, rec.Body.String())
 	}
-	// Content host cannot reach admin API -> 404
-	if rec := doReq(srv, "GET", "staches.example.com", "/api/fs/list?bucket=main&path=/", nil, map[string]string{"X-Test-User": "admin-bearer"}); rec.Code != 404 {
-		t.Fatalf("expected 404 on content host for /api/fs/list, got %d", rec.Code)
+	// Content host cannot reach shell-only admin APIs (/api/buckets, /api/shares) -> 404
+	if rec := doReq(srv, "GET", "staches.example.com", "/api/buckets", nil, map[string]string{"X-Test-User": "admin-bearer"}); rec.Code != 404 {
+		t.Fatalf("expected 404 on content host for /api/buckets, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/api/shares?bucket=main", nil, map[string]string{"X-Test-User": "admin-bearer"}); rec.Code != 404 {
+		t.Fatalf("expected 404 on content host for /api/shares, got %d", rec.Code)
 	}
 }
 
