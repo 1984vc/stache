@@ -10,6 +10,10 @@
   "observability": {
     "enabled": true
   },
+  // Daily (03:00 UTC) backup of Durable Object JSON state to R2.
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
   "routes": [
     {
       "pattern": "stache.1984.vc",

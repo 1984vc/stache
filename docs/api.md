@@ -36,6 +36,9 @@ curl -s -X POST https://stache.example.com/api/auth/device/token \
 
 Codes live ten minutes and are handed out once. The CLI does this for you.
 
+Each stache's JSON state document is copied daily (03:00 UTC) to
+`backups/state/<space>/<name>/<YYYY-MM-DD>.json` in R2 for bucket backups.
+
 ## Route table
 
 | Method | Path | Needs | Purpose |

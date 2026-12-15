@@ -54,6 +54,11 @@ The payload lives under its space so deleting a space can delete one prefix.
 The manifest catalog stays flat and name-addressed, so `/s/<name>/` remains an
 O(1) lookup and a future cross-space copy can preserve the URL.
 
+A daily Worker cron (`0 3 * * *`) copies each stache's `StashState` JSON
+document to `backups/state/<space>/<name>/<YYYY-MM-DD>.json`. The state still
+lives in the Durable Object; this is a plain R2 backup file so backing up the
+bucket covers everything.
+
 A manifest is compiled at upload time:
 
 ```json

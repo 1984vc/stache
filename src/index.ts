@@ -85,6 +85,7 @@ import type { Identity, Space } from "../shared/types";
 import { normalizeFolderPath } from "../shared/folders";
 import { EDITOR_CSS, EDITOR_HASH, EDITOR_JS } from "./generated/editor-assets";
 import { markdownSourceFile } from "./markdown-publish";
+import { runStateBackup } from "./state-backup";
 import { stateObjectName, stateStub } from "./clients";
 import { signInLabel } from "./site";
 import { renderSignInPage } from "./pages/home";
@@ -115,6 +116,11 @@ const STYLE_HEADERS = {
 };
 
 export default {
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const summary = await runStateBackup(env);
+    console.log("state backup", JSON.stringify(summary));
+  },
+
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method.toUpperCase();

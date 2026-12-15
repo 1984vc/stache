@@ -219,6 +219,22 @@ To exercise the real flow locally, add `http://localhost:8787/auth/callback` to
 your OAuth client, put the credentials in `.dev.vars`, and remove `DEV_AUTH`.
 The session cookie is not `Secure` in development, which is required on http.
 
+## Daily state backup
+
+Both `wrangler.jsonc` and `wrangler.1984.vc.jsonc` include a daily cron trigger
+(`0 3 * * *`). Each run copies every stache's `StashState` JSON document to R2:
+
+```text
+backups/state/<space>/<name>/<YYYY-MM-DD>.json
+```
+
+The file records `name`, `space`, `title`, `buildId`, `savedAt` and the full
+`{ value, version, updatedAt, updatedBy }` state document. Files and manifests
+already live in R2, so backing up the bucket (or just the `backups/state/`
+prefix) captures the Durable Object state too. No extra bindings or secrets are
+needed; change the time in `triggers.crons` if you want a different daily
+window.
+
 ## Upgrades
 
 - Deploying code is safe: Durable Objects run `CREATE TABLE IF NOT EXISTS` on

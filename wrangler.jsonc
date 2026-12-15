@@ -17,6 +17,13 @@
     "enabled": true
   },
 
+  // Daily backup of every stache's Durable Object JSON state into R2
+  // (backups/state/<space>/<name>/<YYYY-MM-DD>.json). Change the time here if
+  // you want a different daily window.
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+
   // Add custom hostnames once the zone is on this Cloudflare account. Put the
   // content host on a different origin to isolate uploaded HTML from the
   // session cookie (see docs/self-hosting.md).

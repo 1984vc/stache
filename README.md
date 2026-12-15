@@ -38,6 +38,9 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
   roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
   and a browser SDK. Bots can read and write it with a token.
+- **Daily state backup.** A 03:00 UTC cron copies each stache's JSON state
+  document into R2 under `backups/state/<space>/<name>/YYYY-MM-DD.json`, so
+  backing up the bucket also captures Durable Object state.
 - **Markdown that behaves like an app.** `.md` uploads are rendered with a doc
   template, TOC and typography. Admins can edit in a TipTap multiplayer editor
   backed by the stache's Durable Object.
@@ -416,6 +419,7 @@ Repository map:
 ```text
 src/            Worker, auth, API, MCP, pages, Durable Objects
 src/mcp/        remote MCP server, protocol and file/CSV tools
+src/state-backup.ts daily Durable Object state backup into R2
 src/agent-guide.ts public /llms.txt guide; src/cli-script.ts /cli
 shared/         markdown, permissions, manifests, spaces, glob, edit, csv, text-files
 editor/         TipTap + Yjs editor bundle

@@ -44,6 +44,7 @@ Do not edit it by hand; the npm `pre*` hooks rebuild it.
 | `src/auth/` | Google + broker auth, sessions, tokens, OAuth 2.1, view grants |
 | `src/api/` | device flow, stache CRUD, folders, uploads, state, search |
 | `src/mcp/` | remote Streamable HTTP MCP server at `/mcp`, protocol and tools |
+| `src/state-backup.ts` | daily cron copying Durable Object JSON state into R2 |
 | `src/agent-guide.ts` | public `/llms.txt` (and `/AGENTS.md`) agent guide |
 | `src/cli-script.ts` | standalone zero-dependency `/cli` helper |
 | `src/durable/` | `StashState`, `TokenStore`, `StashRegistry` |
