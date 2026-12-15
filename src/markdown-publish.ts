@@ -5,7 +5,15 @@ import {
   renderMarkdownSource,
   type RenderedMarkdown,
 } from "../shared/markdown";
-import { indexEntryFor, isStashManifest, manifestBase, manifestKey } from "../shared/manifest";
+import {
+  indexEntryFor,
+  isStashManifest,
+  manifestBase,
+  manifestIdentity,
+  manifestKey,
+  shareKey,
+} from "../shared/manifest";
+import type { StashShare } from "../shared/types";
 import { deriveEntry, deriveKind, isMarkdownPath } from "../shared/upload";
 import { invalidateManifest } from "./manifests";
 import { registryStub } from "./clients";
@@ -40,24 +48,6 @@ export function withStashFile(files: StashFile[], file: StashFile): StashFile[] 
   );
 }
 
-function manifestIdentity(manifest: StashManifest): string {
-  return JSON.stringify({
-    name: manifest.name,
-    space: manifest.space,
-    title: manifest.title,
-    description: manifest.description,
-    kind: manifest.kind,
-    folder: manifest.folder ?? "",
-    entry: manifest.entry,
-    entryMode: manifest.entryMode ?? "auto",
-    access: manifest.access,
-    state: manifest.state,
-    files: manifest.files
-      .map((file) => `${file.path}\u0000${file.sha256}\u0000${file.contentType}`)
-      .sort(),
-  });
-}
-
 export interface WriteManifestOptions {
   /**
    * When set, only commit if `latest.json` in R2 still has this buildId. The
@@ -71,11 +61,58 @@ export type WriteManifestOutcome =
   | { ok: true }
   | { ok: false; conflict: true; buildId: string | null; updatedAt: string | null };
 
+function shareFromManifest(manifest: StashManifest): StashShare {
+  return {
+    schemaVersion: 1,
+    slug: manifest.name,
+    path: manifest.rootPath ?? "",
+    title: manifest.title,
+    description: manifest.description,
+    kind:
+      manifest.kind === "collection" || manifest.kind === "file" || manifest.kind === "static" ||
+      manifest.kind === "markdown" || manifest.kind === "app"
+        ? manifest.kind
+        : "auto",
+    entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
+    tags: manifest.tags,
+    access: manifest.access,
+    state: manifest.state,
+    csp: manifest.csp,
+    ...(manifest.provenance ? { provenance: manifest.provenance } : {}),
+    createdAt: manifest.builtAt,
+    updatedAt: new Date().toISOString(),
+    builtAt: manifest.builtAt,
+  };
+}
+
 export async function writeStashManifest(
   env: Env,
   manifest: StashManifest,
   options: WriteManifestOptions = {},
 ): Promise<WriteManifestOutcome> {
+  if (manifest.rootPath !== undefined) {
+    const nextBuildId = (await sha256Hex(manifestIdentity(manifest))).slice(0, 12);
+    const nextBuiltAt = new Date().toISOString();
+    manifest.buildId = nextBuildId;
+    manifest.builtAt = nextBuiltAt;
+    const existing = await env.STACHE_BUCKET.get(shareKey(manifest.name));
+    let createdAt = nextBuiltAt;
+    if (existing) {
+      try {
+        const parsed = (await existing.json()) as Partial<StashShare>;
+        if (typeof parsed.createdAt === "string") createdAt = parsed.createdAt;
+      } catch {
+        /* ignore corrupt previous metadata */
+      }
+    }
+    const share = { ...shareFromManifest(manifest), createdAt, updatedAt: nextBuiltAt, builtAt: nextBuiltAt };
+    await env.STACHE_BUCKET.put(shareKey(manifest.name), JSON.stringify(share, null, 2) + "\n", {
+      httpMetadata: { contentType: "application/json" },
+    });
+    invalidateManifest(manifest.name);
+    return { ok: true };
+  }
   const expected = options.expectedBuildId ?? null;
   let onlyIf: { etagMatches: string } | undefined;
   if (expected) {
@@ -184,8 +221,10 @@ export async function publishMarkdownBody(
   }
 
   for (const write of rendered.files) {
+    const file = await makeStashFile(write.path, write.bytes, write.contentType);
     await env.STACHE_BUCKET.put(`${manifestBase(manifest)}/${write.path}`, write.bytes, {
       httpMetadata: { contentType: write.contentType },
+      customMetadata: { sha256: file.sha256 },
     });
   }
 

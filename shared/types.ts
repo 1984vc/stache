@@ -99,6 +99,12 @@ export interface StashManifest {
   name: string;
   /** The one space this stache belongs to. Required. */
   space: string;
+  /**
+   * Directory path (no leading slash) when this stache is a shared directory
+   * in the filesystem model. `""` is the bucket root; undefined means a legacy
+   * space-scoped stash.
+   */
+  rootPath?: string;
   title: string;
   description: string;
   kind: StashKind;
@@ -157,6 +163,30 @@ export interface StateDocument {
   version: number;
   updatedAt: string | null;
   updatedBy: string | null;
+}
+
+/**
+ * A share binding on a filesystem directory. The directory (and its whole
+ * subtree) becomes a stache at `/s/<slug>/`.
+ */
+export interface StashShare {
+  schemaVersion: 1;
+  slug: string;
+  /** Directory path without a leading slash; `""` is the bucket root. */
+  path: string;
+  title: string;
+  description: string;
+  kind: StashKind | "auto";
+  entry: string;
+  entryMode: EntryMode;
+  tags: string[];
+  access: CompiledAccess;
+  state: CompiledState;
+  csp: StashCsp;
+  provenance?: StashProvenance;
+  createdAt: string;
+  updatedAt: string;
+  builtAt?: string;
 }
 
 export interface Identity {

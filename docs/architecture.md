@@ -26,9 +26,12 @@ why.
 
 ## Design rules
 
-1. **R2 is the source of truth.** The Worker holds no content. A stache becomes
-   visible when its manifest object is written, and disappears when it is
-   deleted. There is no separate index to keep in sync.
+1. **R2 is the source of truth.** The Worker holds no content. **The admin
+   filesystem is the primary model:** R2 root `/` is a tree of directories
+   (`fs/dirs/`) and files (`fs/files/`), and a stache is a share binding
+   (`fs/shares/<slug>.json`) on a directory whose entire subtree becomes public
+   at `/s/<slug>/`. Staches do not nest. Legacy space-scoped manifests remain
+   readable for compatibility.
 2. **Upload-only.** No repository, no build step, no checkout. A client sends
    bytes to `PUT /api/stashes/:name/files/:path`.
 3. **State is a bonus, not a schema.** Every stache gets one JSON document. The
@@ -45,9 +48,12 @@ why.
 ## Storage layout
 
 ```text
-spaces/<space>/space.json                     space record (personal or team)
-spaces/<space>/stashes/<name>/files/<path>    mutable objects, one per uploaded file
-stashes/<name>/latest.json                    the manifest the Worker serves
+fs/dirs/<path>/meta.json                      directory markers (supports empty dirs)
+fs/files/<path>                               file bytes (contentType + sha256 metadata)
+fs/shares/<slug>.json                         stache share binding on a directory path
+# legacy space-scoped layout remains readable:
+spaces/<space>/stashes/<name>/files/<path>    legacy payload files
+stashes/<name>/latest.json                    legacy manifest
 ```
 
 The payload lives under its space so deleting a space can delete one prefix.

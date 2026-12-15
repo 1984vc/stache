@@ -57,16 +57,49 @@ export function indexEntryFor(manifest: StashManifest): IndexEntry {
   };
 }
 
-/** R2 prefix for everything this stache owns, scoped to its space. */
+/** Stable content hash input for a manifest (buildId is derived from it). */
+export function manifestIdentity(manifest: StashManifest): string {
+  return JSON.stringify({
+    name: manifest.name,
+    space: manifest.space,
+    title: manifest.title,
+    description: manifest.description,
+    kind: manifest.kind,
+    folder: manifest.folder ?? "",
+    entry: manifest.entry,
+    entryMode: manifest.entryMode ?? "auto",
+    access: manifest.access,
+    state: manifest.state,
+    files: manifest.files
+      .map((file) => `${file.path}\u0000${file.sha256}\u0000${file.contentType}`)
+      .sort(),
+  });
+}
+
+/** R2 key for a share binding record (slug-addressed). */
+export function shareKey(slug: string): string {
+  return `fs/shares/${slug}.json`;
+}
+
+/** R2 prefix for everything this stache owns, scoped to its space/share. */
 export function manifestRoot(manifest: StashManifest): string {
+  if (manifest.rootPath !== undefined) {
+    if (!STASH_NAME_RE.test(manifest.name)) {
+      throw new Error("manifest has an invalid name");
+    }
+    return `fs/shares/${manifest.name}`;
+  }
   if (!isValidSpaceId(manifest.space) || !STASH_NAME_RE.test(manifest.name)) {
     throw new Error("manifest has an invalid space or name");
   }
   return `spaces/${manifest.space}/stashes/${manifest.name}`;
 }
 
-/** R2 prefix that holds this manifest's files, scoped to its space. */
+/** R2 prefix that holds this manifest's files. */
 export function manifestBase(manifest: StashManifest): string {
+  if (manifest.rootPath !== undefined) {
+    return manifest.rootPath ? `fs/files/${manifest.rootPath}` : "fs/files";
+  }
   return `${manifestRoot(manifest)}/files`;
 }
 

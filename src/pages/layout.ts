@@ -156,11 +156,11 @@ export function page({
   chrome = true,
 }: PageOptions): string {
   const nav = session
-    ? `<a href="/api/stashes">api</a>
+    ? `<a href="/">files</a>
        <a href="/settings/tokens">tokens</a>
        <span class="who" title="${escapeHtml(session.email)}">${escapeHtml(session.email)}</span>
        <a href="/auth/logout">sign out</a>`
-    : `<a href="/api/stashes">api</a>
+    : `<a href="/">files</a>
        <a class="btn" href="/auth/login">Sign in</a>`;
 
   const header = chrome

@@ -24,10 +24,10 @@ const SERVER_INFO = {
 };
 
 const SERVER_INSTRUCTIONS = [
-  "stache publishes markdown docs, single-file HTML artifacts, PDFs and small stateful apps at permanent /s/<slug>/ URLs.",
-  "Every stache belongs to one space ('me' is your Personal space; team spaces are shared). Call list_spaces or list_staches first to check existing spaces and folders before publishing.",
-  "For existing staches use coding-agent-style file tools: glob_files and grep_files to find files, read_file (with offset/limit) to read, edit_file (exact oldString/newString) and write_file to change text files, and query_csv/edit_csv for CSV tables. Pass ifMatch: buildId when you need conflict detection.",
-  "Use publish_stache for one-shot creation + upload, update_stache for bulk file/metadata changes, and get_state/patch_state for interactive app state.",
+  "stache is an admin filesystem in R2 with root at '/'. Directories nest arbitrarily and files live inside them; use ls, stat, mkdir, mv, cp, rm, read_file, write_file, edit_file, glob_files, grep_files and query_csv/edit_csv with absolute paths.",
+  "Admins have full access to the whole filesystem. Any directory can be shared as a stache with share_directory; sharing exposes that directory and its entire subtree at /s/<slug>/ with one access rule. Staches cannot be nested inside a shared directory. Use update_share, unshare_directory, get_share and list_shares to manage shares.",
+  "To build an app, write HTML/JS/CSS and data files into a directory with write_file/edit_file, then share the directory with kind 'app' and entry (for example share_directory /apps/tool entry=index.html kind=app). App state uses get_state/patch_state with the share slug.",
+  "Shared-directory tools (state/comments/versions) accept the share slug returned by share_directory; legacy publish_stache/update_stache/list_spaces tools remain for old space-scoped staches.",
 ].join(" ");
 
 interface JsonRpcRequest {

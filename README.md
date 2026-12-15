@@ -20,22 +20,26 @@ client ──token──> Worker ──authz──> R2 (files + manifest)
 
 ## What you get
 
-- **One URL per artifact.** Upload a PDF, a markdown doc or a single-file HTML
-  artifact and share the link immediately. Name it when you create it; admins
-  can rename it later from the title in the shell, and the URL stays put.
-- **Packets with a folder view.** `stache push ./packet` keeps subdirectories
-  and serves a browsable file list when a stache has more than one document.
-  Markdown is published next to its source (`notes/plan.md` → `notes/plan.html`)
-  and relative `.md` links keep working.
-- **Spaces.** Every stache belongs to one space: a Personal space that only
-  its owner can read, or a team space with email/role membership. The space
-  switcher scopes the index; folders never cross spaces.
-- **Folders of staches.** `stache push deck.pdf --space 1984 --folder robots/vla`
-  files a stache in a nested tree (four levels), and `stache mv` or
-  `stache mv-folder` reorganizes it later. Folders are labels: every stache
-  keeps its URL, permissions and state wherever it moves.
-- **Private by default.** Public, members-only, email globs (`*@example.com`),
-  roles, or any combination.
+- **An admin filesystem on R2.** The bucket root is `/`; directories nest
+  arbitrarily and files live inside them. Admins get the whole tree; no
+  per-directory or per-admin ACLs. Agents use ordinary filesystem tools
+  (`ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`,
+  `edit_file`, `glob_files`, `grep_files`).
+- **Share a directory, get a stache.** Sharing any directory makes it a stache
+  at `/s/<slug>/` and exposes its entire subtree — files and nested folders —
+  to whoever the share allows. One stache level: subdirectories inside a shared
+  directory are not separate staches. Moving a shared directory keeps its
+  slug/URL.
+- **Apps and docs.** A shared directory can hold markdown docs, images, PDFs
+  or a static HTML/JS app with JSON state (`Stache.get/patch/put/subscribe`)
+  and CSP config. Markdown is published next to its source (`notes/plan.md` →
+  `notes/plan.html`) and relative `.md` links keep working.
+- **Agent-first building and sharing.** Filesystem tools plus
+  `share_directory`, `update_share`, `unshare_directory`, `list_shares` on MCP,
+  the CLI and HTTP API let an agent build files and publish a directory in a
+  couple of calls.
+- **Private by default.** Share access can be public, members-only, email globs
+  (`*@example.com`), roles, or any combination.
 - **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
   and a browser SDK. Bots can read and write it with a token.
 - **Markdown that behaves like an app.** `.md` uploads are rendered with a doc
@@ -156,13 +160,13 @@ The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
 
 ### Browser
 
-- `/` — the space switcher (All spaces, Personal, team spaces) and your
-  staches, with a **New doc** button for admins. Nested folders open with
-  `/?space=1984&folder=robots/vla`; the search box filters across every folder.
-  Anonymous visitors get a sign-in page, not a stache list.
-- `/s/<slug>/` — one stache in the shell toolbar: **Share**, **Files**, **Edit**
-  (markdown, admins), **Delete** (admins), **Open ↗**. **Files** opens the
-  folder view; `?view=files` does the same from a link.
+- `/` — the admin filesystem browser (`/?path=/team/reports`), with directory
+  crumb trails, new folder/upload controls, share/unshare controls and links to
+  each stache's `/s/<slug>/`. Non-admins see only shared staches available to
+  their account; anonymous visitors get a sign-in page.
+- `/s/<slug>/` — a shared directory's public stache: landing page/app or folder
+  view (including nested paths like `/s/<slug>/q4/notes.html`), with the shell
+  toolbar for admins (**Share**, **Files**, **Edit**, **Delete**).
 - `/settings/tokens` — personal access tokens for terminals and agents.
 - `/search?q=…&space=…` — admin-only AI Search across passages. The home filter
   still matches titles instantly; press Enter to run the index query.
@@ -177,28 +181,26 @@ token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
 ```bash
 stache login                  # device flow: approve in the browser
 stache whoami                 # account and admin status
-stache spaces                 # spaces, kinds and counts
 stache mcp                    # print the remote MCP endpoint and auth options
-stache search "vla calibration" --space 1984   # admin-only AI Search
-stache ls --space 1984        # staches in a space, with folders
-stache ls --space 1984 --folders           # the folder tree, with counts
-stache get <slug|url> [file]  # fetch to stdout
-stache push deck.pdf          # create + upload to Personal, prints the URL
-stache push deck.pdf --space 1984          # create + upload in a team space
-stache push x.pdf --space 1984 --folder robots/vla   # file it under a folder
-stache push ./packet --to q4-review-a3f9   # folders, subdirectories, nested .md
-stache files q4-review-a3f9   # files, space, folder and the current landing page
-stache entry q4-review-a3f9 --entry report.pdf  # pin the landing page
-stache entry q4-review-a3f9 --files             # pin the folder view
-stache entry q4-review-a3f9 --auto              # derive it from the file set
-stache mv q4-review-a3f9 robots/vla             # move one; the URL stays put
-stache mv-folder --space 1984 robots robotics   # rename a folder in one space
-stache push notes.md --to q4-review-a3f9
-stache push deck.pdf --name q3-deck --exact
-stache push deck.pdf --public
-stache rm q4-review-a3f9
-stache state <slug> patch '{"votes":1}'
+stache ls /                   # list the filesystem root
+stache ls /team/reports/q4    # list a directory
+stache stat /team/reports/q4/notes.md
+stache mkdir /team/reports/q4
+stache put ./packet /team/reports/q4   # upload a local file/folder
+stache cat /team/reports/q4/notes.md
+stache mv /team/reports/q4 /archive/q4
+stache cp /archive/q4 /archive/q4-copy --recursive
+stache rm /archive/q4-copy --recursive
+stache share /archive/q4 --slug q4-review --title "Q4 review" --public
+stache shares
+stache unshare /archive/q4     # files remain
+stache state q4-review patch '{"votes":1}'
+stache search "vla calibration"  # admin-only AI Search
 ```
+
+Legacy space-scoped commands (`spaces`, `push --space`, `mv-folder`, `files`,
+`entry`, `title`, `versions`, `restore`, `comments`) remain supported for old
+stashes; new work uses the filesystem and shares.
 
 A bare `/s/<slug>/` serves the landing page derived from the **file set**: a
 pinned entry, else root `index.html`, else the only file, else the only
@@ -247,15 +249,15 @@ error codes.
 
 ### Permissions
 
-Every stache belongs to one space, and its access rule is compiled into its
-manifest. A stache is readable only when both layers allow it:
+- **Admins have full access to the entire filesystem.** Every address in
+  `ADMIN_EMAILS` (and truthy role in `ADMIN_ROLES` in broker mode) can read,
+  write, move and delete anything. There are no admin-vs-admin ACLs or personal
+  space boundaries.
+- **Sharing is the only access boundary.** A shared directory's `access` rule
+  applies uniformly to its entire subtree; there are no per-subdirectory
+  permissions.
 
-- **Personal spaces** are owner-only. Another global admin cannot read them.
-- **Team spaces** are readable by their access rules; global admins read every
-  team space. `allowPublic` is a kill switch: a stache's `public: true` link
-  only works when its space also allows public links.
-
-Inside a team space, a stache compiles its own rule:
+Inside a share, the rule looks like:
 
 ```json
 {
@@ -266,9 +268,8 @@ Inside a team space, a stache compiles its own rule:
 }
 ```
 
-- **No access block** → members of the space can view (the internal-tool default).
-- **`public: true`** → anonymous visitors can view, if the space allows public
-  links. It does not imply writes.
+- **`public: true`** → anonymous visitors can read the shared subtree.
+- **`members: true`** → any signed-in user can read it.
 - **`emails`** are globs: `*` matches any run, the whole address must match,
   case-insensitive. `*@example.com` is one domain; `*@*.example.com` includes
   subdomains.
@@ -276,20 +277,9 @@ Inside a team space, a stache compiles its own rule:
   mode does. Use email rules with Google.
 - All rules are OR'd. An empty rule list means nobody.
 
-There are four separate axes:
-
-| Ability | Configured where |
-| --- | --- |
-| See a space | `space.access` in `spaces/<id>/space.json` |
-| View a stache and read its state | `access` in the manifest, plus space membership |
-| Write the stache's state | `state.write` in the manifest (`members` means space members) |
-| Create, upload to and delete staches | `ADMIN_EMAILS` / `ADMIN_ROLES`, scoped to the space |
-
-Write rules are explicit: no `state.write` block means nobody writes, not even
-on a public stache. Anonymous writes are never allowed.
-
-Staches never move between spaces. `stache push --to` inherits the stache's
-space; passing a conflicting `--space` is rejected.
+State writes are separate (`state.write` on the share; the creator gets an
+email grant by default). Anonymous writes are never allowed. Unshared paths are
+invisible to non-admins; admin API/MCP access requires an admin identity.
 
 ### State for apps and agents
 
@@ -314,8 +304,8 @@ using the visitor's cookies.
 
 ### Agents
 
-Tell a teammate's agent **"use https://stache.example.com to publish this PDF,
-start at /llms.txt"** and it has everything:
+Tell a teammate's agent **"use https://stache.example.com to build and publish
+this, start at /llms.txt"** and it has everything:
 
 ```text
 GET  /llms.txt          the guide (also /AGENTS.md, /agents.md, /agent.md, /.well-known/agent.md)
@@ -326,10 +316,14 @@ GET  /                  the same guide when the client is not a browser
 
 MCP clients such as Claude, Claude Code, OpenCode, Codex and Cursor connect
 directly to `https://stache.example.com/mcp`; OAuth 2.1 + PKCE discovery is
-automatic, and connected clients can be revoked at `/settings/tokens`. MCP tools
-cover publishing and updates plus coding-agent file tools (`glob_files`,
-`grep_files`, `read_file`, `edit_file`, `write_file`) and generic CSV tools
-(`query_csv`, `edit_csv`). See [`docs/api.md`](docs/api.md#remote-mcp-mcp).
+automatic, and connected clients can be revoked at `/settings/tokens`. Agents
+get a regular filesystem (`ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`,
+`write_file`, `edit_file`, `glob_files`, `grep_files`, `query_csv`,
+`edit_csv`) plus sharing/app tools (`share_directory`, `update_share`,
+`get_share`, `list_shares`, `unshare_directory`, state/comments/versions). A
+typical app build is `mkdir /apps/tool`, write `index.html`/JS/CSS with
+`write_file`, then `share_directory /apps/tool slug=tool kind=app
+entry=index.html public=true`. See [`docs/api.md`](docs/api.md#filesystem-api).
 
 A private stache returns `401` — not a redirect — with the access rule, the
 device-auth and MCP URLs and copy-pasteable `curl`. A bare `curl` to the origin
@@ -385,6 +379,9 @@ should use Google.
   are not ambient credentials and do not need it.
 - API tokens are stored as SHA-256 hashes, can be revoked, and expire (30 days
   by default, 90 max).
+- The admin filesystem (`/api/fs/*`, `/api/shares*`) is admin-only; non-admins
+  can only read shared stache subtrees according to each share's access rule.
+  There are no per-admin filesystem ACLs.
 - Remote MCP (`/mcp`) is Bearer-only (session cookies are rejected). OAuth 2.1 +
   PKCE + dynamic client registration live in `TokenStore`: 1-hour access tokens
   are audience-bound to `<origin>/mcp`, and 30-day refresh tokens rotate on use
@@ -415,7 +412,8 @@ Repository map:
 
 ```text
 src/            Worker, auth, API, MCP, pages, Durable Objects
-src/mcp/        remote MCP server, protocol and file/CSV tools
+src/fs.ts       R2 filesystem nodes, shares, directory operations
+src/mcp/        remote MCP server, protocol and filesystem/share tools
 src/agent-guide.ts public /llms.txt guide; src/cli-script.ts /cli
 shared/         markdown, permissions, manifests, spaces, glob, edit, csv, text-files
 editor/         TipTap + Yjs editor bundle
@@ -433,7 +431,8 @@ wrangler.1984.vc.jsonc  maintainers' production config
 - [HTTP API](docs/api.md) — every route, MCP/OAuth, state semantics, errors
 - [Architecture](docs/architecture.md) — R2 manifests, Durable Objects, the
   shell/content split, the collaborative editor, MCP
-- [Spaces and AI Search](docs/spaces.md) — space model, AI Search, planning notes
+- [Filesystem design notes](docs/filesystem.md) — nodes, shares, permissions and agent tooling
+- [Earlier spaces/AI Search notes](docs/spaces.md) — historical planning context
 - [Agent guide](https://stache.1984.vc/llms.txt) — the live version of what the
   server serves at `/llms.txt`
 

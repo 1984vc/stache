@@ -54,42 +54,54 @@ const USAGE = [
   '  login                    Approve a 30-day token in the browser (~/.config/stache/token).',
   '  logout                   Remove the stored token.',
   '  whoami                   Show the signed-in account and admin status.',
-  '  spaces                   List spaces you can see, with stache counts.',
-  '  search <query>           Admin-only AI Search across passages (--space <id>, --json).',
   '  mcp                      Print the remote MCP endpoint and auth options.',
-  '  ls [--space <id>] [--folder <path>]',
-  '                           List staches; with --folders, print the folder tree.',
-  '  get <slug|url> [file]    Fetch a stache (or file inside it) to stdout.',
-  '  push <path...>           Create a stache (or --to one) and upload files or folders.',
+  '  ls [path]                List filesystem directories/files (default /); --json.',
+  '  stat <path>              Show filesystem metadata/share status; --json.',
+  '  mkdir <path>             Create a directory and parents.',
+  '  cp <from> <to> [--recursive]',
+  '                           Copy a file or directory subtree.',
+  '  mv <from> <to>           Move/rename a file or directory subtree.',
+  '  rm <path> [--recursive]  Delete a file or directory.',
+  '  put <local> <path>       Upload a local file or folder into the filesystem.',
+  '  cat <path>               Fetch a filesystem file to stdout.',
+  '  share <dir> [flags]      Share a directory as a stache (entire subtree).',
+  '  shares                   List shared directories/staches; --json.',
+  '  unshare <dir|slug>       Remove a stache share (files remain).',
+  '  search <query>           Admin-only AI Search across passages (--json).',
+  '  spaces                   Legacy: list spaces you can see.',
+  '  get <slug|url> [file]    Fetch a stache (or filesystem path starting /) to stdout.',
+  '  push <path...>           Legacy: create a stache (or --to one) and upload.',
   '  files <slug>             List a stache\'s files, folder, space and landing page.',
   '  entry <slug> [flag]      Pin the landing page: --entry <path> | --files | --auto.',
   '  title <slug> <title...>  Rename a stache; the URL stays the same.',
-  '  mv <slug> <folder>       Move a stache into a folder; the URL stays the same.',
-  '  mv-folder --space <id> <from> <to>',
-  '                           Rename or move a whole folder within one space.',
-  '  rm <slug>                Delete a stache and all its files.',
   '  versions <slug>          List saved versions (newest first); --json for machines.',
   '  restore <slug> [version] Restore a version (default: the newest snapshot).',
   '  comments <slug>          List review notes; --all includes resolved ones.',
   '  comment <slug> <text...> Add a review note (--file <path> to scope it).',
   '  resolve <slug> <id>      Mark a review note resolved.',
-  '  state <slug> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
+  '  state <slug|dir> [op] [json] Read or update state: get | patch <json> | put <json> | reset.',
   '  token                    Print the stored bearer token.',
   '',
   'Flags:',
-  '  --space <id>             Space for a new stache, ls, search, or mv-folder ("me" = Personal).',
-  '  --json                   Machine-readable output (search, mcp, versions, comments).',
-  '  --to <slug>              Push into an existing stache.',
-  '  --name <seed>            Slug seed for a new stache (gets a short suffix by default).',
-  '  --exact                  Keep --name verbatim when valid and free.',
-  '  --title <text>           Title shown in the UI (defaults to the file or HTML title).',
-  '  --public                 Make the new stache public instead of members-only.',
+  '  --space <id>             Legacy space filter.',
+  '  --json                   Machine-readable output.',
+  '  --to <slug>              Legacy: push into an existing stache.',
+  '  --name <seed>            Legacy slug seed; --slug for share.',
+  '  --slug <slug>            URL slug for share.',
+  '  --exact                  Keep --slug/--name verbatim when valid and free.',
+  '  --title <text>           Title shown in the UI for a new stache/share.',
+  '  --description <text>     Description for a share.',
+  '  --public                 Make the stache/share public.',
+  '  --entry <path>           Landing file for a share (or entry command).',
+  '  --entry-mode <mode>      auto or pinned for a share.',
+  '  --kind <kind>            auto | app | markdown | static | file | collection.',
+  '  --access <json>          Share access rule JSON, e.g. \'{"emails":["*@example.com"]}\'.',
   '  --as <path>              Store a single upload under this relative path.',
-  '  --entry <path>           Pin this file as the landing page (entry command).',
   '  --files                  Pin the folder view as the landing page (entry command).',
   '  --auto                   Derive the landing page from the files (entry command).',
-  '  --folder <path>          Folder for a new stache, or the folder ls lists.',
-  '  --folders                Print the folder tree (ls).',
+  '  --folder <path>          Legacy folder filter.',
+  '  --folders                Legacy folder tree.',
+  '  --recursive              Recursive copy/remove.',
   '  --if-match <buildId>     Only overwrite if the stache is still this build (push).',
   '  --file <path>            File a review note points at (comment).',
   '  --all                    Include resolved notes (comments).',
@@ -217,7 +229,7 @@ function parseTtl(value) {
 }
 
 function parseArgs(argv) {
-  const flags = { public: false, exact: false, files: false, folders: false, auto: false, json: false, all: false, ttl: DEFAULT_TTL, label: 'cli' };
+  const flags = { public: false, exact: false, files: false, folders: false, auto: false, json: false, all: false, recursive: false, ttl: DEFAULT_TTL, label: 'cli' };
   const pos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -228,8 +240,9 @@ function parseArgs(argv) {
     else if (a === '--json') flags.json = true;
     else if (a === '--all') flags.all = true;
     else if (a === '--auto') flags.auto = true;
+    else if (a === '--recursive' || a === '-r') flags.recursive = true;
     else if (a === '-h' || a === '--help') pos.unshift('help');
-    else if (['--url', '--to', '--name', '--title', '--as', '--label', '--entry', '--folder', '--space', '--if-match', '--file'].includes(a)) {
+    else if (['--url', '--to', '--name', '--slug', '--title', '--description', '--as', '--label', '--entry', '--entry-mode', '--kind', '--access', '--folder', '--space', '--if-match', '--file'].includes(a)) {
       const v = argv[++i];
       if (!v) throw new Error(a + ' needs a value');
       flags[a.slice(2)] = v;
@@ -404,7 +417,38 @@ async function cmdMcp(flags) {
   return 0;
 }
 
-async function cmdLs(flags) {
+async function fsPath(value) {
+  if (!value) return '/';
+  return String(value).startsWith('/') ? String(value) : '/' + String(value).replace(/^\/+/, '');
+}
+
+async function cmdFsLs(pathArg, flags) {
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const path = fsPath(pathArg || '/');
+  const data = await apiJson(base + '/api/fs/list?path=' + encodeURIComponent(path), { token });
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  if (!data.entries || data.entries.length === 0) {
+    console.log('(empty)');
+    return 0;
+  }
+  for (const entry of data.entries) {
+    const marker = entry.type === 'dir' ? 'd' : '-';
+    const share = entry.shared ? '  -> /s/' + (entry.slug || '') + '/' : '';
+    const size = entry.type === 'file' ? String(entry.size || 0).padStart(10) : '          ';
+    const name = entry.name + (entry.type === 'dir' ? '/' : '');
+    console.log(marker + ' ' + size + ' ' + name + share);
+  }
+  return 0;
+}
+
+async function cmdLs(args, flags) {
+  if (args.length > 0 || (!flags.space && flags.folder === undefined && !flags.folders)) {
+    return cmdFsLs(args[0], flags);
+  }
   const base = baseUrl(flags.url);
   const token = await readToken();
   const params = new URLSearchParams();
@@ -434,6 +478,182 @@ async function cmdLs(flags) {
   return 0;
 }
 
+async function cmdStat(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('stat needs a path');
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/fs/stat?path=' + encodeURIComponent(fsPath(target)), { token });
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  console.log('path     ' + data.path);
+  console.log('type     ' + data.type);
+  if (data.type === 'file') {
+    console.log('size     ' + data.size);
+    console.log('type     ' + data.contentType);
+    console.log('sha256   ' + data.sha256);
+  } else if (data.share) {
+    console.log('share    ' + data.share.slug + '  ' + base + '/s/' + data.share.slug + '/');
+  } else {
+    console.log('share    (not shared)');
+  }
+  return 0;
+}
+
+async function cmdMkdir(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('mkdir needs a path');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/fs/dir', { token, body: { path: fsPath(target) } });
+  console.log('created  ' + data.path);
+  return 0;
+}
+
+async function cmdCp(args, flags) {
+  if (!args[0] || !args[1]) throw new Error('cp needs source and destination paths');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/fs/copy', {
+    token,
+    body: { from: fsPath(args[0]), to: fsPath(args[1]), recursive: flags.recursive === true },
+  });
+  console.log('copied   ' + data.from + ' -> ' + data.to + '  (' + data.copied + ' file' + (data.copied === 1 ? '' : 's') + ')');
+  return 0;
+}
+
+async function cmdFsMove(args, flags) {
+  if (!args[0] || !args[1]) throw new Error('mv needs source and destination paths');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const data = await apiJson(base + '/api/fs/move', {
+    token,
+    body: { from: fsPath(args[0]), to: fsPath(args[1]) },
+  });
+  console.log('moved    ' + data.from + ' -> ' + data.to);
+  return 0;
+}
+
+async function cmdFsRm(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('rm needs a path');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const params = new URLSearchParams({ path: fsPath(target) });
+  if (flags.recursive) params.set('recursive', '1');
+  const data = await apiJson(base + '/api/fs?' + params.toString(), { method: 'DELETE', token });
+  console.log('deleted  ' + data.path + '  (' + data.files + ' files, ' + data.dirs + ' dirs)');
+  return 0;
+}
+
+async function cmdPut(args, flags) {
+  if (!args[0] || !args[1]) throw new Error('put needs a local file/folder and a remote path');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const local = args[0];
+  const remote = fsPath(args[1]);
+  const info = await stat(local);
+  const uploads = [];
+  let baseRemote;
+  if (info.isDirectory()) {
+    await collectUploads(local, local, uploads);
+    baseRemote = remote.replace(/\/+$/, '');
+  } else if (info.isFile()) {
+    uploads.push({ file: local, uploadPath: path.basename(local) });
+    baseRemote = remote.endsWith('/') ? remote.replace(/\/+$/, '') : null;
+  } else {
+    throw new Error('put needs a regular file or folder');
+  }
+  for (const upload of uploads) {
+    const bytes = new Uint8Array(await readFile(upload.file));
+    if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error(upload.file + ' is ' + formatBytes(bytes.byteLength) + '; limit is ' + formatBytes(MAX_UPLOAD_BYTES));
+    }
+    const target = baseRemote !== null
+      ? (baseRemote === '' ? '/' : baseRemote + '/') + upload.uploadPath
+      : remote;
+    const res = await fetch(base + '/api/fs/file?path=' + encodeURIComponent(target), {
+      method: 'PUT',
+      headers: {
+        authorization: 'Bearer ' + token,
+        'content-type': contentTypeFor(upload.uploadPath),
+      },
+      body: bytes,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    console.log('uploaded ' + target + '  ' + formatBytes(bytes.byteLength));
+  }
+  return 0;
+}
+
+async function cmdShare(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('share needs a directory path');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  const body = { path: fsPath(target) };
+  const slug = flags.slug || flags.name;
+  if (slug) body.slug = slug;
+  if (flags.exact) body.exact = true;
+  if (flags.title !== undefined) body.title = flags.title;
+  if (flags.description !== undefined) body.description = flags.description;
+  if (flags.public) body.public = true;
+  if (flags.entry !== undefined) body.entry = flags.entry;
+  if (flags['entry-mode'] !== undefined) body.entryMode = flags['entry-mode'];
+  if (flags.kind !== undefined) body.kind = flags.kind;
+  if (flags.access !== undefined) {
+    try { body.access = JSON.parse(flags.access); } catch { throw new Error('--access must be valid JSON'); }
+  }
+  const data = await apiJson(base + '/api/shares', { token, body });
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  console.log((data.created ? 'shared   ' : 'updated  ') + data.share.slug + '  ' + base + '/s/' + data.share.slug + '/');
+  console.log('path     ' + data.share.path);
+  return 0;
+}
+
+async function cmdShares(flags) {
+  const base = baseUrl(flags.url);
+  const token = await readToken();
+  const data = await apiJson(base + '/api/shares', { token });
+  if (flags.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return 0;
+  }
+  const shares = data.shares || [];
+  if (shares.length === 0) {
+    console.log('(no shared directories)');
+    return 0;
+  }
+  for (const share of shares) {
+    console.log(share.slug.padEnd(28) + ' ' + share.path.padEnd(28) + ' ' +
+      (share.kind || '').padEnd(10) + ' ' + (share.accessSummary || '') + '  ' + base + share.url);
+  }
+  return 0;
+}
+
+async function cmdUnshare(args, flags) {
+  const target = args[0];
+  if (!target) throw new Error('unshare needs a directory path or slug');
+  const base = baseUrl(flags.url);
+  const token = await requireToken();
+  let slug = target;
+  if (target.startsWith('/')) {
+    const listed = await apiJson(base + '/api/shares', { token });
+    const found = (listed.shares || []).find((share) => share.path === fsPath(target));
+    if (!found) throw new Error('no shared stache at ' + target);
+    slug = found.slug;
+  }
+  const data = await apiJson(base + '/api/shares/' + encodeURIComponent(slug), { method: 'DELETE', token });
+  console.log('unshared ' + data.slug + '  (' + data.path + ' remains in the filesystem)');
+  return 0;
+}
+
 async function cmdGet(args, flags) {
   const target = args[0];
   if (!target) throw new Error('get needs a stache slug or URL');
@@ -441,7 +661,9 @@ async function cmdGet(args, flags) {
   const token = await readToken();
 
   let url;
-  if (/^https?:\/\//i.test(target)) {
+  if (target.startsWith('/')) {
+    url = baseUrl(flags.url) + '/api/fs/file?path=' + encodeURIComponent(target);
+  } else if (/^https?:\/\//i.test(target)) {
     const parsed = new URL(target);
     if (extraFile) {
       parsed.pathname = parsed.pathname.replace(/\/+$/, '') + '/' + extraFile.replace(/^\/+/, '');
@@ -581,7 +803,8 @@ async function cmdPush(inputs, flags) {
 
 async function cmdRm(args, flags) {
   const slug = args[0];
-  if (!slug) throw new Error('rm needs a stache slug');
+  if (!slug) throw new Error('rm needs a path or stache slug');
+  if (slug.startsWith('/')) return cmdFsRm(args, flags);
   const base = baseUrl(flags.url);
   const token = await requireToken();
   await apiJson(base + '/api/stashes/' + encodeURIComponent(slug), { method: 'DELETE', token });
@@ -652,8 +875,9 @@ async function cmdMv(args, flags) {
   const slug = args[0];
   const target = args[1];
   if (!slug || target === undefined) {
-    throw new Error('mv needs a stache slug and a folder (use / to move it back to the root)');
+    throw new Error('mv needs a source and destination path');
   }
+  if (slug.startsWith('/')) return cmdFsMove(args, flags);
   const folder = target === '/' ? '' : target;
   const base = baseUrl(flags.url);
   const token = await requireToken();
@@ -689,11 +913,17 @@ async function cmdMvFolder(args, flags) {
 }
 
 async function cmdState(args, flags) {
-  const slug = args[0];
-  if (!slug) throw new Error('state needs a stache slug');
+  let slug = args[0];
+  if (!slug) throw new Error('state needs a stache slug or shared directory path');
   const op = (args[1] || 'get').toLowerCase();
   const base = baseUrl(flags.url);
   const token = await readToken();
+  if (slug.startsWith('/')) {
+    const listed = await apiJson(base + '/api/shares', { token });
+    const found = (listed.shares || []).find((share) => share.path === fsPath(slug));
+    if (!found) throw new Error('no shared stache at ' + slug);
+    slug = found.slug;
+  }
   const endpoint = base + '/api/stashes/' + encodeURIComponent(slug) + '/state';
 
   if (op === 'get') {
@@ -840,7 +1070,15 @@ async function main() {
   else if (command === 'spaces') code = await cmdSpaces(flags);
   else if (command === 'search') code = await cmdSearch(args, flags);
   else if (command === 'mcp') code = await cmdMcp(flags);
-  else if (command === 'ls') code = await cmdLs(flags);
+  else if (command === 'ls') code = await cmdLs(args, flags);
+  else if (command === 'stat') code = await cmdStat(args, flags);
+  else if (command === 'mkdir') code = await cmdMkdir(args, flags);
+  else if (command === 'cp') code = await cmdCp(args, flags);
+  else if (command === 'put') code = await cmdPut(args, flags);
+  else if (command === 'cat') code = await cmdGet(args, flags);
+  else if (command === 'share') code = await cmdShare(args, flags);
+  else if (command === 'shares') code = await cmdShares(flags);
+  else if (command === 'unshare') code = await cmdUnshare(args, flags);
   else if (command === 'get') code = await cmdGet(args, flags);
   else if (command === 'push') code = await cmdPush(args, flags);
   else if (command === 'files') code = await cmdFiles(args, flags);

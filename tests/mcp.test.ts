@@ -22,13 +22,26 @@ const { TokenStore } = await import("../src/durable/tokens");
 const { default: worker } = await import("../src/index");
 
 class MemoryBucket {
-  readonly store = new Map<string, { bytes: Uint8Array; contentType: string; etag: string }>();
+  readonly store = new Map<
+    string,
+    {
+      bytes: Uint8Array;
+      contentType: string;
+      etag: string;
+      customMetadata?: Record<string, string>;
+      uploaded: Date;
+    }
+  >();
   private etagCounter = 0;
 
   async put(
     key: string,
     value: Uint8Array | string,
-    options?: { httpMetadata?: { contentType?: string }; onlyIf?: { etagMatches?: string } },
+    options?: {
+      httpMetadata?: { contentType?: string };
+      customMetadata?: Record<string, string>;
+      onlyIf?: { etagMatches?: string };
+    },
   ) {
     const expectedEtag = options?.onlyIf?.etagMatches;
     if (expectedEtag !== undefined) {
@@ -42,17 +55,35 @@ class MemoryBucket {
       bytes,
       contentType: options?.httpMetadata?.contentType ?? "application/octet-stream",
       etag,
+      customMetadata: options?.customMetadata,
+      uploaded: new Date(),
     });
     return { key, etag };
+  }
+
+  private view(found: {
+    bytes: Uint8Array;
+    contentType: string;
+    etag: string;
+    customMetadata?: Record<string, string>;
+    uploaded: Date;
+  }) {
+    return {
+      size: found.bytes.byteLength,
+      etag: found.etag,
+      uploaded: found.uploaded,
+      httpMetadata: { contentType: found.contentType },
+      customMetadata: found.customMetadata,
+    };
   }
 
   async get(key: string) {
     const found = this.store.get(key);
     if (!found) return null;
+    const meta = this.view(found);
     return {
       key,
-      size: found.bytes.byteLength,
-      etag: found.etag,
+      ...meta,
       body: found.bytes,
       async arrayBuffer() {
         return found.bytes.buffer.slice(
@@ -69,16 +100,35 @@ class MemoryBucket {
     };
   }
 
+  async head(key: string) {
+    const found = this.store.get(key);
+    if (!found) return null;
+    return { key, ...this.view(found) };
+  }
+
   async delete(key: string) {
     this.store.delete(key);
   }
 
-  async list(options: { prefix: string; delimiter?: string; cursor?: string }) {
+  async list(options: {
+    prefix: string;
+    delimiter?: string;
+    cursor?: string;
+    include?: string[];
+  }) {
     const { prefix, delimiter } = options;
     const keys = [...this.store.keys()].filter((key) => key.startsWith(prefix)).sort();
-    const objects: { key: string }[] = [];
+    const objects: {
+      key: string;
+      size: number;
+      etag: string;
+      uploaded: Date;
+      httpMetadata: { contentType: string };
+      customMetadata?: Record<string, string>;
+    }[] = [];
     const delimited = new Set<string>();
     for (const key of keys) {
+      const found = this.store.get(key)!;
       if (delimiter) {
         const rest = key.slice(prefix.length);
         const at = rest.indexOf(delimiter);
@@ -87,7 +137,7 @@ class MemoryBucket {
           continue;
         }
       }
-      objects.push({ key });
+      objects.push({ key, ...this.view(found) });
     }
     return {
       objects,
@@ -448,6 +498,14 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(names).toContain("search_staches");
     expect(names).toContain("get_state");
     expect(names).toContain("patch_state");
+    expect(names).toContain("ls");
+    expect(names).toContain("stat");
+    expect(names).toContain("mkdir");
+    expect(names).toContain("mv");
+    expect(names).toContain("cp");
+    expect(names).toContain("rm");
+    expect(names).toContain("share_directory");
+    expect(names).toContain("list_shares");
 
     const guideRes = await mcpRpc(env, aliceToken, "resources/read", { uri: "stache://guide" });
     const guide = (await guideRes.json()) as { result: { contents: { text: string }[] } };
@@ -1309,6 +1367,157 @@ describe("Remote MCP endpoint (/mcp)", () => {
     expect(bobQuery.data.error).toBe("forbidden");
 
     for (const name of ["brain-csv", "alice-csv"]) invalidateManifest(name);
+  });
+
+  it("provides an admin filesystem with directory shares, apps and no nested staches", async () => {
+    expect((await callTool(env, aliceToken, "mkdir", { path: "/team/reports/q4" })).isError).toBe(false);
+    expect(
+      (
+        await callTool(env, aliceToken, "write_file", {
+          path: "/team/reports/q4/notes.md",
+          content: "# Q4\n\nhello\n",
+        })
+      ).isError,
+    ).toBe(false);
+    expect(
+      (
+        await callTool(env, aliceToken, "write_file", {
+          path: "/team/reports/q4/q4/deck.txt",
+          content: "nested deck\n",
+        })
+      ).isError,
+    ).toBe(false);
+
+    const listed = await callTool(env, aliceToken, "ls", { path: "/team/reports/q4" });
+    expect(listed.isError).toBe(false);
+    const names = (listed.data.entries as { name: string; type: string }[]).map((entry) => `${entry.type}:${entry.name}`);
+    expect(names).toContain("file:notes.md");
+    expect(names).toContain("dir:q4");
+    expect(names).not.toContain("file:notes.html");
+
+    const read = await callTool(env, aliceToken, "read_file", { path: "/team/reports/q4/notes.md" });
+    expect(read.isError).toBe(false);
+    expect(read.data.content).toBe("# Q4\n\nhello\n");
+    const edited = await callTool(env, aliceToken, "edit_file", {
+      path: "/team/reports/q4/notes.md",
+      oldString: "hello",
+      newString: "hi",
+    });
+    expect(edited.isError).toBe(false);
+    expect(edited.data.replacements).toBe(1);
+
+    const apiList = await worker.fetch(
+      new Request("https://stache.example.com/api/fs/list?path=/team/reports", {
+        headers: { authorization: `Bearer ${aliceToken}` },
+      }),
+      env,
+      dummyCtx,
+    );
+    expect(apiList.status).toBe(200);
+    const apiBody = (await apiList.json()) as { entries: { name: string }[] };
+    expect(apiBody.entries.map((entry) => entry.name)).toContain("q4");
+    const anonFs = await worker.fetch(
+      new Request("https://stache.example.com/api/fs/list?path=/"),
+      env,
+      dummyCtx,
+    );
+    expect(anonFs.status).toBe(401);
+
+    const session = await store.createWebSession(ADMIN_A, 3600);
+    const home = await worker.fetch(
+      new Request("https://stache.example.com/?path=/team/reports/q4", {
+        headers: {
+          cookie: `__Host-stache-session=stache_sess_${session.id}`,
+          accept: "text/html",
+        },
+      }),
+      env,
+      dummyCtx,
+    );
+    expect(home.status).toBe(200);
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain("notes.md");
+    expect(homeHtml).toContain("Share this directory as a stache");
+
+    const shared = await callTool(env, aliceToken, "share_directory", {
+      path: "/team/reports/q4",
+      slug: "q4-review",
+      title: "Q4 review",
+      public: true,
+    });
+    expect(shared.isError).toBe(false);
+    expect(shared.data.created).toBe(true);
+    expect((shared.data.share as { slug: string; url: string }).url).toBe("/s/q4-review/");
+
+    const nested = await callTool(env, aliceToken, "share_directory", { path: "/team/reports/q4/q4" });
+    expect(nested.isError).toBe(true);
+    expect(nested.data.error).toBe("nested_share");
+
+    const publicPage = await worker.fetch(
+      new Request("https://stache.example.com/s/q4-review/notes.html"),
+      env,
+      dummyCtx,
+    );
+    expect(publicPage.status).toBe(200);
+    expect(await publicPage.text()).toContain("hi");
+    const nestedFile = await worker.fetch(
+      new Request("https://stache.example.com/s/q4-review/q4/deck.txt"),
+      env,
+      dummyCtx,
+    );
+    expect(nestedFile.status).toBe(200);
+    expect(await nestedFile.text()).toBe("nested deck\n");
+
+    // State works through the share slug.
+    expect((await callTool(env, aliceToken, "patch_state", { name: "q4-review", value: { votes: 1 } })).isError).toBe(false);
+    const gotState = await callTool(env, aliceToken, "get_state", { name: "q4-review" });
+    expect(gotState.isError).toBe(false);
+    expect(gotState.data.value).toEqual({ votes: 1 });
+
+    // Move follows the shared directory while the slug stays stable.
+    const moved = await callTool(env, aliceToken, "mv", {
+      from: "/team/reports/q4",
+      to: "/archive/q4",
+    });
+    expect(moved.isError).toBe(false);
+    const movedShare = await callTool(env, aliceToken, "get_share", { path: "/archive/q4" });
+    expect(movedShare.isError).toBe(false);
+    expect((movedShare.data.share as { slug: string }).slug).toBe("q4-review");
+    const afterMove = await worker.fetch(
+      new Request("https://stache.example.com/s/q4-review/q4/deck.txt"),
+      env,
+      dummyCtx,
+    );
+    expect(afterMove.status).toBe(200);
+
+    // Directory copy/remove semantics; removing a shared directory drops its stache.
+    const copied = await callTool(env, aliceToken, "cp", {
+      from: "/archive/q4",
+      to: "/archive/copy",
+      recursive: true,
+    });
+    expect(copied.isError).toBe(false);
+    const rmFailed = await callTool(env, aliceToken, "rm", { path: "/archive/q4" });
+    expect(rmFailed.isError).toBe(true);
+    expect(rmFailed.data.error).toBe("not_empty");
+    const removed = await callTool(env, aliceToken, "rm", {
+      path: "/archive/q4",
+      recursive: true,
+    });
+    expect(removed.isError).toBe(false);
+    expect((removed.data.shares as string[]).includes("q4-review")).toBe(true);
+    const gone = await worker.fetch(
+      new Request("https://stache.example.com/s/q4-review/"),
+      env,
+      dummyCtx,
+    );
+    expect(gone.status).toBe(404);
+
+    const shares = await callTool(env, aliceToken, "list_shares");
+    expect(shares.isError).toBe(false);
+    expect(shares.data.shares).toEqual([]);
+    invalidateManifest("q4-review");
+    invalidateSpace("fs");
   });
 
   it("rejects stale read-modify-write writes against the fresh manifest", async () => {
