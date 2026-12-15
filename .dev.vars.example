@@ -1,23 +1,31 @@
-# Copy to .dev.vars. `npm run dev` then uses local R2, local Durable Objects,
-# and a development-only sign-in at /dev/login.
-ENVIRONMENT=development
-DEV_AUTH=1
-# PUBLIC_ORIGIN=http://localhost:8787
-STACHE_BUCKET_NAME=stache
+# Copy to .env (gitignored) or export these variables for local development.
+# The Go server: npm run build:ui && go run ./cmd/stache serve
 
-# Admins may create, upload and delete staches. `*@example.com` matches the
-# default dev identity; `isAdmin` also works through the dev user's role.
+STACHE_LISTEN=127.0.0.1:8080
+STACHE_DATA_DIR=./data
+PUBLIC_ORIGIN=http://127.0.0.1:8080
+
+# Instance admins can create buckets and manage bucket metadata.
 ADMIN_EMAILS=*@example.com
-ADMIN_ROLES=isAdmin
 
-# Local sign-in never calls Google while DEV_AUTH=1. To exercise the real
-# Google flow against localhost, add http://localhost:8787/auth/callback to
-# your OAuth client and set these, then remove DEV_AUTH.
+# Local development sign-in at /dev/login?email=you@example.com&next=/
+DEV_MODE=1
+
+# Optional: split origins locally with -content-listen 127.0.0.1:8081
+# STACHE_CONTENT_LISTEN=127.0.0.1:8081
+# CONTENT_ORIGIN=http://127.0.0.1:8081
+
+# Optional: local API testing without creating a token (never in production)
+# STACHE_ADMIN_TOKEN=dev-token
+
+# Optional: Google or broker OIDC login instead of DEV_MODE
 # GOOGLE_CLIENT_ID=
 # GOOGLE_CLIENT_SECRET=
-# GOOGLE_HD=example.com
-# SIGNIN_EMAILS=*@example.com
+# GOOGLE_HOSTED_DOMAIN=example.com
+# AUTH_BROKER_URL=
+# AUTH_BROKER_ISSUER=
+# AUTH_BROKER_CLIENT_ID=
+# AUTH_BROKER_SECRET=
 
-# The CLI talks to the Worker, so it needs no Cloudflare credentials.
-# STACHE_URL=http://localhost:8787
-# STACHE_TOKEN=
+# Set to 0 to disable per-bucket git history
+STACHE_GIT_HISTORY=1

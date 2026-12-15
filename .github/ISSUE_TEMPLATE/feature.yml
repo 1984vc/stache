@@ -28,13 +28,14 @@ body:
     attributes:
       label: Area
       options:
-        - Uploads and serving
-        - Permissions and sharing
-        - State API and SDK
-        - Markdown editor
-        - Auth and tokens
-        - Agent/CLI experience
-        - Deployment and docs
+        - Workspace UI and viewers
+        - Filesystem, buckets, and shares
+        - SQLite and Lua
+        - State, comments, and collaboration
+        - Markdown and code editor
+        - Auth, tokens, and OAuth
+        - MCP and agent experience
+        - Deployment, CI, and docs
         - Something else
 
   - type: checkboxes
@@ -42,5 +43,6 @@ body:
     attributes:
       label: Fit with the project
       options:
-        - label: This keeps R2 as the source of truth (no second index to sync)
-        - label: This does not require a new always-on service or database
+        - label: This keeps plain files on disk as the source of truth (no second index to sync)
+        - label: This does not require a new always-on service or external database
+        - label: This fails closed for permissions and scopes

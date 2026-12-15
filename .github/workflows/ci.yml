@@ -34,8 +34,10 @@ jobs:
           npm ci
           npm run build:ui
 
-      - name: Run Go tests
-        run: go test -race ./...
+      - name: Run Go vet and tests
+        run: |
+          go vet ./...
+          go test -race ./...
 
       - name: Build static Linux binary
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/stache ./cmd/stache

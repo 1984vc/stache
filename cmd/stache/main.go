@@ -20,6 +20,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/server"
 	"github.com/1984vc/1984-stache/internal/state"
+	"github.com/1984vc/1984-stache/internal/version"
 )
 
 func main() {
@@ -29,6 +30,10 @@ func main() {
 	}
 
 	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-version") {
+		fmt.Println(version.Version)
+		return
+	}
 	if len(args) > 0 && args[0] == "token" {
 		runTokenCmd(cfg, args[1:])
 		return

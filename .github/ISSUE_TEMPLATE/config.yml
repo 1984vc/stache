@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/1984vc/1984-stache/security/advisories/new
+    url: https://github.com/1984vc/stache/security/advisories/new
     about: Report a security problem privately. Do not open a public issue.
   - name: Self-hosting help
-    url: https://github.com/1984vc/1984-stache/blob/main/docs/self-hosting.md
-    about: Google OAuth, domains, content origin, Access and deploy troubleshooting.
+    url: https://github.com/1984vc/stache/blob/main/docs/self-hosting.md
+    about: Google OAuth, domains, content origin, systemd/Docker, and deploy troubleshooting.

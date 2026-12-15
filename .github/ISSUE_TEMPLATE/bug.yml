@@ -13,7 +13,7 @@ body:
     attributes:
       label: What happened?
       description: The actual behavior, including the URL or route if it is safe to share.
-      placeholder: Pressing Edit on a markdown stache opens a blank editor and says Reconnecting.
+      placeholder: Opening a shared Markdown file shows a blank page or Reconnecting in the editor.
     validations:
       required: true
 
@@ -29,9 +29,9 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Deploy with AUTH_MODE=google
-        2. Upload a .md file
-        3. Open the stache and press Edit
+        1. Build and run `stache serve` with DEV_MODE=1
+        2. Create a bucket and share a folder
+        3. Open /s/team/... and press Edit
     validations:
       required: true
 
@@ -39,7 +39,7 @@ body:
     id: version
     attributes:
       label: Commit or version
-      placeholder: 0063af1
+      placeholder: `stache version` output or commit SHA
 
   - type: dropdown
     id: auth
@@ -49,13 +49,14 @@ body:
         - Google OAuth
         - Broker mode
         - Dev login only
-        - Not signed in / public stache
+        - Bearer token / MCP
+        - Not signed in / public share
 
   - type: textarea
     id: context
     attributes:
       label: Logs or console output
-      description: Browser console, Worker logs, or the response body. Remove tokens and personal data.
+      description: Server logs (`journalctl -u stache`), browser console, or response body. Remove tokens and personal data.
       render: shell
 
   - type: checkboxes

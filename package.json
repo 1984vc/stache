@@ -3,25 +3,28 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Self-hosted artifact server: markdown, HTML, PDFs and small stateful apps on Cloudflare Workers and R2.",
+  "description": "Self-hosted artifact and agent workspace: markdown, HTML + SQLite apps, buckets, shares, and MCP in one CGO-free Go binary.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/1984vc/1984-stache.git"
+    "url": "git+https://github.com/1984vc/stache.git"
   },
-  "homepage": "https://github.com/1984vc/1984-stache#readme",
+  "homepage": "https://github.com/1984vc/stache#readme",
   "bugs": {
-    "url": "https://github.com/1984vc/1984-stache/issues"
+    "url": "https://github.com/1984vc/stache/issues"
   },
   "keywords": [
-    "cloudflare-workers",
-    "r2",
-    "durable-objects",
-    "artifacts",
+    "stache",
+    "go",
+    "sqlite",
     "markdown",
+    "mcp",
     "oauth",
-    "google",
-    "collaborative-editor"
+    "collaborative-editor",
+    "self-hosted",
+    "artifacts",
+    "dropbox",
+    "obsidian"
   ],
   "scripts": {
     "dev": "wrangler dev",

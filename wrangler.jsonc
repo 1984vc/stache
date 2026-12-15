@@ -35,9 +35,10 @@
     }
   ],
 
+  // Legacy Cloudflare Worker configuration (not used by the Go binary).
   // AI Search is optional and off until `SEARCH_ENABLED` is "1". Before you
-  // enable it, register a Cloudflare service API token for R2-backed instances
-  // (see docs/spaces.md). Then uncomment these bindings:
+  // enable it, register a Cloudflare service API token for R2-backed instances.
+  // Then uncomment these bindings:
   //
   // "ai_search_namespaces": [
   //   { "binding": "SEARCH", "namespace": "default" }

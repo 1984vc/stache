@@ -39,7 +39,7 @@ appropriate. Repeated or serious violations may result in a temporary or
 permanent ban.
 
 To report a problem, contact the maintainers privately through the repository's
-[security advisory form](https://github.com/1984vc/1984-stache/security/advisories/new)
+[security advisory form](https://github.com/1984vc/stache/security/advisories/new)
 with "conduct" in the title, or email a maintainer directly if you know one.
 Reports are handled confidentially.
 

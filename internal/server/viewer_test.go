@@ -271,6 +271,35 @@ func TestShareReadOnlyAndWritePermissionsIncludingSQLite(t *testing.T) {
 	}
 }
 
+func TestPublicShareOpenRedirectsAnonymousToContentOrigin(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity { return nil })
+	admin := map[string]string{"X-Test-User": "admin"}
+	srv.SetAuthenticator(func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/index.html", []byte("<!doctype html><h1>Public</h1>"), admin); rec.Code != 200 {
+		t.Fatalf("seed public file: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/pub","access":{"public":true}}`), admin); rec.Code != 201 {
+		t.Fatalf("share public: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := doReq(srv, "GET", "stache.example.com", "/api/open?next=/s/main/pub/", nil, nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("open public: %d %s", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "https://staches.example.com/s/main/pub/" {
+		t.Fatalf("anonymous public open should go to content origin, got %q", loc)
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/pub/", nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Public") {
+		t.Fatalf("anonymous public content: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	srv := newTestServer(t, func(r *http.Request) *Identity { return nil })
 

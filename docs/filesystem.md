@@ -1,75 +1,257 @@
-# Filesystem and staches
+# Filesystem, buckets, and shares
 
-stache is an admin filesystem stored in R2, with sharing layered on top.
+stache is a plain filesystem on disk with sharing and agent APIs layered on top. Everything is scoped to a **bucket** — an independent root directory with its own admins, shares, git history, and metadata.
 
 ## Model
 
-- **Root `/` is the bucket.** Directories nest to any depth; files live inside
-  them. Every admin has full read/write/delete access to the whole tree. There
-  are no per-admin ACLs or personal directories.
-- **A stache is a shared directory.** Sharing any directory attaches a `share`
-  binding (slug, title, entry, kind, access, state, CSP). The directory's
-  **entire subtree** — files and nested directories — becomes available at
-  `/s/<slug>/` to whoever the share grants access to.
-- **One stache level, no nested staches.** A descendant of a shared directory
-  cannot be shared separately; nested directories are ordinary folders inside
-  that stache. A directory whose ancestor/descendant is already shared cannot
-  be shared (409 `nested_share`).
-- **Access is uniform inside a share.** The share's access rule applies to all
-  descendants; there are no per-subdirectory permissions. State writes are a
-  separate grant (`state.write`).
-- **Moving a shared directory** updates the share's stored path; its slug and
-  public URL stay the same. Unsharing removes the public view but leaves the
-  files in the filesystem.
+- **Buckets are independent roots.** A bucket lives at `<DATA_DIR>/<slug>/` and is only recognized when `<slug>/.stache/bucket.json` is present and valid. Bucket admins (email globs and/or roles) have full read/write/delete access inside their bucket.
+- **Paths are bucket-relative.** API paths look like `/crm/vc/vc.sqlite` and are prefixed with `?bucket=team` on HTTP or `"bucket": "team"` in JSON/MCP. `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected.
+- **A share is a directory binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`. The share covers that directory and its entire subtree at `/s/team/crm/...`. Shares cannot overlap or nest (`409 nested_share`).
+- **Access is uniform inside a share.** Share rules apply to every descendant. Non-admins with `write: true` can create/edit/delete inside the share (except the shared root itself) and run SQLite writes; read-only shares allow reads and SQLite queries only.
+- **Slugs are API keys, not URLs.** Each share has a slug for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/`.
 
-## R2 layout
+## Layout
 
 ```text
-fs/dirs/<path>/meta.json    directory markers (supports empty dirs)
-fs/files/<path>             file bytes (httpMetadata contentType, customMetadata sha256/generated)
-fs/shares/<slug>.json       share bindings on directories
+<DATA_DIR>/
+  .stache/app.db                       global auth DB (sessions, tokens, OAuth)
+  team/
+    .git/                              auto-committed history
+    .gitignore                         ignores runtime SQLite/temp files
+    .stache/bucket.json                bucket metadata/admins
+    crm/
+      index.html                       hosted app (entry at /s/team/crm/)
+      vc.sqlite                        SQLite database file
+      .stache/
+        share.json                     share rules for /crm
+        state.db                       state, audit, comments, Yjs collab
 ```
 
-Markdown sources also have a rendered sibling `.html` file (marked generated
-and hidden from `ls`/`glob`). Legacy space-scoped stashes (`stashes/<name>/latest.json`)
-remain readable for old data but new work uses the filesystem.
+Runtime SQLite databases (`.stache/app.db`, `.stache/state.db`) are gitignored. Share metadata and `bucket.json` are tracked by the bucket's git repository.
 
-## API (admin-only except public stache reads)
+### Bucket metadata
+
+`<bucket>/.stache/bucket.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "slug": "team",
+  "title": "Team",
+  "description": "Shared team workspace",
+  "admins": { "emails": ["*@1984.vc"], "roles": [] },
+  "createdAt": "2026-12-15T16:00:00Z",
+  "updatedAt": "2026-12-15T16:00:00Z"
+}
+```
+
+Manage buckets with the CLI (`stache bucket create|list`) or `GET|POST /api/buckets`, `GET|PATCH /api/buckets/{bucket}`. Creating a bucket requires instance admin (`ADMIN_EMAILS`). Updating a bucket's metadata/admin list requires bucket admin or instance admin.
+
+### Share metadata
+
+`<shared-dir>/.stache/share.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "slug": "team-crm",
+  "title": "CRM",
+  "description": "",
+  "kind": "auto",
+  "entry": "",
+  "entryMode": "auto",
+  "tags": [],
+  "access": {
+    "public": false,
+    "members": false,
+    "emails": ["*@1984.vc"],
+    "roles": [],
+    "write": false
+  },
+  "state": {
+    "enabled": true,
+    "maxBytes": 262144,
+    "write": {
+      "public": false,
+      "members": false,
+      "emails": ["creator@1984.vc"],
+      "roles": []
+    }
+  },
+  "csp": {
+    "mode": "artifact",
+    "scriptHashes": [],
+    "connect": [],
+    "images": []
+  },
+  "createdAt": "...",
+  "updatedAt": "..."
+}
+```
+
+Access fields:
+
+| Field | Meaning |
+| --- | --- |
+| `public: true` | Anyone (including anonymous) can read. |
+| `members: true` | Any authenticated user can read. |
+| `emails` | Case-insensitive email globs (`*@1984.vc`, `alice@example.com`). |
+| `roles` | Role names from broker-mode claims. |
+| `write: true` | Readers may also mutate files/SQLite/collab inside the share. |
+
+If `public` and `members` are false and both `emails` and `roles` are empty, nobody can access the share (bucket admins still can).
+
+`state.enabled` defaults to `true`; `state.write` is a separate access rule for `PUT`/`PATCH`/`DELETE /api/stashes/{slug}/state` (creator email by default). `csp.mode` is `artifact` (default), `relaxed`, `strict`, or `off`; `connect` and `images` extend the CSP sources.
+
+### Metadata visibility
+
+`.stache/` is hidden from public serving, non-admin listings, search, and normal reads. Bucket admins can list/stat/read `.stache` metadata files through `GET /api/fs/list|stat|file` and MCP `ls`/`stat`/`read_file`, but writes through FS APIs cannot target `.stache` (use the shares API to change sharing). Content-origin view identities never see `.stache`.
+
+## Filesystem API
+
+All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON bodies). Bucket admins can access everything in the bucket; non-admins are limited to shared paths matching their access rules, and read-only token scopes cannot mutate.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/fs/list?path=/dir` | List entries of a directory |
-| `GET` | `/api/fs/stat?path=/x` | File/directory metadata and share status |
-| `GET`/`PUT` | `/api/fs/file?path=/x` | Read/stream or write a file |
-| `POST` | `/api/fs/dir` | Create directory `{path}` with parents |
-| `POST` | `/api/fs/move` | Move/rename `{from,to}` |
-| `POST` | `/api/fs/copy` | Copy `{from,to,recursive}` |
-| `DELETE` | `/api/fs?path=/x&recursive=1` | Delete file or directory subtree |
-| `GET` | `/api/shares` | List shares |
-| `POST` | `/api/shares` | Create/update a share on `{path,...}` |
-| `GET`/`PATCH`/`DELETE` | `/api/shares/:slug` | Read/update/unshare a stache |
+| `GET` | `/api/access?bucket=team&path=/crm` | `{ bucket, title, path, isAdmin, canRead, canWrite, share }` |
+| `GET` | `/api/fs/list?bucket=team&path=/dir` | List directory entries (`.stache` hidden unless bucket admin) |
+| `GET` | `/api/fs/stat?bucket=team&path=/file` | Name, type, size, contentType, sha256, updatedAt, share |
+| `GET`/`HEAD` | `/api/fs/file?bucket=team&path=/file` | Stream file bytes (Range supported, ETag = sha256) |
+| `PUT` | `/api/fs/file?bucket=team&path=/file` | Write up to 50 MiB with optional CAS headers |
+| `POST` | `/api/fs/dir` | Create directory `{ "bucket": "team", "path": "/dir" }` |
+| `POST` | `/api/fs/move` | Move file/dir; same or cross-bucket (admin on both) |
+| `POST` | `/api/fs/copy` | Copy file/dir; `recursive: true` for directories; same or cross-bucket |
+| `DELETE` | `/api/fs?bucket=team&path=/x&recursive=1` | Delete file or directory subtree |
+| `POST` | `/api/fs/lua` | Run sandboxed Lua script transactionally |
+| `POST` | `/api/fs/sqlite/query` | Read-only SQL query |
+| `POST` | `/api/fs/sqlite/exec` | Transactional SQL writes with CAS/create |
 
-Public stache serving remains `/s/<slug>/...`; state remains
-`/api/stashes/<slug>/state`; versions/comments resolve the shared directory via
-its slug.
+`PUT /api/fs/file` accepts:
 
-## Agent tools (MCP and CLI)
+- `If-Match: "<sha256>"` (quotes/weak prefix optional) — fail with `409 conflict` and `{expected, actual}` if the current file differs. Use `If-Match: ""` to require non-existence.
+- `If-None-Match: *` — create only; fails `409` if the file already exists.
 
-- Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`,
-  `write_file`, `edit_file`, `glob_files`, `grep_files`, `query_csv`,
-  `edit_csv` — absolute paths from `/`.
-- Shares/apps: `share_directory`, `update_share`, `get_share`, `list_shares`,
-  `unshare_directory`; state/comments/versions tools accept a share slug or
-  shared directory path.
-- CLI mirrors the same operations: `stache ls|stat|mkdir|mv|cp|rm|put|cat`,
-  `stache share|shares|unshare`, `stache state`.
+`POST /api/fs/move` and `/api/fs/copy` accept either `{"bucket":"team","from":"/a","to":"/b"}` or cross-bucket `{"from_bucket":"team","from":"/a","to_bucket":"mdp","to":"/b"}`. Cross-bucket operations require bucket-admin rights on both buckets. Missing destination parent directories are created automatically. Moving a directory inside a bucket carries its `.stache` share binding/state; copying skips `.stache` metadata.
 
-## Example: build and publish an app
+`POST /api/fs/lua` body: `{"bucket":"team","code":"...","dry_run":false,"timeout_ms":5000}`. Script globals: `fs`, `sqlite`, `json`, `csv`; no dynamic code loading or OS access. Default timeout 5s, max 15s.
+
+## SQLite files in a bucket
+
+SQLite databases are ordinary files (for example `/crm/contacts.sqlite`). They can be queried and updated in place through HTTP, MCP, and Lua:
 
 ```bash
-stache mkdir /apps/tool
-stache put ./tool/index.html /apps/tool/index.html
-stache put ./tool/app.js /apps/tool/app.js
-stache share /apps/tool --slug tool --title "Tool" --kind app --entry index.html --public
-# → https://stache.example.com/s/tool/
+# Create and seed
+curl -s -X POST https://stache.example.com/api/fs/sqlite/exec \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "bucket": "team",
+    "path": "/crm/contacts.sqlite",
+    "create": true,
+    "sql": "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT); INSERT INTO contacts (name, email) VALUES (?, ?)",
+    "params": ["Ada", "ada@example.com"]
+  }'
+
+# Read-only query
+curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"bucket":"team","path":"/crm/contacts.sqlite","sql":"SELECT * FROM contacts ORDER BY id","max_rows":500}'
 ```
+
+- Queries are read-only, have a 10s timeout, default 500 rows (max 5000), and return `{columns, rows, rowCount, truncated, sha256, path}`.
+- Execs run all statements in an automatic `BEGIN IMMEDIATE` transaction (15s timeout); do **not** include `BEGIN`, `COMMIT`, `ROLLBACK`, or `SAVEPOINT`. They return `{sha256, size, rowsAffected, lastInsertRowid, path}`.
+- Pass `expected_sha256` on exec for optimistic concurrency; mismatch returns `409` with expected/actual hashes. `expected_sha256: ""` requires the file to not exist.
+- The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction control inside user SQL. Only safe introspection pragmas and harmless settings are allowed.
+- In Lua (`run_lua`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes.
+
+## Viewer URLs
+
+`GET /s/<bucket>/<path>` serves shared content (or bucket-admin previews of unshared content):
+
+- Markdown (`.md`/`.markdown`) is rendered on the fly with GFM tables/tasks/strikethrough and displayed in a responsive light/dark template. `?raw=1` returns raw bytes.
+- Directories redirect to a trailing slash, then render the first present entry of `index.html`, `index.md`, `index.markdown`, `README.md`; otherwise show a directory listing. `?view=files` forces the listing.
+- Extensionless paths inside a share try `<path>.html` then `<path>.md`.
+- Shares with `kind: "app"` fall back to `index.html` for unknown paths (SPA-style).
+- Shared roots can provide a custom `404.html`.
+- HTML and SVG are served with the share's CSP; `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` are set. Range requests work for files.
+
+Viewing a shared HTML app in the shell frames the content origin (when configured) through `/api/open?next=...`; hosted apps can call same-origin `/api/access`, `/api/fs/file`, `/api/fs/list`, `/api/fs/sqlite/query`, and `/api/fs/sqlite/exec` on the content origin. Mutations from a hosted app need `X-Stache-CSRF: 1` and a same-origin `Origin`; the view grant is scoped to the share path and bucket.
+
+## Sharing examples
+
+```bash
+# Share /crm in bucket team (restricted to *@1984.vc, read-only)
+curl -s -X POST https://stache.example.com/api/shares \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "bucket": "team",
+    "path": "/crm",
+    "title": "Team CRM",
+    "access": {"public": false, "members": false, "emails": ["*@1984.vc"], "roles": [], "write": false}
+  }'
+# → share.url = "/s/team/crm/"
+
+# Upgrade to read & write
+curl -s -X POST https://stache.example.com/api/shares \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "bucket": "team",
+    "path": "/crm",
+    "access": {"public": false, "members": false, "emails": ["*@1984.vc"], "roles": [], "write": true}
+  }'
+
+# Public share on the root of a bucket
+curl -s -X POST https://stache.example.com/api/shares \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"bucket":"team","path":"/","access":{"public":true}}'
+
+# Unshare (files remain untouched)
+curl -s -X DELETE https://stache.example.com/api/shares/team-crm \
+  -H "Authorization: Bearer $STACHE_TOKEN"
+```
+
+`POST /api/shares` creates a share or updates the existing share on that path. `PATCH /api/shares/{slug}` updates metadata/access; the slug cannot be changed. `DELETE /api/shares/{slug}` removes the share metadata only.
+
+## Search and history
+
+```bash
+# Content search (literal by default; regex=1 for regex; case=1 for case-sensitive)
+curl -s 'https://stache.example.com/api/search?bucket=team&q=roadmap&path=/crm&include=*.md&limit=50' \
+  -H "Authorization: Bearer $STACHE_TOKEN"
+
+# Git history for a bucket (auto-commits every 60s when git is available)
+curl -s 'https://stache.example.com/api/history?bucket=team&limit=30&path=/crm' \
+  -H "Authorization: Bearer $STACHE_TOKEN"
+
+# Snapshot now
+curl -s -X POST https://stache.example.com/api/history/commit \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"bucket":"team","message":"checkpoint"}'
+
+# Show or restore a historical file
+curl -s 'https://stache.example.com/api/history/show?bucket=team&sha=<sha>&path=/crm/README.md' \
+  -H "Authorization: Bearer $STACHE_TOKEN"
+curl -s -X POST https://stache.example.com/api/history/restore \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"bucket":"team","sha":"<sha>","path":"/crm/README.md"}'
+```
+
+History endpoints require bucket admin. Search requires read access to the base path (bucket admin or share reader). Search always excludes `.stache`, `.git`, `.env`, `.dev.vars`, `.npmrc`, and `.gitignore`, even when `include` attempts to match them. Set `STACHE_GIT_HISTORY=0` to disable bucket git repositories.
+
+## Agent tools
+
+MCP and the embedded `/cli` helper use the same operations:
+
+- Buckets/guides: `list_buckets`, `create_bucket`, `update_bucket`, `get_guide`
+- Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`
+- SQLite/Lua: `sqlite_query`, `sqlite_exec`, `run_lua`
+- Shares: `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
+- State/comments: `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
+
+See [`docs/api.md`](api.md) for request/response details and [`docs/buckets.md`](buckets.md) for the permission model.

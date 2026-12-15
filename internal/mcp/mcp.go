@@ -21,6 +21,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
+	"github.com/1984vc/1984-stache/internal/version"
 )
 
 type Actor struct {
@@ -118,7 +119,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"tools":     map[string]any{},
 					"resources": map[string]any{},
 				},
-				"serverInfo":   map[string]any{"name": "stache", "version": "0.3.0"},
+				"serverInfo":   map[string]any{"name": "stache", "version": version.Version},
 				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and Lua tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec, run_lua, share_directory/update_share/unshare_directory, and state/comments tools. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins). When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
 			},
 		})

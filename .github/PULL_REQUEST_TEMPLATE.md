@@ -8,10 +8,11 @@
 
 ## Checks
 
-- [ ] `npm run typecheck`
-- [ ] `npm test`
-- [ ] Docs updated if routes, config or permissions changed
-- [ ] No credentials, account IDs or `.dev.vars` content
+- [ ] `go vet ./...`
+- [ ] `go test ./...` (or `go test -race ./...`)
+- [ ] `npm run build:ui` if UI/editor assets changed
+- [ ] Docs, `/llms.txt`, and MCP tool descriptions updated if routes, config or permissions changed
+- [ ] No credentials, account IDs, `.env`, or `.dev.vars` content
 
 ## Notes for review
 

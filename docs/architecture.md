@@ -1,375 +1,254 @@
 # Architecture
 
-stache is deliberately small: one Worker, one R2 bucket, three Durable Object
-classes, no external database. This document explains where each part lives and
-why.
+stache is a single CGO-free Go binary backed by plain files on disk. It embeds the browser UI and editor bundle, uses pure-Go SQLite (`modernc.org/sqlite`) for state/auth metadata, and shells out only for optional `git` history and `ripgrep` search acceleration.
+
+There is no external database, queue, object store, or build service.
 
 ```text
-                        ┌──────────────────────────────┐
-   browser/CLI/MCP ────▶│  Worker (stache.example.com)  │
-                        │  auth · authz · upload API    │
-                        └───────┬──────────────┬───────┘
-                                │              │
-                    ┌───────────▼───┐   ┌──────▼─────────┐
-                    │  R2 bucket    │   │ Durable Objects│
-                    │ files +       │   │ state, tokens, │
-                    │ latest.json   │   │ registry, Yjs  │
-                    └───────────────┘   └────────────────┘
-                                │
-                        ┌───────▼──────────────────────┐
-                        │  content origin (optional)   │
-                        │  staches.example.com         │
-                        │  untrusted-ish HTML in a     │
-                        │  framed shell                │
-                        └──────────────────────────────┘
+                       ┌─────────────────────────────────────────────┐
+  Humans (browser) ───▶│ Shell origin (PUBLIC_ORIGIN)                │
+  Agents (MCP/API)  ───▶│  • workspace UI, viewer frame, editor       │
+                       │  • /mcp (Bearer-only), /api/*, /llms.txt    │
+                       └──────────────────────┬──────────────────────┘
+                                              │ plain files
+                       ┌──────────────────────▼──────────────────────┐
+                       │ <DATA_DIR>/                                 │
+                       │  .stache/app.db      auth, sessions, tokens │
+                       │  <bucket>/           independent bucket     │
+                       │    .git/            auto-committed history  │
+                       │    .stache/bucket.json                      │
+                       │    <dir>/.stache/   share.json + state.db   │
+                       └──────────────────────┬──────────────────────┘
+                                              │
+  Shared links ──────┐  Content origin (CONTENT_ORIGIN, optional)
+  Hosted HTML apps ──┴─▶ • /s/<bucket>/<path> viewer
+                          • path-scoped /api/fs/*, /api/fs/sqlite/*
+                          • signed stache_view grant scoped to bucket+path
 ```
+
+## Source map
+
+| Path | Responsibility |
+| --- | --- |
+| `cmd/stache/main.go` | CLI (`serve`, `bucket create|list`, `token create`, `version`), listeners, graceful shutdown, auto-commit loop |
+| `internal/config/` | Env/flag config, origin validation, host matching for shell/content origins |
+| `internal/buckets/` | Bucket registry, `.stache/bucket.json`, bucket admin checks, loading per-bucket stores/history |
+| `internal/store/` | Filesystem store: path safety, atomic writes, CAS, shares metadata, transactions, markdown rendering |
+| `internal/server/` | HTTP shell/content muxes, authz, FS/SQLite/share/state/history/search APIs, viewer templates, CSP, agent `/llms.txt` + `/cli` |
+| `internal/auth/` | Google OIDC + broker auth, sessions, personal tokens, device flow, OAuth 2.1 AS/DCR, signed view grants |
+| `internal/mcp/` | Streamable HTTP MCP server at `/mcp`: JSON-RPC 2.0, resources, tools, read-only scope enforcement |
+| `internal/sqlitefs/` | Sandboxed SQLite query/exec on user database files with authorizer policies and CAS |
+| `internal/lua/` | Sandboxed Lua runtime with transactional `fs`, `json`, `csv`, `sqlite` modules |
+| `internal/history/` | Per-bucket git repository, snapshots, log/show/restore |
+| `internal/search/` | `ripgrep` (or Go fallback) content search with hidden-path exclusions |
+| `internal/state/` | Per-share SQLite state, audit, comments, and Yjs collab tables |
+| `internal/collab/` | TipTap/Yjs WebSocket rooms, seeding, external-change reload, debounced markdown flush |
+| `internal/guides/` | Embedded `stache-apps` skill (`stache-apps.md`) exposed over HTTP and MCP |
+| `internal/ui/` | Embedded built workspace assets (`internal/ui/dist`) |
+| `ui/`, `editor/`, `scripts/build-ui.mjs` | Workspace UI + TipTap/Yjs client bundled with esbuild into `internal/ui/dist` |
+
+The repository also contains an older TypeScript/Cloudflare Worker implementation under `src/`, `shared/`, `tests/`, `build/`, and `wrangler*.jsonc`. It is not compiled or used by the Go binary.
 
 ## Design rules
 
-1. **R2 is the source of truth.** The Worker holds no content. **The admin
-   filesystem is the primary model:** R2 root `/` is a tree of directories
-   (`fs/dirs/`) and files (`fs/files/`), and a stache is a share binding
-   (`fs/shares/<slug>.json`) on a directory whose entire subtree becomes public
-   at `/s/<slug>/`. Staches do not nest. Legacy space-scoped manifests remain
-   readable for compatibility.
-2. **Upload-only.** No repository, no build step, no checkout. A client sends
-   bytes to `PUT /api/stashes/:name/files/:path`.
-3. **State is a bonus, not a schema.** Every stache gets one JSON document. The
-   platform does not version or migrate its shape; that is the author's job.
-4. **One Worker, two hostnames.** The shell and the content origin are the same
-   code, selected by `Host`. That keeps cookies, CSP and the state bridge under
-   one deployable.
-5. **Fail closed.** Empty admin lists, empty access rules, missing space records
-   and missing write grants mean nobody.
-6. **Spaces first.** Every stache belongs to exactly one space. Personal spaces
-   are owner-only; team spaces are admin-managed and read by their access rules.
-   Folders organize staches *inside* a space, never across spaces.
+1. **The filesystem is the source of truth.** Bucket contents, shares, and metadata are ordinary files and directories. There is no second index that must be kept in sync.
+2. **Buckets are independent.** Each bucket has its own root, admins, shares, SQLite state, and `.git/` repository. Cross-bucket `mv`/`cp` requires admin rights on both buckets.
+3. **Fail closed.** Empty `ADMIN_EMAILS` means nobody is an instance admin; empty bucket admins or share rules deny everyone. Missing metadata or unreadable bucket records simply disappear from the registry.
+4. **Single binary, optional two origins.** One process serves both the shell and content muxes. Separate hostnames/listeners isolate shared HTML from the admin session.
+5. **Plain files + pure Go.** No CGO; `git` enables history and `rg` accelerates search, with graceful fallbacks when absent.
+6. **Agents and humans share one model.** HTTP, viewer, MCP, Lua, and SQLite all resolve the same bucket/path/share permissions.
 
 ## Storage layout
 
 ```text
-fs/dirs/<path>/meta.json                      directory markers (supports empty dirs)
-fs/files/<path>                               file bytes (contentType + sha256 metadata)
-fs/shares/<slug>.json                         stache share binding on a directory path
-# legacy space-scoped layout remains readable:
-spaces/<space>/stashes/<name>/files/<path>    legacy payload files
-stashes/<name>/latest.json                    legacy manifest
+<data>/
+  .stache/app.db                  instance auth DB (global)
+  team/
+    .git/                         per-bucket auto-committed history
+    .gitignore                    ignores runtime SQLite DBs/temp files
+    .stache/bucket.json           bucket metadata + admins
+    crm/
+      index.html                  hosted zero-build app
+      vc.sqlite                   ordinary SQLite database file
+      .stache/
+        share.json                share metadata/access/CSP for /crm
+        state.db                  JSON state, audit, comments, Yjs collab
 ```
 
-The payload lives under its space so deleting a space can delete one prefix.
-The manifest catalog stays flat and name-addressed, so `/s/<name>/` remains an
-O(1) lookup and a future cross-space copy can preserve the URL.
-
-A manifest is compiled at upload time:
+### Bucket metadata (`<bucket>/.stache/bucket.json`)
 
 ```json
 {
   "schemaVersion": 1,
-  "name": "q4-review",
-  "space": "1984",
-  "title": "Q4 review",
-  "kind": "markdown",
-  "folder": "robots/vla",
-  "entry": "index.html",
+  "slug": "team",
+  "title": "Team",
+  "description": "",
+  "admins": { "emails": ["*@1984.vc"], "roles": [] },
+  "createdAt": "...",
+  "updatedAt": "..."
+}
+```
+
+A directory under `<data>` is a bucket only when `.stache/bucket.json` exists and is valid. Instance admins (`ADMIN_EMAILS`) create buckets and can manage bucket metadata; bucket admins (email globs or roles) have full read/write/delete access inside their bucket.
+
+### Share metadata (`<shared dir>/.stache/share.json`)
+
+```json
+{
+  "schemaVersion": 1,
+  "slug": "team-crm",
+  "title": "CRM",
+  "description": "",
+  "kind": "auto",
+  "entry": "",
   "entryMode": "auto",
-  "buildId": "abc123def456",
-  "builtAt": "2026-12-10T00:00:00.000Z",
-  "files": [
-    { "path": "doc.md", "size": 1024, "sha256": "…", "contentType": "text/markdown; charset=utf-8" }
-  ],
-  "access": { "public": false, "members": true, "emails": [], "roles": [] },
-  "state": { "enabled": true, "maxBytes": 262144, "write": null },
-  "csp": { "mode": "strict", "scriptHashes": [], "connect": [], "images": [] }
+  "tags": [],
+  "access": {
+    "public": false,
+    "members": false,
+    "emails": ["*@1984.vc"],
+    "roles": [],
+    "write": false
+  },
+  "state": {
+    "enabled": true,
+    "maxBytes": 262144,
+    "write": { "public": false, "members": false, "emails": ["creator@1984.vc"], "roles": [] }
+  },
+  "csp": { "mode": "artifact", "scriptHashes": [], "connect": [], "images": [] },
+  "createdAt": "...",
+  "updatedAt": "..."
 }
 ```
 
-`space` is required by `isStashManifest`; a manifest without a valid space is
-ignored rather than served. The manifest is a **compiled snapshot** of the
-rules, not a pointer to a database row. A permission change rewrites it and
-applies immediately (with a 30-second Worker cache).
+The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`); human-facing URLs are always path-based (`/s/<bucket>/<path>/`). Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
 
-`entry` is the path served at `/s/<name>/`; `entryMode` is `auto` or `pinned`.
-In `auto` mode the landing page is a pure function of the file set: root
-`index.html`, else the only file, else the only document, else `""` for a
-folder view (`kind: "collection"`). A pin is stored so later uploads cannot
-silently move a shared link. Manifests written before `entryMode` existed are
-read as `auto`.
+Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. Share metadata is tracked so a bucket clone retains share definitions.
 
-`folder` is where the stache appears inside its space, up to four levels
-(`team/robots/vla`); `""` is the root. It is deliberately **not** part of the
-URL: moving a stache rewrites one string on its manifest, leaving its R2
-objects, permissions, state document and `/s/<name>/` link untouched. Folders
-are projections of the manifests — the registry already caches every
-`IndexEntry`, so the tree is built without a second index, and a folder that
-holds nothing visible simply does not exist for that viewer.
+## HTTP serving and origins
 
-### Spaces
+`internal/config` validates `PUBLIC_ORIGIN` and `CONTENT_ORIGIN` (must be `http(s)` origins with no path). Host matching ignores default ports and is case-insensitive.
 
-A space record lives at `spaces/<id>/space.json`:
+- **Single-origin mode** (`CONTENT_ORIGIN` empty or equal to `PUBLIC_ORIGIN`): one listener/mux serves both shell and content routes, keyed by host.
+- **Two-origin mode** (`STACHE_CONTENT_LISTEN` set): the shell listener uses `ShellHandler()` and the content listener uses `ContentHandler()`. Both use the same `Server` and storage.
+- Unknown hosts on the dispatcher get `421 Misdirected Request`.
 
-```json
-{
-  "schemaVersion": 1,
-  "id": "1984",
-  "name": "1984",
-  "kind": "team",
-  "access": { "public": false, "members": false, "emails": ["*@1984.vc"], "roles": [] },
-  "allowPublic": true,
-  "search": { "enabled": false, "status": "disabled", "syncInterval": 900, "ocr": false },
-  "createdAt": "2026-12-11T00:00:00.000Z",
-  "createdBy": "mdp@1984.vc"
-}
-```
+### Shell vs content routes
 
-- **Personal spaces** (`kind: "personal"`) are provisioned for admins on login
-  (and lazily on the spaces API). Their id is
-  `personal-<sha256(lowercased email)[0..12]>`, so the address never appears in
-  an API id, and their access rule names only the owner. They cannot be deleted.
-- **Team spaces** (`kind: "team"`) are created and managed by global admins.
-- `allowPublic` is a kill switch: a stache's `public: true` link only works when
-  its space also allows public links.
-- `loadSpace` mirrors `loadManifest` with a 30-second in-isolate cache, and
-  `writeSpace`/`deleteSpaceRecord` invalidate it. A missing or corrupt
-  `space.json` fails closed.
+Shell host routes include bucket/share management, filesystem/SQLite/Lua APIs, state/comments/collab, history/search, `/mcp`, auth/OAuth, token/device management, the workspace UI, `/llms.txt`, `/cli`, and `/skills/stache-apps/SKILL.md`.
 
-All read and write checks go through `shared/permissions.ts`
-(`canRead`, `canWrite`, `canWriteState`). Admins read every team stache; a
-personal space remains owner-only even for another admin. A future full-access
-bot belongs in that one helper, not in a widened `isAdmin`.
+Content host routes are limited to:
 
-Inside a stache, subdirectories are ordinary upload paths (up to 8 segments) and
-are browsed with `?view=files`. That is a different layer: one packet with one
-URL and one ACL versus many independent staches that each keep their own.
+- `/s/<bucket>/<path>` viewer (Markdown, HTML, files, directory listings)
+- `/api/access`, `/api/fs/list|stat|file|dir|move|copy`, `DELETE /api/fs`
+- `/api/fs/sqlite/query`, `/api/fs/sqlite/exec`
+- `/api/search`
+- `/_assets/location.js`, `/robots.txt`, `/favicon.svg`, `/favicon.ico`, `/health`
+- `/_open` for the signed view-grant handshake
 
-## Durable Objects
+Request bodies are bounded (`math.MaxUploadBytes` = 50 MiB for file uploads; 8 MiB default; 16 MiB for Lua; 64 MiB for MCP).
 
-| Class | Instances | Purpose |
-| --- | --- | --- |
-| `StashState` | one per stache | JSON state, audit, and the live Yjs document |
-| `TokenStore` | singleton | hashed API tokens, device codes, view-grant HMAC secret |
-| `StashRegistry` | singleton | materialised index of `stashes/*/latest.json` and `spaces/*/space.json` |
+## Viewer and Markdown pipeline
 
-All three are SQLite-backed. The constructor runs `CREATE TABLE IF NOT EXISTS`
-on wake, so schema additions (like the editor tables) reach existing deployments
-without a migration step.
+The viewer is path-based: `/s/<bucket>/<path>` resolves a bucket by slug or title, validates the path, and authorizes either the covering share or bucket-admin access. Directory requests redirect to a trailing slash, render `index.html`, `index.md`, `index.markdown`, or `README.md` when present, otherwise show a directory listing. Extensionless paths try `.html` then `.md`; `kind: "app"` shares fall back to `index.html`; shares can provide a custom `404.html`.
 
-`StashRegistry` scans the bucket every 15 seconds and caches both the listing and
-the space records; uploads, space writes and deletes also update it directly, so
-a new stache or space appears immediately rather than after the next scan. Each
-listing entry also carries a compact `files` array (`path`, `size`,
-`contentType`) derived from the manifest so `glob_files` needs no R2 reads; if
-an older cached entry lacks it, callers fall back to the manifest. A stache
-disappears when its manifest disappears.
+Markdown pages are rendered **on the fly** with Goldmark + GFM extensions and wrapped in a responsive light/dark template. `?raw=1` serves the source bytes. Frontmatter is rendered as document content here; TipTap editing strips and reattaches YAML frontmatter around the body so metadata survives round trips.
 
-`StashState` object ids mix in `STATE_GENERATION` (`src/clients.ts`), so a reused
-stache name after a bucket wipe cannot inherit old state, audit rows or a stale
-collaborative draft.
+HTML/SVG/PDF and other document content types receive the share's CSP (default `artifact` mode, strict mode supported, `off` disables) and `frame-ancestors` set to the shell origin when origins are split.
 
-## Request flow
+### Content-origin handoff
 
-### Reading a public stache
+When origins are split, the shell frames content from the content origin:
 
-1. `GET /s/<name>/` hits the Worker.
-2. `loadManifest` reads `stashes/<name>/latest.json` (cached briefly), then
-   `loadSpace` reads its `spaces/<space>/space.json`.
-3. `canRead` sees `space.allowPublic` and `access.public`.
-4. The shell page frames the content origin (or serves directly when no
-   `CONTENT_ORIGIN` is configured).
-5. The content response has a strict CSP and `Cache-Control: private` when the
-   stache is gated.
+1. The shell UI loads `/api/open?next=/s/<bucket>/<path>` on the shell origin.
+2. The shell authorizes the request (share read or bucket admin). Unauthenticated users go to `/auth/login?next=...`; unauthorized users get a gate page.
+3. For an authenticated viewer, the shell mints a signed, 2-minute view grant containing the principal, bucket, and path prefix, and redirects to `<CONTENT_ORIGIN>/_open?grant=...&next=...`.
+4. The content origin verifies the grant, mints a 1-hour `stache_view` cookie scoped to that bucket/path prefix, and redirects to the viewer path.
 
-### Reading a private stache
-
-1. The session cookie is verified locally: Google `id_token` against Google's
-   JWKS, or the broker JWT against `AUTH_URL/.well-known/jwks.json`.
-2. `canRead` requires both space membership and the stache's `members`, email
-   globs or roles. Global admins read any team space.
-3. Unauthenticated → `401` with an explanation, not a redirect (except a browser
-   navigating to the shell, which gets the sign-in flow).
-4. Authenticated but not allowed → `403`.
-5. Allowed → the shell is served.
-
-### The content-origin handoff
-
-When `CONTENT_ORIGIN` is set, private content is not reachable with just the
-session cookie (that cookie is host-only on the shell). The shell:
-
-1. signs a two-minute `open` grant (`{ stash, identity, exp }`) with an HMAC key
-   from `EMBED_SECRET` or the `TokenStore`;
-2. sets the iframe URL to `https://staches.example.com/_open?t=…&next=/s/<name>/`;
-3. the content origin verifies the grant, sets a one-hour `HttpOnly`
-   `stache-view` cookie scoped to `Path=/s/<name>/`, and redirects to the file.
-
-The grant and cookie are signed with the same secret, so a content-origin
-request never needs to call back to the shell. Public staches skip the handoff.
-
-Uploaded HTML can never read the shell's session cookie: it is a different
-origin. It can still call the `Stache.*` bridge, because the shell posts state
-results back to the iframe origin explicitly.
-
-## Markdown pipeline
-
-- `shared/markdown.ts` turns markdown into HTML with `markdown-it`, anchors,
-  footnotes and task lists, then inlines the doc CSS.
-- Front matter `title` / `description` set the manifest title and description.
-- `shared/doc.ts` provides the typography and TOC grid used by both uploads and
-  editor saves.
-- Uploading a `.md` writes the source and renders **next to it**:
-  `notes/plan.md` → `notes/plan.html`, `index.md` → `index.html`. Relative `.md`
-  links are rewritten to `.html`, matching a static site's pretty URLs.
-- The upload and the editor share one publish step
-  (`src/markdown-publish.ts`), so `stache push` and the browser produce the same
-  bytes.
-- Re-uploading the same path keeps the rest of the stache. The title follows the
-  markdown heading/front matter; `PATCH` afterwards if you want a different one.
-
-The rendered HTML is stored, not generated on every request. A template change
-only reaches a markdown stache when it is re-saved or re-uploaded.
-
-The folder view is generated per request from the manifest; it is not a file in
-R2. It lists folders and direct files, hides generated `.html` pages behind
-their `.md` source, and links each markdown row to its rendered page.
-
-## Collaborative editor
-
-The editor is admin-only in v1. It runs in the shell (first-party code), never
-inside the content iframe.
-
-- **Document** — `StashState` stores a compacted Yjs snapshot in `collab`, the
-  append-only update log in `collab_updates`, and a debounced markdown draft in
-  `collab_draft`.
-- **Transport** — `GET /api/stashes/<name>/collab` upgrades to a WebSocket.
-  Binary frames use `y-protocols` framing (`0` sync, `1` awareness); text frames
-  are JSON control messages.
-- **Seeding** — the first connection the server elects as `seeder` parses the
-  `.md` into the Yjs document and uploads the initial state. Concurrent openers
-  wait for `seeded` instead of double-seeding. If R2 has no source object, the
-  server sends an `error` and never seeds an empty document.
-- **Persistence** — every Yjs update is appended to SQLite. A local edit queues a
-  debounced markdown snapshot; the DO alarm writes it, re-renders the page next
-  to the source and refreshes the manifest. **Done** flushes immediately.
-- **Front matter** — stripped before the editor sees the body and re-attached on
-  save, so metadata survives a round trip.
-- **External writes** — a `PUT …/files/doc.md` bumps `source_sha256`, resets the
-  live document and broadcasts `external_update`, so open editors reload onto
-  the new content.
-- **Compaction** — after 120 update rows the DO compacts the log into the
-  snapshot. The update log is not the source of truth; the markdown in R2 is.
-- **Scheme** — the browser builds the socket URL from `window.location.protocol`,
-  so an https page gets `wss:`. A plain `ws:` would be blocked as mixed content.
-
-## AI Search
-
-Search is **admin-only**. Each searchable space maps to one Cloudflare AI Search
-instance over `spaces/<space>/` in the bound namespace
-(`ai_search_namespaces`, binding `SEARCH`). Instances are provisioned lazily on
-the first upload or search in a space and are idempotent under concurrent
-writes.
-
-- `SEARCH_ENABLED=1` plus the binding turns search on. Without both, spaces work
-  normally and `/api/search` returns `503`.
-- Creation uses `sync_interval: 900`, `cache: false` (mandatory: per-stache ACLs
-  differ per caller), hybrid vector + keyword indexing, and optional OCR.
-- `/api/search` batches at most 10 `instance_ids` per Cloudflare call, over-fetches
-  (`limit * 3`, capped at 50), then re-checks every chunk against the current
-  manifest (`space`, file still present, `canRead`) before returning it.
-- Markdown sources and their rendered `.html` sibling are deduplicated into one
-  hit that opens the rendered page.
-- New uploads are eventually consistent (15-minute scheduled sync or a manual
-  sync); deleted or narrowed staches disappear immediately via post-filtering.
-- Disabling search, or deleting the space, deletes the AI Search instance so the
-  extracted text is purged. No public AI Search endpoint is configured.
-
-R2-backed instances need a Cloudflare service API token registered once per
-account before runtime `create()` succeeds. Search queries are rate-limited per
-identity with an optional Workers Rate Limiting binding (`SEARCH_RATE`).
+View grants are HMAC-SHA256 signed with the instance secret. `AuthenticateContent` accepts Bearer tokens or the `stache_view` cookie (and falls back to the shell session in single-origin mode). A view identity is confined to its granted bucket and path prefix even if its email is a bucket admin, and never gets `.stache` metadata access.
 
 ## Authentication
 
-Two modes, chosen by `AUTH_MODE` or inferred from credentials:
+Credential modes:
 
-- **google** (default for new deployments) — Authorization Code + PKCE against
-  Google. The returned `id_token` is verified locally (RS256 via Google's JWKS),
-  checked for issuer, audience, expiry, verified email, nonce and optional
-  hosted domain, then stored in an `__Host-stache-session` cookie. No client
-  secret is trusted in the browser; the exchange happens in the Worker.
-- **broker** — the original 1984 setup: an OIDC-style relying party. The broker
-  exposes JWKS, authorize and token endpoints, signs ES256 JWTs with `aud` = the
-  stache origin, and can attach `roles` claims. Role-based access rules only work
-  in this mode.
+- **Google OIDC** — Authorization Code + PKCE against Google. The `id_token` is verified against Google JWKS (issuer, audience, expiry, verified email, nonce, optional hosted domain). Requires `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`; redirect URI is `${PUBLIC_ORIGIN}/auth/callback`.
+- **Broker mode** — configured with `AUTH_BROKER_URL`, optional `AUTH_BROKER_ISSUER`, `AUTH_BROKER_CLIENT_ID`, `AUTH_BROKER_SECRET`. Exchanges code + PKCE at the broker and verifies the returned JWT against broker JWKS, including role claims used for bucket/share access.
+- **Dev mode** — `DEV_MODE=1` enables `/dev/login?email=...&next=...` (local only).
+- **Static admin token** — `STACHE_ADMIN_TOKEN` grants admin via `Authorization: Bearer <token>`; intended for local testing and logs a warning when enabled.
 
-Both modes use the same cookie, the same `getSession` contract and the same
-identity shape, so the rest of the Worker does not care which one is active.
-The provider token is only used during the callback; the browser gets an opaque
-`stache_sess_…` id backed by `TokenStore`, so sign-in lasts a month rather than
-the provider token's hour.
+Sessions are opaque random ids stored as SHA-256 hashes in `<data>/.stache/app.db` with a 30-day TTL. The cookie is `stache_session` (`HttpOnly`, `SameSite=Lax`, `Secure` on https). Legacy plaintext session rows migrate on first read. Expired sessions, device codes, and OAuth codes are purged on startup.
+
+Personal tokens use the `stache_` prefix, are stored as SHA-256 hashes, can be created via `/api/tokens` or device flow (90-day TTL), and carry a scope (`full` by default, or read-only aliases). OAuth 2.1 access tokens use `stache_at_` (1 hour) and rotating refresh tokens `stache_rt_` (30 days, family revocation on reuse).
+
+### Remote MCP OAuth
+
+`/mcp` is Bearer-only. It supports:
+
+- OAuth 2.1 Authorization Code + PKCE (`S256`), RFC 9728 protected-resource metadata at `/.well-known/oauth-protected-resource`, RFC 8414 AS metadata at `/.well-known/oauth-authorization-server`, and dynamic client registration at `/oauth/register`.
+- DCR validates redirect URIs (HTTPS, loopback HTTP only, native schemes; rejects `javascript:`, `data:`, `file:`, fragments, userinfo), caps URIs/clients, and rate-limits registrations.
+- `/oauth/authorize` GET renders a consent page with a signed, expiring CSRF token and clickjacking headers; POST binds and verifies the token, origin, client, and redirect URI before issuing a 5-minute code.
+- Access tokens are bound to the resource and verified alongside personal tokens. Read-only scopes cannot mutate via MCP.
+
+## Permissions model
+
+All paths are bucket-relative and normalized by `store.CleanPath`. `.stache`, `.git`, `.env`, `.dev.vars`, and `.npmrc` are blocked for normal reads/writes; bucket admins can read/list `.stache` metadata through admin FS APIs and MCP, but cannot mutate it through FS APIs. Symlinks are rejected along the path.
+
+- **Instance admin** (`ADMIN_EMAILS`, static admin token): create buckets and manage bucket metadata/admin lists; can also manage a bucket's metadata. Instance admin does not automatically grant bucket content access unless they are also listed as bucket admin or via admin-token.
+- **Bucket admin** (`bucket.json` emails/roles): full read/write/delete inside that bucket, share management, history, and `.stache` metadata read.
+- **Share access**: a share applies uniformly to its directory subtree. `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab). Non-admins cannot delete or move the shared root.
+- **State write**: `state.write` is separate from file/share write and is checked for state PUT/PATCH/DELETE.
+- **View grant**: signed content-origin view identity restricted to one bucket + path prefix and never `.stache`.
+- **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management).
+
+Cookie and view mutations require same-origin `Origin` (if present) plus `X-Stache-CSRF: 1`; Bearer requests skip CSRF but still enforce scope and permissions.
+
+## SQLite files
+
+`internal/sqlitefs` operates on ordinary `.sqlite`/`.db` files in a bucket with a dedicated driver `stache-sqlite` and a per-connection authorizer:
+
+- **Query** (`/api/fs/sqlite/query`, MCP `sqlite_query`): read-only authorizer, `_query_only=1`, `_defensive=1`, `trusted_schema=OFF`, read-only pragmas allowlist, 10s timeout, default 500 rows / max 5000, max SQL 64 KiB. Returns columns, rows, rowCount, truncated, file sha256.
+- **Exec** (`/api/fs/sqlite/exec`, MCP `sqlite_exec`): rw authorizer that permits writes but denies `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, nested transactions/savepoints, and `VACUUM INTO`; wraps user statements in an explicit `BEGIN IMMEDIATE`/`COMMIT` transaction (15s timeout), supports `create: true`, and optimistic CAS via `expected_sha256` (or `""` to require non-existence). Returns new sha256, size, rowsAffected, lastInsertRowid.
+- **Lua** (`run_lua` / `/api/fs/lua`): staged store transaction with `fs`, `json`, `csv`, `sqlite` modules. All file writes/deletes/mkdirs and SQLite changes validate read hashes and commit atomically or roll back on error/conflict. Default timeout 5s, max 15s, input SQL validated (no transaction statements, no attach/load/vacuum into).
+
+## Lua runtime
+
+`internal/lua` runs gopher-lua with only base/table/string/math libraries; dynamic loading (`load`, `loadstring`, `dofile`, `loadfile`, `require`, `module`) is removed. Available modules:
+
+- `fs`: `read`, `write`, `delete`, `mkdir`, `exists`, `list`, `stat`
+- `sqlite`: `query`, `exec`, `tables` (against staged DB bytes via `sqlitefs.QueryBytes`/`ExecBytes`)
+- `json` and `csv` helpers
+
+`dry_run: true` runs the script and returns its output/result without committing the store transaction. `timeout_ms` is capped at 15000 and output at 256 KiB.
+
+## Git history
+
+`internal/history` initializes a `.git` repository per bucket (when `git` is available and `STACHE_GIT_HISTORY != "0"`), writes a `.gitignore` for runtime SQLite/temp files, and commits changes with message `auto: snapshot` every 60 seconds plus a final shutdown snapshot. `POST /api/history/commit` can snapshot on demand. Log/show/restore are bucket-admin APIs; restore snapshots current state first (`auto: pre-restore snapshot`) then checks out the path from the given commit and commits the restore.
+
+## Search
+
+`internal/search` runs `rg --json --hidden --no-ignore` with explicit negative globs for `.git`, `.stache`, `.gitignore`, `.env`, `.dev.vars`, `.npmrc`; user include globs are validated and placed before exclusions so they cannot bypass hidden-path protection. If `rg` is unavailable it falls back to a Go walk with the same exclusions. Results are returned as `{path,line,text}` with literal-by-default matching (`regex=1` enables regex), optional case sensitivity, and bounded limits. Path authorization is checked before searching; results are filtered to valid clean paths.
+
+## State, comments, and collaboration
+
+Each share's `.stache/state.db` holds:
+
+- `docs`: one JSON state document with monotonic version, updatedAt/By, size limit (default 256 KiB via `state.maxBytes`), optimistic version via `If-Match`/`ifMatch` (stale → `412`), RFC 7396 merge patch.
+- `audit`: recent state writes.
+- `comments`: review comments (`file`, `anchor`, `body`, author, timestamps, resolvedAt/By).
+- `collab` / `collab_updates`: Yjs snapshot + append-only updates per shared markdown path.
+
+Collab WebSocket (`GET /api/stashes/{slug}/collab?path=...`) requires authentication and write access (share `write: true` or bucket admin) and rejects foreign `Origin`. The first connection is elected seeder and parses the markdown body; subsequent clients sync from the Yjs doc. Updates persist to SQLite and markdown snapshots are debounced (2s) and flushed to the underlying file while preserving frontmatter. External file changes reset the room and broadcast `external_update`.
 
 ## Security boundaries
 
-- Session cookie: host-only, `HttpOnly`, `SameSite=Lax`, `Secure` in production,
-  thirty days. The id is random; `TokenStore` keeps only its SHA-256.
-- API tokens: `stache_` prefix, stored as SHA-256, revocable, 1 hour–90 days.
-- Remote MCP (`/mcp`): Bearer-only (no cookie auth), OAuth 2.1 + PKCE (`S256`) +
-  DCR backed by `TokenStore`. OAuth access tokens (`stache_mcp_…`, 1 hour) are
-  audience-bound to `<origin>/mcp` (rejected on `/api/*`), and refresh tokens
-  (`stache_rt_…`, 30 days) rotate on use with family revocation on replay.
-  File tools (`glob_files`, `grep_files`, `read_file`, `query_csv`) require
-  `stache:read` plus live `canRead`; edits (`edit_file`, `write_file`,
-  `edit_csv`) require `stache:write`, admin status and `canWrite`, and route
-  through `applyFileChanges` (versions, markdown rendering, registry upsert).
-- `grep_files` reads text bodies straight from R2 in parallel batches (no
-  secondary search index to sync); `glob_files` uses the registry's cached
-  file list. Both skip generated `.html` mirrors of `.md` files.
-- CSRF: cookie writes need `X-Stache-CSRF: 1` and a matching `Origin`. Bearer
-  writes do not, because a bearer token is not ambient.
-- CSP: `default-src 'none'`, inline styles allowed, scripts only by hash or
-  same-origin, `frame-ancestors 'none'`, `base-uri 'none'`. `connect-src` is
-  `'self'` plus a per-stache allowlist.
-- Cache: gated content is `private`; public content may be cached.
-- Upload rejection: `.env`, `.dev.vars`, `.npmrc` and similar files never reach
-  R2.
-- Views grants: HMAC-SHA256 over a compact payload, typed by `kind` and stache,
-  so an `open` grant cannot be replayed as a `view` cookie.
+- **Session cookie**: `HttpOnly`, `SameSite=Lax`, `Secure` on https, 30 days, SHA-256 stored at rest.
+- **CSRF**: cookie/view mutations require `X-Stache-CSRF: 1` and matching `Origin`; OAuth consent uses a signed expiring token; WebSocket collab checks `Origin`.
+- **View grants**: HMAC signed, short-lived handshake, 1-hour content cookie scoped to bucket/path; cannot escape to siblings, other buckets, or `.stache`.
+- **SQLite**: authorizer sandboxing + defensive DSN settings; no file attaches or extension loading.
+- **Search**: hidden files/metadata always excluded even with crafted include globs.
+- **OAuth/DCR**: redirect URI validation, client/URI caps, registration rate limiting.
+- **Body limits**: request bodies capped per route.
+- **CSP**: artifact/relaxed/strict modes; `frame-ancestors` restricted to shell origin when split.
+- **Snapshots**: Instabox snapshots include `<data>/.stache/app.db` and should be treated as secret-bearing.
 
-## Deliberate trade-offs
-
-- **Same origin by default.** Content and session share an origin unless you set
-  `CONTENT_ORIGIN`. Only admins upload in v1, so the content is trusted.
-- **Bounded file history, not branches.** Replacing or deleting a path snapshots
-  the previous bytes (last 10 versions); edits still replace in place.
-- **Optimistic concurrency, not locks.** `If-Match` / `ifMatch` rejects stale
-  writes when supplied; without it HTTP uploads are last-write-wins.
-  Read-modify-write MCP tools (`edit_file`, `write_file`, `edit_csv`) always
-  CAS against the manifest buildId they read: `applyFileChanges` re-reads
-  `latest.json` from R2 before mutating and commits the manifest with an R2
-  `onlyIf` ETag precondition, returning `409 conflict` if another writer won.
-  R2 has no cross-object transaction, so file bodies are written before the
-  conditional manifest commit.
-- **Stash state is not versioned with files.** Re-uploads leave it alone.
-- **Roles are snapshotted on tokens.** Email rules are always live.
-- **One device code at a time per terminal.** The first successful poll wins.
-- **A title is set once and then owned by the admin.** An upload fills an empty
-  title from the document, but a later push never overwrites a rename.
-
-## Source map
-
-```text
-src/index.ts            routing, shell/content hosts, assets
-src/serve.ts            file serving, path normalization, Range
-src/spaces.ts           space loading, personal provisioning, deletion
-src/auth/               Google + broker auth, sessions, tokens, OAuth 2.1, view grants
-src/api/                device flow, spaces, staches, folders, upload, state, search
-src/mcp/                remote MCP server (/mcp), OAuth-aware protocol, file/CSV tools
-src/agent-guide.ts      public /llms.txt agent guide
-src/cli-script.ts       standalone zero-dependency /cli helper
-src/publish.ts          shared file changes, metadata patches, publish core
-src/search.ts           Cloudflare AI Search provisioning and query backend
-src/durable/             StashState, TokenStore, StashRegistry
-src/pages/               layout, home, frame, gate, tokens, activate, error
-src/markdown-publish.ts upload/save → markdown render → conditional manifest commit
-shared/                 markdown, permissions, manifests, folders, spaces, types,
-                        glob, edit, csv, text-files
-editor/                 TipTap + Yjs client and provider
-scripts/build-editor.mjs  esbuild bundle → src/generated/
-tests/                   vitest
-```
+See [`SECURITY.md`](../SECURITY.md) for the full threat model and known limitations.

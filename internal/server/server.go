@@ -375,8 +375,12 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 		s.writeAccessDenied(w, id)
 		return
 	}
-	if !s.cfg.SeparateContentHost() || id == nil {
+	if !s.cfg.SeparateContentHost() {
 		http.Redirect(w, r, next, http.StatusFound)
+		return
+	}
+	if id == nil {
+		http.Redirect(w, r, s.cfg.ContentOrigin+next, http.StatusFound)
 		return
 	}
 	if s.auth == nil {

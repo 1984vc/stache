@@ -1,549 +1,407 @@
 # HTTP API
 
-All routes are served by the Worker. `/api/stashes` is the canonical prefix and
-`/api/staches` is an alias; the examples below use `/api/stashes`.
+All routes are served by the Go `stache` binary. When `CONTENT_ORIGIN` and `STACHE_CONTENT_LISTEN` are configured, the shell origin and content origin expose different route sets (noted below). Otherwise both run on one listener.
+
+All JSON errors have the shape `{"error":"code","message":"optional detail"}` unless noted. Request bodies are limited per route (8 MiB default; 50 MiB for file uploads; 16 MiB for Lua; 64 MiB for MCP).
 
 ## Authentication
 
 Credential families:
 
-| Credential | Header | Notes |
+| Credential | Transport | Notes |
 | --- | --- | --- |
-| Session cookie | sent by the browser | `__Host-stache-session`; 30-day opaque session, writes need `X-Stache-CSRF: 1` and a matching `Origin` |
-| Personal access token | `Authorization: Bearer stache_…` | created at `/settings/tokens` or with the device flow; 30 days by default, 90 max |
-| MCP OAuth token | `Authorization: Bearer stache_mcp_…` | 1-hour access token bound to `<origin>/mcp`, or 30-day rotating `stache_rt_…` refresh token; see [Remote MCP](#remote-mcp-mcp) |
+| Session cookie | `stache_session` cookie | Browser sign-in; `HttpOnly`, `SameSite=Lax`, `Secure` on https, 30-day opaque session hashed at rest. Mutations need `X-Stache-CSRF: 1` and matching `Origin`. |
+| Personal token | `Authorization: Bearer stache_…` | Created at `/settings/tokens`, `POST /api/tokens`, or device flow. Stored hashed. Scope defaults to `full`. |
+| OAuth access token | `Authorization: Bearer stache_at_…` | 1-hour token issued by the OAuth 2.1 token endpoint for MCP clients. |
+| Static admin token | `Authorization: Bearer <STACHE_ADMIN_TOKEN>` | Local testing only; grants instance + bucket admin. Logs a warning at startup. |
+| Content view grant | `stache_view` cookie | 1-hour signed cookie issued by the content origin `/_open` handshake; scoped to one bucket + path prefix. |
 
-A signed-in user is an `Identity`: `{ sub, email, name?, picture?, roles }`.
-Tokens snapshot the roles they were created with; email rules are always live.
+**Scopes:** `full` can mutate. Any of `read`, `readonly`, `read-only`, `read_only` is treated as read-only: it blocks mutations across HTTP, MCP tools, collab WebSockets, token creation/revocation, device approval, and OAuth consent.
 
-Device flow:
+**CSRF:** cookie-authenticated and view-authenticated mutations require `X-Stache-CSRF: 1`; if an `Origin` header is present it must match the expected origin (shell origin on shell routes, content origin on content-origin view requests). Bearer requests do not need CSRF headers.
+
+### Device flow
 
 ```bash
 # 1. Start
-curl -s -X POST https://stache.example.com/api/auth/device \
-  -H 'content-type: application/json' \
-  -d '{"name":"laptop","ttl_seconds":2592000}'
-# → {device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}
+curl -s -X POST https://stache.example.com/api/device/start \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"laptop"}'
+# → {"device_code":"...","user_code":"ABCD-EFGH","verification_uri":"https://stache.example.com/activate?code=ABCD-EFGH","expires_in":600,"interval":3}
 
-# 2. A human opens verification_uri_complete and approves
+# 2. Signed-in human approves (cookie + CSRF)
+curl -s -X POST https://stache.example.com/api/device/approve \
+  -H 'Cookie: stache_session=...' -H 'X-Stache-CSRF: 1' -H 'Origin: https://stache.example.com' \
+  -H 'Content-Type: application/json' \
+  -d '{"user_code":"ABCD-EFGH"}'
 
-# 3. Poll until the token is minted
-curl -s -X POST https://stache.example.com/api/auth/device/token \
-  -H 'content-type: application/json' \
-  -d '{"device_code":"…"}'
-# 202 {"status":"pending"} … 200 {"access_token":"stache_…","expires_at":"…"}
+# 3. Poll until approved
+curl -s -X POST https://stache.example.com/api/device/poll \
+  -H 'Content-Type: application/json' -d '{"device_code":"..."}'
+# 400 {"error":"authorization_pending"} → 200 {"access_token":"stache_…","token_type":"Bearer"}
 ```
 
-Codes live ten minutes and are handed out once. The CLI does this for you.
+Codes expire after 10 minutes and are consumed once. Device-issued tokens are `full` scope with a 90-day TTL.
 
 ## Route table
 
-| Method | Path | Needs | Purpose |
+### Shell origin (and shared routes)
+
+| Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/health` | none | `{ ok, service, environment }` |
-| `GET` | `/llms.txt`, `/AGENTS.md`, `/agents.md`, `/agent.md`, `/agent.txt`, `/.well-known/agent.md`, `/.well-known/llms.txt` | none | Agent guide as markdown |
-| `GET` | `/robots.txt` | none | Crawl policy, points at `/llms.txt` |
-| `GET` | `/cli` | none | Standalone Node CLI |
-| `GET` | `/sdk/v1.js` | none | Browser SDK |
+| `GET` | `/health` | none | `{"ok":true}` (also on content origin) |
+| `GET` | `/llms.txt`, `/AGENTS.md` | none | Live agent guide |
+| `GET` | `/skills/stache-apps/SKILL.md`, `/guides/apps` | none | Embedded zero-build HTML+SQLite app skill |
+| `GET` | `/cli` | none | Zero-dependency Node CLI helper |
+| `GET` | `/robots.txt`, `/favicon.svg`, `/favicon.ico` | none | Static assets (also on content origin) |
 | `GET` | `/auth/login?next=/` | none | Start sign-in (Google or broker) |
 | `GET` | `/auth/callback` | none | OAuth callback |
-| `GET`, `POST` | `/auth/logout` | none | Clear the session |
-| `GET` | `/activate?code=ABCD-EFGH` | session | Approve a device code |
-| `POST` | `/activate` | session + CSRF | Approve |
-| `GET` | `/settings/tokens` | session | Token management page |
-| `POST` | `/settings/tokens` | session + CSRF | Create a token |
-| `POST` | `/settings/tokens/:id/revoke` | session + CSRF | Revoke a personal token |
-| `POST` | `/settings/tokens/oauth/:id/revoke` | session + CSRF | Revoke a connected MCP OAuth client |
-| `GET` | `/.well-known/oauth-protected-resource/mcp` | none | RFC 9728 Protected Resource Metadata for `/mcp` (also at `/.well-known/oauth-protected-resource`) |
-| `GET` | `/.well-known/oauth-authorization-server` | none | RFC 8414 OAuth 2.1 Authorization Server Metadata |
-| `POST` | `/oauth/register` | none | RFC 7591 Dynamic Client Registration for MCP clients |
-| `GET`, `POST` | `/oauth/authorize` | session | OAuth 2.1 + PKCE (`S256`) consent page |
-| `POST` | `/oauth/token` | client | Exchange `authorization_code` or rotate `refresh_token` |
-| `POST` | `/oauth/revoke` | client | RFC 7009 token and grant revocation |
-| `POST` | `/mcp` | bearer | Stateless Streamable HTTP MCP server (JSON-RPC 2.0) |
-| `GET` | `/` | none | Signed-in: space switcher and stache index. Anonymous: a sign-in page (markdown for `Accept: text/markdown`) |
-| `GET` | `/s/:name/` | view | Entry page in the shell |
-| `GET` | `/s/:name/*` | view | Any file in the stache |
-| `GET` | `/api/me` | none | `{ signedIn, viewer }` for standalone artifacts and clients |
-| `GET` | `/api/fs/list?path=/dir` | admin | List filesystem directory entries |
-| `GET` | `/api/fs/stat?path=/x` | admin | File/directory metadata and share status |
-| `GET`, `PUT` | `/api/fs/file?path=/x` | admin | Read/stream or write a file |
-| `POST` | `/api/fs/dir` | admin | Create directory (`{path}` with parents) |
-| `POST` | `/api/fs/move` | admin | Move/rename `{from,to}` |
-| `POST` | `/api/fs/copy` | admin | Copy `{from,to,recursive}` |
-| `DELETE` | `/api/fs?path=/x&recursive=1` | admin | Delete a file or directory subtree |
-| `GET` | `/api/shares` | admin | List shared directories (staches) |
-| `POST` | `/api/shares` | admin | Create/update a share on `{path,...}` |
-| `GET`, `PATCH`, `DELETE` | `/api/shares/:slug` | admin | Read, update or unshare a stache |
-| `GET` | `/api/spaces` | session | Legacy: spaces you can see |
-| `POST` | `/api/spaces` | admin | Create a team space |
-| `PATCH` | `/api/spaces/:id` | admin | Name, access, `allowPublic`, search state |
-| `DELETE` | `/api/spaces/:id?force=1` | admin | Delete an empty team space, or all of its staches |
-| `GET` | `/api/spaces/:id/search` | admin | Search index status and counts |
-| `POST` | `/api/spaces/:id/search/sync` | admin + CSRF | Trigger a manual index sync (30s cooldown) |
-| `GET` | `/api/search?q=&space=&stash=&folder=&limit=` | admin | Permission-filtered AI Search passages |
-| `GET` | `/api/stashes` | session | Visible stashes and the folder tree as JSON (`?space=`) |
-| `POST` | `/api/stashes` | admin | Create a stache in a space (`space` defaults to `me`) |
-| `GET` | `/api/stashes/:name` | view | Metadata (includes `space`, `spaceName`) |
-| `PATCH` | `/api/stashes/:name` | admin | Title, description, tags, folder, access, state rules, CSP, landing page |
-| `DELETE` | `/api/stashes/:name` | admin | Delete the stache and its objects |
-| `POST` | `/api/folders/move` | admin | Rename or move a folder inside one space (`space` required) |
-| `PUT` | `/api/stashes/:name/files/:path` | admin | Upload or replace one file |
-| `DELETE` | `/api/stashes/:name/files/:path` | admin | Delete one file |
-| `GET` | `/api/stashes/:name/state` | view | Read state |
-| `PUT` | `/api/stashes/:name/state` | write | Replace state |
-| `PATCH` | `/api/stashes/:name/state` | write | RFC 7396 merge |
-| `DELETE` | `/api/stashes/:name/state` | write | Reset to `null` |
-| `GET` | `/api/stashes/:name/state/audit` | view | Recent writes |
-| `GET` | `/api/stashes/:name/state/ws` | view | WebSocket for real-time state updates (used by `Stache.subscribe()`) |
-| `GET` | `/api/stashes/:name/collab` | admin | WebSocket (sync + awareness) |
-| `POST` | `/api/stashes/:name/collab/flush` | admin | Flush the live editor to R2 |
-| `GET` | `/api/stashes/:name/versions` | signed-in + view | Saved versions, newest first |
-| `POST` | `/api/stashes/:name/versions` | admin + CSRF | Snapshot one file (`path`) or the whole stache |
-| `POST` | `/api/stashes/:name/versions/:id/restore` | admin + CSRF | Restore a version (current bytes are snapshotted first) |
-| `GET` | `/api/stashes/:name/versions/:id/files/:path` | signed-in + view | Read one file from a saved version |
-| `DELETE` | `/api/stashes/:name/versions/:id` | admin + CSRF | Forget one saved version |
-| `GET` | `/api/stashes/:name/comments` | signed-in + view | Review notes and `{ total, open }` |
-| `POST` | `/api/stashes/:name/comments` | view + CSRF | Add a note (`{ body, file?, anchor? }`) |
-| `PATCH` | `/api/stashes/:name/comments/:id` | view + CSRF | `{ resolved: true \| false }` |
-| `DELETE` | `/api/stashes/:name/comments/:id` | author or admin | Delete a note |
+| `POST` | `/auth/logout` | cookie + CSRF | Clear session |
+| `GET`, `POST` | `/dev/login` | none | Dev login when `DEV_MODE=1` (`?email=&next=`) |
+| `GET` | `/activate`, `/settings/tokens` | none | Workspace HTML UI routes |
+| `GET` | `/api/auth/me` | optional | `{"authenticated":bool,"user":principal\|null}` |
+| `GET` | `/api/tokens` | cookie/bearer | List caller's personal tokens |
+| `POST` | `/api/tokens` | cookie/bearer (+ CSRF for cookie) | Create token: `{name, scope?, daysValid?}` |
+| `DELETE` | `/api/tokens/{id}` | cookie/bearer (+ CSRF for cookie) | Revoke caller's token |
+| `POST` | `/api/device/start`, `/api/device/poll` | none | Device flow start/poll |
+| `POST` | `/api/device/approve` | cookie + CSRF | Approve device code |
+| `GET` | `/.well-known/oauth-protected-resource` | none | RFC 9728 metadata for `/mcp` |
+| `GET` | `/.well-known/oauth-authorization-server` | none | RFC 8414 OAuth 2.1 AS metadata |
+| `POST` | `/oauth/register` | none | RFC 7591 dynamic client registration |
+| `GET` | `/oauth/authorize` | session | Consent page (signed CSRF token, clickjacking headers) |
+| `POST` | `/oauth/authorize` | session + consent token + Origin | Issue authorization code |
+| `POST` | `/oauth/token` | client (PKCE) | Exchange code or rotate refresh token |
+| `POST` | `/oauth/revoke` | client | Revoke OAuth token |
+| `POST` | `/mcp` | Bearer only | Streamable HTTP MCP server |
+| `GET` | `/api/buckets` | signed-in | List buckets caller administers (all for static admin token) |
+| `POST` | `/api/buckets` | instance admin | Create bucket |
+| `GET`, `PATCH` | `/api/buckets/{bucket}` | bucket manager | Read/update bucket metadata/admins |
+| `GET` | `/api/access?bucket=&path=` | path read | `{bucket,title,path,isAdmin,canRead,canWrite,share}` |
+| `GET` | `/api/fs/list` | path read | List directory entries |
+| `GET` | `/api/fs/stat` | path read | File/directory metadata incl. sha256 |
+| `GET`, `HEAD` | `/api/fs/file` | path read | Stream file bytes (Range, ETag) |
+| `PUT` | `/api/fs/file` | path write + CSRF | Write file (max 50 MiB, CAS headers) |
+| `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
+| `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
+| `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |
+| `POST` | `/api/fs/lua` | bucket admin + CSRF | Run transactional Lua script |
+| `POST` | `/api/fs/sqlite/query` | path read | Read-only SQL query |
+| `POST` | `/api/fs/sqlite/exec` | path write + CSRF | Transactional SQL writes |
+| `GET` | `/api/shares?bucket=` | bucket admin | List shares in bucket |
+| `POST` | `/api/shares` | bucket admin + CSRF | Create or update share on bucket path |
+| `GET`, `PATCH`, `DELETE` | `/api/shares/{slug}` | bucket admin (+ CSRF for mutations) | Read/update/unshare |
+| `GET` | `/s/{bucket}/{path}` | path read | Viewer (shell frames content when split) |
+| `GET` | `/api/open?next=/s/...` | path read | Shell→content open handshake |
+| `GET`, `PUT`, `PATCH`, `DELETE` | `/api/stashes/{slug}/state` | read / state write (+ CSRF) | Per-share JSON state |
+| `GET`, `POST` | `/api/stashes/{slug}/comments` | read / read + CSRF | List/add comments |
+| `PATCH` | `/api/stashes/{slug}/comments/{id}` | read + CSRF | Resolve/unresolve comment |
+| `GET` | `/api/stashes/{slug}/collab?path=` | write access | WebSocket for TipTap/Yjs collab |
+| `GET` | `/api/stashes/{slug}/open?next=` | read | Legacy slug-based view-grant minting |
+| `GET` | `/api/search?bucket=&q=&path=&include=&limit=&case=&regex=` | path read | Content search |
+| `GET` | `/api/history?bucket=&limit=&path=` | bucket admin | Git log |
+| `POST` | `/api/history/commit` | bucket admin + CSRF | Create snapshot commit |
+| `GET` | `/api/history/show?bucket=&sha=&path=` | bucket admin | Show file at commit |
+| `POST` | `/api/history/restore` | bucket admin + CSRF | Restore file from commit |
+| `GET` | `/{$}`, `/{bucket}/...` | optional | Workspace HTML UI for clean bucket URLs |
 
-`GET /api/stashes` returns:
+### Content origin
+
+Only these routes are registered on the content origin when split:
+
+- `GET /health`, `/robots.txt`, `/favicon.svg`, `/favicon.ico`
+- `GET /s/{bucket}/{path}` viewer, `GET /_assets/location.js`
+- `GET /_open` (view-grant handshake; sets `stache_view` cookie)
+- `GET /api/access`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/file` (+ `HEAD`)
+- `PUT /api/fs/file`, `POST /api/fs/dir`, `/api/fs/move`, `/api/fs/copy`, `DELETE /api/fs`
+- `POST /api/fs/sqlite/query`, `/api/fs/sqlite/exec`
+- `GET /api/search`
+
+Shell-only endpoints (buckets, shares, tokens, state/comments/collab, history, Lua, MCP, auth/OAuth) return `404` on the content origin. Requests to an unknown host on the dispatcher return `421`.
+
+## Buckets
+
+```http
+GET /api/buckets
+→ {"buckets":[{"slug":"team","title":"Team","description":"","admins":{"emails":["*@1984.vc"],"roles":[]},"createdAt":"...","updatedAt":"...","isAdmin":true}],"canCreate":true}
+```
+
+`POST /api/buckets` (instance admin) body:
 
 ```json
 {
-  "stashes": [
-    {
-      "name": "q4-review",
-      "space": "1984",
-      "spaceName": "1984",
-      "spaceUrl": "/?space=1984",
-      "title": "Q4 review",
-      "description": "Numbers and next steps",
-      "kind": "markdown",
-      "folder": "robots/vla",
-      "folderUrl": "/?space=1984&folder=robots%2Fvla",
-      "tags": [],
-      "buildId": "abc123",
-      "builtAt": "2026-12-10T00:00:00.000Z",
-      "url": "/s/q4-review/",
-      "visibility": "private"
-    }
-  ],
-  "spaces": [
-    { "id": "1984", "name": "1984", "kind": "team", "allowPublic": true, "count": 1 }
-  ],
-  "space": "1984",
-  "folders": [
-    { "path": "robots", "count": 3 },
-    { "path": "robots/vla", "count": 2 }
-  ],
-  "folder": null,
-  "signedIn": true,
-  "admin": true,
-  "viewer": { "email": "you@example.com", "name": "You", "admin": true }
+  "slug": "team",
+  "title": "Team",
+  "description": "Shared workspace",
+  "admins": { "emails": ["*@1984.vc"], "roles": [] }
 }
 ```
 
-`?space=<id>` scopes the listing and folder tree to one space; omit it for all
-visible spaces. `?space=me` means the caller's Personal space. `folders` only
-includes folders that hold at least one stache you may see, with a recursive
-count and ancestors included. `GET /api/stashes?space=1984&folder=robots/vla`
-returns just that folder's staches (the `folders` tree is still complete). An
-invalid folder filter is a `400`, an invisible space is a `404`. Anonymous
-callers get a `401`; nothing is listed until sign-in.
+`GET /api/buckets/{bucket}` returns `{"bucket": {...}}`. `PATCH /api/buckets/{bucket}` accepts partial `{title, description, admins}` and requires bucket manager rights (bucket admin or instance admin). Creating requires at least one admin email or role.
 
-## Filesystem API (admins)
+## Filesystem API
 
-The admin filesystem is rooted at `/` in R2. Admins have full access to every
-path; non-admins only see shared staches (`/s/<slug>/`). Any directory can be
-shared as a stache; sharing exposes its entire subtree with one access rule,
-and sharing a directory inside another shared directory returns `409
-nested_share` (no nested staches). Storage lives under `fs/dirs/`, `fs/files/`
-and `fs/shares/<slug>.json`. See [docs/filesystem.md](filesystem.md) for the
-model and examples.
+All operations are bucket-scoped. See [`docs/filesystem.md`](filesystem.md) for path rules and examples.
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/fs/list?path=/dir` | Entries of a directory |
-| `GET` | `/api/fs/stat?path=/x` | File/directory metadata and share status |
-| `GET`, `PUT` | `/api/fs/file?path=/x` | Read/stream or write bytes |
-| `POST` | `/api/fs/dir` | Create directory `{path}` |
-| `POST` | `/api/fs/move` | `{from,to}` |
-| `POST` | `/api/fs/copy` | `{from,to,recursive}` |
-| `DELETE` | `/api/fs?path=/x&recursive=1` | Delete file or subtree |
-| `GET`, `POST` | `/api/shares` | List or create/update a share |
-| `GET`, `PATCH`, `DELETE` | `/api/shares/:slug` | Read/update/unshare a stache |
-
-Share fields: `path`, optional `slug`/`exact`, `title`, `description`, `entry`,
-`entryMode`, `kind` (`auto|app|markdown|static|file|collection`), `tags`,
-`public`, `access`, `state`, `csp`. Public staches keep the `/s/<slug>/...`
-URLs, state stays at `/api/stashes/<slug>/state`, and versions/comments resolve
-the shared directory by slug.
-
-## Spaces (legacy)
-
-Spaces are the previous top-level container model; existing space-scoped data
-and endpoints remain readable, but new work uses the admin filesystem and
-directory shares.
-
-- **Personal** (`kind: "personal"`) is provisioned for admins on sign-in and
-  lazily on `GET /api/spaces` or `--space me`. It is owner-only, invisible to
-  other admins, and cannot be deleted.
-- **Team** (`kind: "team"`) is created and managed by global admins. Its access
-  rules use email globs and broker roles.
-- `allowPublic` is a kill switch for public links: `public: true` on a stache
-  only works when its space also allows public links.
-- `search` is reserved for AI Search (`enabled`, `status`, `syncInterval`,
-  `ocr`); it stays disabled until the deployment configures search.
-
-```json
-POST /api/spaces
-{ "id": "1984", "name": "1984", "access": { "emails": ["*@1984.vc"] }, "allowPublic": true }
+```http
+GET /api/fs/list?bucket=team&path=/crm
+→ {"bucket":"team","path":"/crm","parent":"/","share":{...}|null,"entries":[{"name":"vc.sqlite","path":"/crm/vc.sqlite","type":"file","size":123,"contentType":"application/vnd.sqlite3","updatedAt":"..."}]}
 ```
 
-Response `201` includes `accessSummary`, `count`, `url` and `deletable`.
-`DELETE /api/spaces/:id` refuses a non-empty space (`409`) unless `?force=1`;
-the space record is deleted first so a partial failure fails closed. Personal
-spaces are never deletable.
-
-## Search (admins only)
-
-AI Search is deliberately **admin-only**: non-admins get `403`, and the UI/CLI
-hide it. An admin searches the staches they can read, including their own
-Personal space but never another admin's.
-
-```bash
-GET /api/search?q=vla+calibration&space=1984&limit=10
-GET /api/search?q=board+deck&folder=robots&stash=q4-review-a3f9
+```http
+GET /api/fs/stat?bucket=team&path=/crm/vc.sqlite
+→ {"bucket":"team","name":"vc.sqlite","path":"/crm/vc.sqlite","type":"file","size":123,"contentType":"...","sha256":"...","updatedAt":"...","share":"","shareInfo":null}
 ```
 
-- `q` is required (max 500 characters); `limit` is 1–50 (default 10).
-- Omit `space` to search every space the admin can read (max 50 spaces); pass
-  `space=me` for Personal.
-- Results contain `space`, `spaceName`, `stash`, `title`, `folder`, `path`,
-  `url`, `score` and `snippet`.
-- A `.md` hit opens its rendered `.html` page, and the source/rendered pair is
-  deduplicated.
-- Each space has its own index. New uploads appear after the 15-minute sync or
-  `POST /api/spaces/:id/search/sync`; deletes and narrowed access apply
-  immediately because every hit is re-checked against the current manifest.
-- `GET /api/spaces/:id/search` returns index status/counts; `POST
-  …/search/sync` accepts one manual sync per 30 seconds.
-- Disabling `search.enabled` on a space deletes its instance so extracted text
-  is purged.
+Write file:
 
-Search is off unless the deployment sets `SEARCH_ENABLED=1` and binds an AI
-Search namespace (`ai_search_namespaces`). Anonymous callers get `401`; an
-admin on a deployment without search gets `503`.
+```http
+PUT /api/fs/file?bucket=team&path=/crm/notes.md
+Content-Type: text/markdown; charset=utf-8
+If-Match: "<expected sha256>"         # optional CAS; "" asserts non-existence
+If-None-Match: *                       # optional create-only
+```
 
-## Folders
+Response: `{"bucket":"team","file":{"path":"crm/notes.md","size":12,"sha256":"...","contentType":"..."}}` with `ETag: "<sha256>"`. Conflict returns `409` with `{"error":"conflict","message":"...","path":"/crm/notes.md","expected":"...","actual":"..."}`.
 
-Folders organize staches **inside** a space; they are never part of a stache's
-URL and never cross spaces. Every stache keeps `/s/:name/` forever, so moving
-one never breaks a link, copies R2 objects, or changes its permissions or state
-document.
+Directory/move/copy/delete:
 
-- Paths nest up to **4** levels: `team/robots/vla`.
-- Paths are normalized: trimmed, lowercased, accents stripped, and spaces or
-  underscores become `-`. Empty string or `/` means the root.
-- A folder exists only because a stache is in it; there are no empty-folder
-  objects. A folder that only holds staches you may not see is invisible.
-- `PATCH /api/stashes/:name` with `{"folder":"robots/vla"}` moves one stache
-  within its space; `{"folder":""}` moves it back to the root.
-- `POST /api/folders/move` requires `space`, e.g.
-  `{"space":"1984","from":"robots","to":"robotics"}`; `to: ""` moves it to the
-  root. Every affected stache is depth-checked before the first write, so a
-  rename cannot half-apply. A folder move never crosses spaces.
-- Permissions and state stay with the stache and are never inherited from a
-  folder.
+```http
+POST /api/fs/dir
+{"bucket":"team","path":"/docs/sub"}
 
-The home page browses a folder with `/?space=1984&folder=robots/vla`. The folder
-tree is derived from the manifests the caller may see, so it needs no separate
-storage.
+POST /api/fs/move
+{"bucket":"team","from":"/docs/a.md","to":"/docs/b.md"}
+// or cross-bucket (admin on both):
+{"from_bucket":"team","from":"/docs/a.md","to_bucket":"mdp","to":"/archive/a.md"}
 
-## Creating and naming
+POST /api/fs/copy
+{"bucket":"team","from":"/docs","to":"/docs-copy","recursive":true}
+
+DELETE /api/fs?bucket=team&path=/docs/b.md&recursive=1
+```
+
+`DELETE` on a non-empty directory without `recursive=1` returns `409 not_empty`. Non-admin share writers cannot delete or move the shared root.
+
+Lua:
+
+```http
+POST /api/fs/lua
+{"bucket":"team","code":"assert(fs.write('/notes/todo.md','# Todo'))","dry_run":false,"timeout_ms":5000}
+→ {"output":"","written":[...],"committed":true,"dryRun":false}
+```
+
+`dry_run: true` executes and returns outputs without committing. Timeouts are capped at 15000 ms; output at 256 KiB.
+
+## SQLite API
+
+```http
+POST /api/fs/sqlite/query
+{"bucket":"team","path":"/crm/vc.sqlite","sql":"SELECT name FROM partners WHERE active = ?","params":["1"],"max_rows":500}
+→ {"path":"/crm/vc.sqlite","sha256":"...","columns":["name"],"rows":[["Ada"]],"rowCount":1,"truncated":false}
+```
+
+```http
+POST /api/fs/sqlite/exec
+{"bucket":"team","path":"/crm/vc.sqlite","sql":"INSERT INTO partners (name) VALUES (?)","params":["Grace"],"create":false,"expected_sha256":"..."}
+→ {"path":"/crm/vc.sqlite","sha256":"...","size":123456,"rowsAffected":1,"lastInsertRowid":7}
+```
+
+- Read-only queries: 10s timeout, default 500 rows, max 5000, max SQL 64 KiB.
+- Execs wrap all statements in an automatic transaction; do not include `BEGIN`/`COMMIT`/`ROLLBACK`. `create: true` creates the DB (and parent dirs). `expected_sha256` enforces CAS; `""` means the file must not exist.
+- The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction/savepoint statements inside user SQL.
+
+## Shares API
+
+`GET /api/shares?bucket=team` requires bucket admin and returns `{"bucket":"team","shares":[shareSummary...]}`.
+
+`POST /api/shares` creates a share if absent or updates the existing share on that path (status `201` created, `200` updated):
 
 ```json
-POST /api/stashes
 {
-  "space": "1984",            // optional; defaults to "me" (Personal)
-  "name": "Q4 review",        // optional; also accepts "seed"
-  "title": "Q4 review",
-  "description": "Numbers and next steps",
-  "tags": ["board"],
-  "folder": "team/robots/vla",
+  "bucket": "team",
+  "path": "/crm",
+  "slug": "team-crm",
+  "title": "CRM",
+  "description": "",
+  "kind": "auto",
+  "entry": "",
+  "entryMode": "auto",
+  "tags": [],
+  "access": {
+    "public": false,
+    "members": false,
+    "emails": ["*@1984.vc"],
+    "roles": [],
+    "write": false
+  },
   "public": false,
-  "exact": false,
-  "access": { "members": true, "emails": ["*@example.com"] }
+  "state": {
+    "enabled": true,
+    "maxBytes": 262144,
+    "write": { "public": false, "members": false, "emails": ["admin@1984.vc"], "roles": [] }
+  },
+  "csp": { "mode": "artifact", "scriptHashes": [], "connect": [], "images": [] }
 }
 ```
 
-Response `201`:
+- `slug` is optional; auto-generated from bucket+path. Slugs are globally unique across buckets. Changing a slug later returns `400`.
+- `kind`: `auto`, `app`, `markdown`, `static`, `file`, or `collection`.
+- `entryMode`: `auto` or `pinned` (with `entry`); `entry` is stored without a leading slash.
+- `public: bool` is shorthand for `access.public`. `access.write` controls read & write sharing.
+- Overlapping shares return `409 nested_share`. Sharing requires an existing directory (`404` otherwise).
 
-```json
-{
-  "name": "q4-review-a3f9",
-  "space": "1984",
-  "title": "Q4 review",
-  "folder": "team/robots/vla",
-  "url": "/s/q4-review-a3f9/",
-  "upload": { "method": "PUT", "path": "/api/stashes/q4-review-a3f9/files/<path>" },
-  "source": "upload",
-  "visibility": "private"
-}
+Response shape (`shareSummary`): `{bucket, slug, path, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/`. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
+
+`GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; slug/path immutable), `DELETE /api/shares/{slug}` (removes share metadata only; returns `{"unshared":true,"share":{...}}`).
+
+## State API
+
+State is stored per share in `<share-dir>/.stache/state.db`; `slug` comes from the share. Default `state.enabled` is true; state max size defaults to 256 KiB (configurable via `state.maxBytes`).
+
+```http
+GET /api/stashes/team-crm/state
+→ {"value":{...},"version":7,"updatedAt":"2026-12-15T00:00:00Z","updatedBy":"you@example.com"}
+ETag: "7"
+
+PUT /api/stashes/team-crm/state
+If-Match: "7"
+{"known":{"ada":true}}
+→ 200 with updated document, or 412 {"error":"conflict"} on version mismatch
+
+PATCH /api/stashes/team-crm/state
+{"theme":"dark"}                 # RFC 7396 merge patch
+
+DELETE /api/stashes/team-crm/state   # resets value to null
 ```
 
-`space` must be a space the caller can write: an admin's Personal space, or a
-team space. An unknown or invisible space is a `404`; a non-admin is a `403`.
+State write authorization: bucket admin, share writer, or `state.write` rule match. Cookie/view mutations need `X-Stache-CSRF: 1`; read-only tokens are blocked. `If-Match` is also accepted via `?ifMatch=7`; quotes/weak prefixes are tolerated. Disabled state returns `403 {"error":"state_disabled"}`.
 
-Names are **seeds**, not leases. `exact: true` uses the name verbatim only when
-it is a valid slug and free; otherwise the request falls back to a suffixed
-slug. `exact` applies to an explicit `name`/`seed`; a title-only create always
-gets a suffix.
+## Comments API
 
-`title` is the label people see; it is not the URL. Set it at create time, or
-change it later with `PATCH /api/stashes/:name` and
-`{"title": "Robot sim report"}`. An empty title displays the slug. An upload
-only fills a title when the stache has none, so a rename is never undone by a
-later push.
+Comments are stored in the same per-share state database.
 
-A new stache is visible to members by default. The creator gets
-`state.write.emails = [their email]`; everyone else needs an explicit grant.
-Admin rights do not imply state-write rights.
+```http
+GET /api/stashes/team-crm/comments
+→ {"comments":[{"id":"...","file":"vc.sqlite","anchor":"","body":"...","authorEmail":"you@example.com","authorName":"You","createdAt":"...","resolvedAt":null,"resolvedBy":null}]}
 
-## Uploading files
+POST /api/stashes/team-crm/comments
+{"body":"Check the ARR chart","file":"notes.md","anchor":"## Summary"}
+→ 201 {"comment":{...}}
 
-```bash
-PUT /api/stashes/:name/files/assets/logo.png
-Content-Type: image/png
-Authorization: Bearer …
+PATCH /api/stashes/team-crm/comments/{id}
+{"resolved":true}
+→ 200 {"comment":{...}}
 ```
 
-- One file per request; the body is stored as-is.
-- Paths may contain folders, up to 8 segments of 128 characters.
-- Re-uploading a path replaces that object; other files stay.
-- `.md` / `.markdown` is rendered **next to its source** with the doc template:
-  `index.md` → `index.html`, `notes/plan.md` → `notes/plan.html`,
-  `notes/index.md` → `notes/index.html`. The raw markdown is also served, and
-  relative `.md` links in the rendered page become `.html`. Front matter
-  `title`/`description` are used while the stache has no title yet.
-- `.html` is served as-is; inline script hashes are added to the stache CSP. An
-  omitted title is taken from the document's `<title>`.
-- Limits: 50 MB per file, 500 files / 500 MB per stache.
-- Uploading a `.md` into a stache that already has a live editor document resets
-  that document and reloads open editors.
-- Deleting a `.md` also deletes the page rendered from it.
+Listing requires share read access; adding/resolving requires an authenticated reader and CSRF for cookie/view sessions. `body` is required.
 
-Overwrites take an optional compare-and-swap precondition:
-
-```bash
-PUT /api/stashes/:name/files/notes.md
-If-Match: "abc123def456"
-```
-
-`If-Match` accepts the manifest `buildId` (quoted, weak `W/"…"`, or bare). A
-stale value returns `409` with the current `buildId` and `builtAt`, so an agent
-can re-read instead of clobbering a newer human edit. Uploads without the
-header keep the old last-write-wins behaviour.
-
-### Versions
-
-The 10 most recent snapshots are kept per stache, under
-`spaces/<space>/stashes/<name>/versions/<id>/` (one `meta.json` plus the
-snapshotted files). They are bounded and cheap:
-
-- A snapshot is taken automatically **only when an existing file is replaced or
-  deleted** through `PUT`/`DELETE /api/stashes/:name/files/…`, MCP file tools
-  (`edit_file`, `write_file`, `edit_csv`, `update_stache`), plus an explicit
-  `POST /api/stashes/:name/versions` (the browser's **Save version** button).
-  No-op MCP edits return `unchanged: true` and do not create a snapshot.
-- The editor never snapshots per keystroke or per debounced save.
-- Restoring a version snapshots the current bytes first (reason `restore`), so a
-  restore is itself undoable.
-- Pruning happens on write; the manifest stays the only stache index.
-
-```bash
-GET  /api/stashes/q4-review/versions
-POST /api/stashes/q4-review/versions           {"path":"notes.md","label":"before rewrite"}
-POST /api/stashes/q4-review/versions/<id>/restore
-```
-
-### Comments
-
-Review notes live in the stache's `StashState` Durable Object, not in R2: they
-are discussion, not published content. Signed-in readers can read the notes and
-add one (never anonymous, even for a public stache); a note may point at a file
-(`file`) and a heading or text quote (`anchor`). Resolving/reopening is open to
-readers, deleting is limited to the author or an admin. The frame shows a
-`Comments (N)` drawer and “Copy for agent” appends the open-note count, so an
-agent can pick up review feedback:
-
-```bash
-GET   /api/stashes/q4-review/comments
-POST  /api/stashes/q4-review/comments  {"body":"Check the ARR chart","file":"notes.md"}
-PATCH /api/stashes/q4-review/comments/<id>  {"resolved":true}
-```
-
-### Landing page and folder view
-
-A bare `/s/:name/` is derived from the file **set**, not upload order:
+## Collaboration (WebSocket)
 
 ```text
-pinned entry?            → that path
-root index.html?         → index.html
-only one file?           → that file
-exactly one document?    → that document (a .md lands on its .html)
-otherwise                → the folder view
+GET /api/stashes/{slug}/collab?path=<relative path inside share>
 ```
 
-Documents are `.md` / `.markdown`, `.html` / `.htm` and `.pdf`. Images, fonts,
-CSS, JS and archives never count, and a generated `.html` page is not counted as
-a second document next to its `.md` source. A stache with no landing page has
-`kind: "collection"`. `/s/:name/?view=files` always opens the folder view, and
-every directory with files below it gets the same list instead of a 404.
+- Requires authentication and write access (`share.access.write` or bucket admin) and rejects non-matching `Origin`.
+- Binary frames use Yjs sync (`0`) and awareness (`1`) message encodings; text frames are JSON control messages (`hello`, `seed`, `seeded`, `can_seed`, `snapshot`, `flush`, `saved`, `external_update`, `error`).
+- First eligible client seeds the Yjs document from the Markdown file; markdown snapshots are debounced (~2s) and flushed to disk preserving YAML frontmatter. External file edits reset the room and broadcast `external_update`.
 
-Pin the landing page when a link must keep showing the same file:
+## Search API
 
-```bash
-PATCH /api/stashes/:name
-{"entryMode": "pinned", "entry": "report.pdf"}
-
-PATCH /api/stashes/:name
-{"entryMode": "pinned", "entry": ""}          # pin the folder view
-
-PATCH /api/stashes/:name
-{"entryMode": "auto"}                          # derive it from the files
+```http
+GET /api/search?bucket=team&q=roadmap&path=/crm&include=*.md&limit=50&case=1&regex=1
+→ {"bucket":"team","query":"roadmap","matches":[{"path":"/crm/plan.md","line":12,"text":"Roadmap ..."}],"truncated":false}
 ```
 
-The entry path must exist. A `.md` path is accepted and stored as its rendered
-`.html`. `entryMode` defaults to `auto` for manifests created before it existed,
-so an ordinary push never silently unpins an admin's choice.
+- Requires read access to the base `path` (default `/`). Anonymous callers may search public shares only if the path is covered by a public share.
+- Literal matching by default; `regex=1` enables RE2 regex; `case=1` enables case-sensitive matching.
+- `limit` defaults to 50, max 200. Uses `rg` when installed, otherwise a Go fallback. Hidden paths (`.stache`, `.git`, `.env`, `.dev.vars`, `.npmrc`, `.gitignore`) are always excluded and include globs cannot bypass that.
 
-## State
+## History API
 
-```json
-{
-  "value": { "known": { "ada": true } },
-  "version": 7,
-  "updatedAt": "2026-12-09T18:18:33.491Z",
-  "updatedBy": "you@example.com"
-}
+Git history is per bucket; disabled if `STACHE_GIT_HISTORY=0` or `git` is unavailable.
+
+```http
+GET /api/history?bucket=team&limit=30&path=/crm
+→ {"bucket":"team","enabled":true,"entries":[{"sha":"...","shortSha":"...","timestamp":"...","message":"auto: snapshot"}]}
+
+POST /api/history/commit
+{"bucket":"team","message":"checkpoint"}
+→ {"bucket":"team","committed":true,"sha":"..."}
+
+GET /api/history/show?bucket=team&sha=<sha>&path=/crm/vc.sqlite
+→ file bytes (text/plain)
+
+POST /api/history/restore
+{"bucket":"team","sha":"<sha>","path":"/crm/README.md"}
+→ {"bucket":"team","restored":true,"sha":"<new commit sha>"}
 ```
 
-- `PUT` replaces the document; `PATCH` applies an RFC 7396 merge patch;
-  `DELETE` sets it to `null`.
-- The `ETag` is `"v<version>"`. Send `If-Match: "v7"` for compare-and-swap.
-- A stale version returns `412` with the current document.
-- Cookie-authenticated writes need `X-Stache-CSRF: 1` and a matching `Origin`.
-  Bearer writes do not.
-- `GET …/state/audit?limit=50` returns the last writes (500 kept).
-- Limits: `state.maxBytes` (default 256 KiB, hard max 4 MiB), 120 writes per
-  identity per minute.
+History endpoints require bucket admin (`POST` requires CSRF for cookie/view sessions). SHAs must be 7–40 lowercase hex chars. Restore commits current state first as `auto: pre-restore snapshot`.
 
-Browser SDK:
+## Remote MCP (`/mcp`)
 
-```html
-<script src="/sdk/v1.js"></script>
-<script>
-  const doc = await Stache.get();
-  await Stache.update((value) => ({ ...value, votes: (value?.votes ?? 0) + 1 }));
-  await Stache.patch({ theme: "dark" });
-  const stop = Stache.subscribe((value) => render(value));
-</script>
-```
+`POST /mcp` is a stateless Streamable HTTP JSON-RPC 2.0 endpoint. It accepts only `Authorization: Bearer …` (personal token, OAuth access token, or static admin token) — browser session cookies are never accepted.
 
-`Stache.update(fn)` retries `412` by re-reading and applying `fn` again.
+Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`; notifications return `202 Accepted`.
+
+- `initialize` returns protocol version `2025-03-26`, `serverInfo` named `stache`, tool/resource capabilities, and instructions describing buckets, shares, SQLite/Lua, and the embedded app guide.
+- Resource `stache://guides/apps` returns the `stache-apps` skill markdown. MCP tool `get_guide` (`{"topic":"apps"}`) returns the same content.
+- Session/auth failures return `401` with `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_ORIGIN>/.well-known/oauth-protected-resource"`.
+
+### Tools
+
+| Tool | Arguments (highlights) |
+| --- | --- |
+| `get_guide` | `topic` (`apps`) |
+| `list_buckets`, `create_bucket`, `update_bucket` | bucket admin/instance admin rules; `slug`, `title`, `description`, `admins` |
+| `ls`, `stat`, `mkdir`, `rm` | `bucket`, `path` (+ `recursive` for `rm`) |
+| `mv`, `cp` | `from`, `to`, optional `bucket` or `from_bucket`/`to_bucket`, `recursive` for `cp` |
+| `read_file`, `write_file`, `edit_file` | `bucket`, `path`; `write_file` supports `expected_sha256`, `create_only`; `edit_file` supports `old_text`, `new_text`, `replace_all`, `expected_sha256` |
+| `glob_files`, `grep_files` | `bucket`, `pattern`, `path`, `include`, `case_sensitive`, `literal`, `limit` |
+| `run_lua` | `bucket`, `code`, `dry_run`, `timeout_ms` |
+| `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256` |
+| `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `list_shares` takes `bucket` |
+| `get_state`, `put_state`, `patch_state`, `reset_state` | share `slug`, value/patch, optional `if_match` |
+| `list_comments`, `add_comment`, `resolve_comment` | share `slug`, `id`, `file`, `anchor`, `body`, `resolved` |
+
+Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkdir`, `mv`, `cp`, `rm`, `write_file`, `edit_file`, `run_lua`, `sqlite_exec`, share/state/comment mutations) with an error mentioning read-only.
+
+### OAuth 2.1 for MCP
+
+- `GET /.well-known/oauth-protected-resource` returns resource `<PUBLIC_ORIGIN>/mcp` and authorization server `<PUBLIC_ORIGIN>`.
+- `GET /.well-known/oauth-authorization-server` advertises authorize/token/register/revoke endpoints, `code` + `refresh_token` grants, `S256` PKCE, and `none` token auth.
+- `POST /oauth/register` accepts `{client_name, redirect_uris}` (max 10 URIs, max 10,000 clients, 60 registrations/minute). Redirect URIs must be HTTPS, loopback HTTP (`localhost`, `127.0.0.1`, `::1`), or native app schemes; `javascript:`, `data:`, `file:`, fragments, and userinfo are rejected.
+- `GET /oauth/authorize` requires a signed-in session, validates the client + exact redirect URI + PKCE S256 challenge, and renders a consent page with a signed, 10-minute `csrf_token` and clickjacking headers.
+- `POST /oauth/authorize` verifies the consent token, origin, client, redirect URI, and parameters, then redirects to the client with `code` and `state` (or `error=access_denied`).
+- `POST /oauth/token` (form-encoded):
+  - `grant_type=authorization_code` with `code`, `client_id`, `redirect_uri`, `code_verifier` → `{access_token:"stache_at_…", refresh_token:"stache_rt_…", token_type:"Bearer", expires_in:3600, scope}`
+  - `grant_type=refresh_token` with `refresh_token`, optional `client_id` → rotated pair. Reusing an already-rotated refresh token revokes the whole token family.
+- `POST /oauth/revoke` revokes the supplied token (`token=...`).
 
 ## Errors
 
 | Status | Error codes | Meaning |
 | --- | --- | --- |
-| `400` | `bad_request`, `invalid_name` | Malformed JSON, bad path or size |
-| `401` | `unauthorized` | No credential, or an anonymous listing/search request |
-| `403` | `forbidden`, `csrf` | Not an admin, outside the space, no access, no write grant, wrong origin/CSRF |
-| `404` | `not_found`, `state_disabled` | Unknown stache, file, space or route |
-| `405` | `method_not_allowed` | Wrong method; `Allow` is set |
-| `412` | `conflict` | `If-Match` did not match |
-| `413` | `too_large` | File or state over the limit |
-| `429` | `rate_limited` | State write budget exhausted; back off |
-| `500` | `server_error` | Unexpected failure |
-
-A private stache requested without credentials returns `401`, with a markdown /
-JSON / HTML body depending on `Accept`. It includes the access rule, the login
-URL, the device-auth endpoint and CLI instructions. Files requested by an
-anonymous browser are not redirected to a login page.
+| `400` | `bad_request`, `sqlite_error`, `invalid_request`, `invalid_client`, `invalid_redirect_uri`, `invalid_grant`, `unsupported_grant_type`, `invalid_client_metadata`, `authorization_pending`, `expired_token` | Malformed request, invalid path, bad SQL/script, expired/unknown device or OAuth code |
+| `401` | `unauthorized`, `invalid_view_grant`, `expired` | Missing/invalid credentials or view grant; sign-in required |
+| `403` | `forbidden`, `csrf`, `state_disabled` | Not admin/allowed, cross-origin/CSRF failure, read-only token, or state disabled |
+| `404` | `not_found`, `bucket_not_found`, `invalid_grant` | Unknown bucket/path/share/route/device code |
+| `405` | `method_not_allowed` | Wrong HTTP method |
+| `409` | `conflict`, `already_exists`, `not_empty`, `nested_share` | CAS/create-only conflict, path/filename conflict, non-empty directory, overlapping shares |
+| `412` | `conflict` | State `If-Match`/version mismatch |
+| `413` | `too_large` | Body/file/state exceeds limit |
+| `421` | `unknown host` | Request host does not match configured shell/content origin |
+| `429` | `slow_down` | OAuth client registration rate limit |
+| `500` | `internal`, `server_error` | Unexpected failure |
+| `503` | `auth_not_configured`, `history_disabled` | Missing Google/OAuth config or git history disabled |
 
 ## Serving behavior
 
-- Paths are decoded and normalized segment by segment; `..`, encoded
-  separators, null bytes and backslashes are rejected.
-- Directory indexes, markdown pretty URLs (`/s/x/page` → `page.html`), SPA
-  fallback and `404.html` work. A directory without `index.html` gets the
-  folder view, and `?view=files` forces it everywhere.
-- `Range` and `If-None-Match` are supported, so PDFs and video seek.
-- HTML staches are served with a strict CSP and external links rewritten to
-  open in a new tab.
-- In the shell, `/s/:name/?raw=1` serves the file directly (bypassing the frame)
-  to signed-in viewers with access.
-
-## Remote MCP (`/mcp`)
-
-`POST /mcp` is a stateless Streamable HTTP MCP endpoint (JSON-RPC 2.0) served
-directly by the Worker on the shell origin.
-
-- **Auth:** `Authorization: Bearer …` only (never browser cookies). Accepts
-  OAuth 2.1 `stache_mcp_…` tokens bound to `<origin>/mcp`, personal `stache_…`
-  tokens, or broker JWTs in broker mode. Unauthenticated `POST`/`GET /mcp`
-  returns `401` with `WWW-Authenticate: Bearer realm="stache",
-  resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
-- **OAuth 2.1:** Supports RFC 9728 / RFC 8414 discovery, RFC 7591 Dynamic Client
-  Registration, Authorization Code + PKCE (`S256`), 1-hour access tokens, and
-  30-day rotating single-use refresh tokens (replay revokes the grant family).
-  Connected clients can be revoked at `/settings/tokens` or via `POST /oauth/revoke`.
-- **Scopes:** `stache:read` and `stache:write`. Scopes only narrow an account's
-  live permissions (`canRead`, `canWrite`, `canWriteState`, `isAdmin`).
-- **Tools:** `list_spaces`, `list_staches`, `get_stache`, `read_file` (with
-  optional 1-based `offset`/`limit` line slicing), `glob_files`, `grep_files`,
-  `edit_file`, `write_file`, `query_csv`, `edit_csv`, `search_staches`,
-  `publish_stache` (one-shot create + multi-file upload with optional
-  `provenance: { agent, sourceUrl }`), `update_stache` (metadata + files +
-  `ifMatch`), `delete_stache`, `get_state`, `patch_state`, `list_comments`,
-  `add_comment`, `resolve_comment`, `list_versions`, `restore_version`.
-- **Agent file tools:** `glob_files` matches file paths from the cached
-  `StashRegistry` listing (no R2 body reads; generated `.html` mirrors of `.md`
-  are omitted). `grep_files` scans text files directly from R2 in parallel
-  (skipping binaries, files over 1 MiB and generated `.html`; up to 400
-  candidate files per call, with `truncated` and a hint when narrowed filters
-  are needed). `read_file`, `edit_file`, `write_file`, `query_csv` and
-  `edit_csv` are permission-checked (`canRead`/`canWrite`) and all writes route
-  through `applyFileChanges` with version snapshots, auto-rendered markdown and
-  optional `ifMatch` CAS. `glob_files` matching supports `*`, `**`, `?`,
-  `[abc]` / `[!abc]` and `{a,b}`; patterns without `/` match basenames, and
-  invalid patterns return `bad_request`. `edit_file` uses exact
-  `oldString`/`newString` (unique unless `replaceAll: true`), `edits[]`, or
-  `append`/`prepend`. `read_file` slices preserve CRLF line endings so copied
-  text matches in `edit_file`.
-  `query_csv`/`edit_csv` implement generic RFC 4180 CSV (first row is header;
-  `edit_csv` supports `addColumns`, `updates` by 1-based data row, `deleteRows`,
-  keyed `upsert`, and `append`; delimiter, BOM, line endings and trailing
-  newline are preserved; unclosed quotes are rejected as `bad_request`).
-  No-op edits return `unchanged: true` without creating a version snapshot;
-  `write_file` accepts up to 10 MiB per MCP call.
-- **Resources:** `stache://guide` and `stache://{name}/{path}`.
-
-## Live editing (WebSocket)
-
-`GET /api/stashes/:name/collab` upgrades to a WebSocket. It is admin-only and
-origin-checked.
-
-- Binary frames use `y-protocols` framing: message `0` is Yjs sync, `1` is
-  awareness.
-- Text frames are JSON control: `hello`, `seed`, `seeded`, `snapshot`, `flush`,
-  `saved`, `external_update`, `error`.
-- Exactly one connection may seed a fresh document; concurrent openers wait for
-  it. If the underlying `.md` is missing from R2, the server sends an `error`
-  instead of seeding an empty document.
-- Markdown snapshots are debounced and written to R2 by a Durable Object alarm,
-  and flushed immediately on `POST …/collab/flush` (the **Done** button).
-- Front matter is stripped before the editor and re-attached on save.
+- Paths are normalized segment by segment; `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected. `.stache` is blocked for non-admin reads and writes; bucket admins can read metadata but not write it via FS APIs.
+- `GET /s/<bucket>` redirects to `/s/<bucket>/`; directory paths redirect to a trailing slash.
+- Directory requests render `index.html`, `index.md`, `index.markdown`, or `README.md`, else a directory listing; `?view=files` forces the listing.
+- Markdown is rendered per request with Goldmark GFM; `?raw=1` serves raw bytes.
+- HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.
+- `GET /robots.txt` disallows crawling (`User-agent: * / Disallow: /`).
+- `GET /cli` serves a zero-dependency Node script driven by `STACHE_ORIGIN`, `STACHE_TOKEN`, and `STACHE_BUCKET`, supporting `buckets`, `ls`, `cat`, `put`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, and `unshare`.

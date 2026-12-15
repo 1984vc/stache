@@ -1,74 +1,74 @@
 # Contributing
 
-Thanks for taking a look. stache is a small project with a strong preference for
-boring, reversible changes.
+Thanks for taking a look. stache is a small project with a strong preference for boring, reversible changes.
 
 ## Development
 
 ```bash
-npm install
-cp .dev.vars.example .dev.vars
-npm run dev
+npm ci
+npm run build:ui
+go build -o stache ./cmd/stache
+
+ADMIN_EMAILS=you@example.com DEV_MODE=1 PUBLIC_ORIGIN=http://127.0.0.1:8080 \
+  ./stache serve -listen 127.0.0.1:8080 -data ./data
 ```
 
-Then sign in at `http://localhost:8787/dev/login?email=you@example.com&next=/`.
+Then sign in at `http://127.0.0.1:8080/dev/login?email=you@example.com&next=/` and create a bucket:
+
+```bash
+./stache bucket create --data ./data --slug team --title Team --admins '*@example.com'
+```
 
 Useful checks before opening a pull request:
 
 ```bash
-npm run typecheck
-npm test
+go vet ./...
+go test ./...
+go test -race ./...
+npm run build:ui
 ```
 
-Both are also run by CI. There is no linter or formatter step; match the style of
-the file you are editing.
+CI runs the UI build, `go test -race ./...`, and a static Linux binary build. Match the style of the file you are editing.
 
 ## What to work on
 
 - Bug reports and small fixes are always welcome.
-- For a larger feature, open an issue first so we can agree on the shape. The
-  project deliberately avoids a plugin system, a client framework and a database.
+- For a larger feature, open an issue first so we can agree on the shape. The project deliberately avoids a plugin system, a client framework, and an external database.
 - Security reports go through [`SECURITY.md`](SECURITY.md), not a public issue.
 
 ## Ground rules
 
-- **R2 stays the source of truth.** Do not add a second index that has to be
-  kept in sync.
-- **Keep the Worker dependency-free** beyond the current tree. The editor is the
-  one place where a client bundle is allowed.
-- **Fail closed.** New permission checks should deny by default and be explicit
-  about who is allowed.
-- **Update the docs and tests** when behavior changes. `README.md`, `docs/api.md`
-  and `docs/architecture.md` are part of the product.
-- **No secrets in the repo.** `.dev.vars`, `.env`, account IDs and tokens stay
-  local. If you find one committed, report it privately.
+- **Plain files stay the source of truth.** Do not add a second index that has to be kept in sync with bucket files, `.stache/bucket.json`, or `.stache/share.json`.
+- **Keep the binary boring.** No new always-on service or external database. Storage is the filesystem plus per-share/auth SQLite files; optional `git` and `rg` are external tools with graceful fallbacks.
+- **Fail closed.** New permission checks should deny by default and be explicit about who is allowed. View grants must stay scoped to bucket + path and never expose `.stache`.
+- **SQLite stays sandboxed.** Route all user SQL through `internal/sqlitefs`; do not open user databases directly.
+- **Update the docs and tests** when behavior changes. `README.md`, `AGENTS.md`, `docs/api.md`, `docs/architecture.md`, `docs/filesystem.md`, `docs/buckets.md`, and `docs/self-hosting.md` are part of the product. Keep `/llms.txt` and MCP tool definitions in sync with new tools.
+- **No secrets in the repo.** `.env`, `.dev.vars`, tokens, OAuth client secrets, and snapshot contents stay local. If you find one committed, report it privately.
 
-## Editor changes
+## UI and editor changes
 
-`editor/` is bundled into `src/generated/editor-assets.ts` by
-`scripts/build-editor.mjs`. Do not edit `src/generated/` by hand. The
-`predev`, `pretest`, `pretypecheck` and `predeploy` hooks rebuild it, so
-`npm test` and `npm run deploy` are enough.
+`ui/` (workspace app) and `editor/` (TipTap + Yjs client) are bundled by `scripts/build-ui.mjs` into `internal/ui/dist/{app,editor}.{js,css}` and `index.html`, which are embedded into the Go binary. Do not edit `internal/ui/dist/` by hand; run `npm run build:ui`.
+
+Hero/guide copy for agents lives in `internal/guides/stache-apps.md` and is embedded at build time.
 
 ## Commit style
 
-Short imperative subjects, lowercase, no prefix conventions. Examples from the
-history:
+Short imperative subjects, lowercase, no prefix conventions. Examples from the history:
 
 ```text
-editor: open the collab socket with the page's own scheme
-auth: default login and personal access tokens to 30 days
-serve: open external links in new tab across all HTML stashes
+security: sandbox SQLite, scope view grants, enforce CSRF/OAuth checks, and harden search/sessions
+feat(apps): expose path-scoped FS and SQLite APIs on content origin
+docs: rewrite README and add Instabox snapshot on every deploy
 ```
 
-Explain the failure mode in the body when it is not obvious. A commit that fixes
-a bug should say what was broken and why the fix is safe.
+Explain the failure mode in the body when it is not obvious. A commit that fixes a bug should say what was broken and why the fix is safe.
 
 ## Pull request checklist
 
-- [ ] `npm run typecheck` passes
-- [ ] `npm test` passes
+- [ ] `go vet ./...` passes
+- [ ] `go test ./...` (and ideally `go test -race ./...`) passes
+- [ ] `npm run build:ui` passes if UI/editor assets changed
 - [ ] New behavior is covered by a test, or the reason it cannot be is in the PR
 - [ ] User-facing copy says "stache"/"staches", not "stash"
-- [ ] Docs updated if routes, config or permissions changed
-- [ ] No credentials, account IDs or `.dev.vars` content
+- [ ] Docs, `/llms.txt`, and MCP tool descriptions updated if routes, config, or permissions changed
+- [ ] No credentials, account IDs, `.env`, or `.dev.vars` content
