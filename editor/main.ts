@@ -10,6 +10,7 @@ import StarterKit from "@tiptap/starter-kit";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import { TableKit } from "@tiptap/extension-table";
+import Image from "@tiptap/extension-image";
 import { Markdown, MarkdownManager } from "@tiptap/markdown";
 import Collaboration from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
@@ -71,6 +72,7 @@ function buildExtensions(withHistory = false) {
     TaskList,
     TaskItem.configure({ nested: true }),
     TableKit.configure({ table: { resizable: false } }),
+    Image.configure({ inline: false, allowBase64: true }),
     Markdown.configure({ indentation: { style: "space", size: 2 } }),
   ];
 }
@@ -282,10 +284,19 @@ export interface StartLocalEditorOptions {
   onStatus?: (status: ProviderStatus, detail?: string) => void;
 }
 
+function splitFrontmatter(md: string): { frontmatter: string; body: string } {
+  const m = md.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  if (!m) return { frontmatter: "", body: md };
+  return { frontmatter: m[0], body: md.slice(m[0].length) };
+}
+
 export async function startLocalMarkdownEditor(options: StartLocalEditorOptions): Promise<StacheEditorHandle> {
   const { mount, toolbar, initialMarkdown, onSave } = options;
   const extensions = buildExtensions(true);
   const manager = new MarkdownManager({ extensions });
+
+  let { frontmatter, body: initialBody } = splitFrontmatter(initialMarkdown);
+  const fullMarkdown = (body: string) => (frontmatter ? frontmatter + "\n" + body.replace(/^\r?\n+/, "") : body);
 
   let lastSaved = initialMarkdown;
   let pending: string | null = null;
@@ -328,13 +339,13 @@ export async function startLocalMarkdownEditor(options: StartLocalEditorOptions)
   const editor = new Editor({
     element: mount,
     extensions,
-    content: manager.parse(initialMarkdown),
-    autofocus: "end",
+    content: manager.parse(initialBody),
+    autofocus: false,
     editorProps: {
       attributes: { class: "stache-editor", spellcheck: "true" },
     },
     onUpdate: ({ editor: instance }) => {
-      const md = manager.serialize(instance.getJSON());
+      const md = fullMarkdown(manager.serialize(instance.getJSON()));
       if (md !== lastSaved) scheduleSave(md);
     },
   });
@@ -389,15 +400,17 @@ export async function startLocalMarkdownEditor(options: StartLocalEditorOptions)
     if (!panel) return;
     const ta = panel.querySelector("textarea")!;
     if (panel.hidden) {
-      ta.value = manager.serialize(editor.getJSON());
+      ta.value = fullMarkdown(manager.serialize(editor.getJSON()));
       panel.hidden = false;
       const scroll = document.querySelector(".ed-scroll");
       if (scroll instanceof HTMLElement) scroll.hidden = true;
       raw.classList.add("on");
     } else {
       const edited = ta.value;
-      if (edited !== manager.serialize(editor.getJSON())) {
-        editor.commands.setContent(manager.parse(edited));
+      const split = splitFrontmatter(edited);
+      frontmatter = split.frontmatter;
+      if (edited !== fullMarkdown(manager.serialize(editor.getJSON()))) {
+        editor.commands.setContent(manager.parse(split.body));
         scheduleSave(edited);
       }
       panel.hidden = true;
@@ -436,12 +449,12 @@ export async function startLocalMarkdownEditor(options: StartLocalEditorOptions)
           return;
         }
       }
-      const md = manager.serialize(editor.getJSON());
+      const md = fullMarkdown(manager.serialize(editor.getJSON()));
       pending = null;
       await doSave(md);
     },
     markdown() {
-      return manager.serialize(editor.getJSON());
+      return fullMarkdown(manager.serialize(editor.getJSON()));
     },
   };
 }

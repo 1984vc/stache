@@ -1265,8 +1265,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         const seg = el("div", { class: "seg" });
         const modes: { id: "preview" | "edit" | "raw"; label: string }[] = isMd
           ? [
-              { id: "preview", label: "Preview" },
               { id: "edit", label: "Edit" },
+              { id: "preview", label: "Preview" },
               { id: "raw", label: "Raw" },
             ]
           : [
@@ -1630,7 +1630,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   async function navigate(
     bucketSlug: string,
     targetPath: string,
-    mode: "preview" | "edit" | "raw" = "preview",
+    mode?: "preview" | "edit" | "raw",
     push = true,
   ) {
     await cleanupEditor();
@@ -1640,7 +1640,6 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     const bucketChanged = !activeBucket || activeBucket.slug !== bucket.slug;
     activeBucket = bucket;
     activePath = normalizeFsPath(targetPath);
-    activeMode = mode;
 
     // Determine dir vs file
     let isDir = activePath === "/";
@@ -1655,6 +1654,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       }
     }
     activeIsDir = isDir;
+    activeMode = mode ?? (!isDir && isMarkdownPath(activePath) ? "edit" : "preview");
 
     const targetUrl = workspaceUrl(bucket.slug, activePath);
     if (push && location.pathname !== targetUrl) {
@@ -1680,7 +1680,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       if (p) {
         const b = buckets.find((x) => x.slug.toLowerCase() === p.bucket.toLowerCase());
         if (b) {
-          void navigate(b.slug, p.rel, "preview", true);
+          void navigate(b.slug, p.rel, undefined, true);
           return;
         }
       }
@@ -1690,12 +1690,12 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   window.addEventListener("popstate", () => {
     const p = parseWorkspaceLocation(buckets);
     if (p) {
-      void navigate(p.bucket, p.rel, "preview", false);
+      void navigate(p.bucket, p.rel, undefined, false);
     }
   });
 
   if (activeBucket) {
-    await navigate(activeBucket.slug, activePath, "preview", false);
+    await navigate(activeBucket.slug, activePath, undefined, false);
   } else {
     renderSpacesList();
     renderHeader();
