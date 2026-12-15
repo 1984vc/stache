@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/1984vc/1984-stache/internal/guides"
 	"github.com/1984vc/1984-stache/internal/lua"
 )
 
@@ -15,12 +16,27 @@ func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
 }
 
+func (s *Server) handleAppsSkill(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = w.Write([]byte(guides.AppsSkillMarkdown))
+}
+
 func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	guide := fmt.Sprintf(`# Stache Agent Guide
 
 Origin: %s
 MCP endpoint: %s/mcp (Streamable HTTP JSON-RPC 2.0, Bearer token or OAuth 2.1)
+Interactive Apps Skill: %s/skills/stache-apps/SKILL.md (alias: /guides/apps; MCP tool: get_guide; MCP resource: stache://guides/apps)
+
+## Building Interactive HTML + SQLite Apps
+
+Before building a dashboard, CRM, tracker, directory, or interactive viewer in Stache, read the embedded **stache-apps** skill at:
+- HTTP: GET %s/skills/stache-apps/SKILL.md (or GET %s/guides/apps)
+- MCP tool: get_guide (topic: "apps")
+- MCP resource: stache://guides/apps
+
+It documents the zero-build single-file index.html + *.sqlite pattern, self-discovering paths, same-origin auth/CSRF/CAS rules, data modeling conventions, and a copy-pasteable dark-mode CSS + JS starter kit.
 
 ## Model
 
@@ -51,7 +67,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 
 ## MCP Tools
 
-- Buckets: list_buckets, create_bucket, update_bucket
+- Buckets & Guides: list_buckets, create_bucket, update_bucket, get_guide (returns the embedded stache-apps skill; also exposed as MCP resource stache://guides/apps)
 - Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
 - Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_lua
 - SQLite files: sqlite_query, sqlite_exec
@@ -76,7 +92,8 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
 - GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}
-`, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
+- GET /skills/stache-apps/SKILL.md (alias /guides/apps)  embedded skill & starter kit for zero-build HTML + SQLite apps
+`, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
 	_, _ = w.Write([]byte(guide))
 }
 

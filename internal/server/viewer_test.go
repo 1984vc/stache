@@ -270,3 +270,26 @@ func TestShareReadOnlyAndWritePermissionsIncludingSQLite(t *testing.T) {
 		t.Fatalf("expected 404 for /api/shares on content host, got %d", rec.Code)
 	}
 }
+
+func TestAppsSkillHTTPEndpoints(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity { return nil })
+
+	for _, p := range []string{"/skills/stache-apps/SKILL.md", "/guides/apps"} {
+		rec := doReq(srv, "GET", "stache.example.com", p, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET %s: expected 200, got %d", p, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/markdown") {
+			t.Fatalf("GET %s: expected text/markdown, got %q", p, ct)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "name: stache-apps") || !strings.Contains(body, "X-Stache-CSRF") {
+			t.Fatalf("GET %s: missing expected skill content", p)
+		}
+	}
+
+	rec := doReq(srv, "GET", "stache.example.com", "/llms.txt", nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/skills/stache-apps/SKILL.md") || !strings.Contains(rec.Body.String(), "stache://guides/apps") {
+		t.Fatalf("/llms.txt missing apps skill references: %d %s", rec.Code, rec.Body.String())
+	}
+}

@@ -156,6 +156,69 @@ func TestMCPSQLiteTools(t *testing.T) {
 	}
 }
 
+func TestMCPGuidesAndResources(t *testing.T) {
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+		AdminEmails:  []string{"admin@1984.vc"},
+	}
+	_ = cfg.Validate()
+	bm, err := buckets.New(cfg.DataDir, false)
+	if err != nil {
+		t.Fatalf("buckets.New: %v", err)
+	}
+	cache := state.NewCache()
+	defer cache.CloseAll()
+	h := New(cfg, bm, cache, func(r *http.Request) *Actor {
+		if r.Header.Get("Authorization") == "Bearer good" {
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
+		}
+		return nil
+	})
+	call := func(body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://stache.example.com/mcp", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer good")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// initialize advertises resources capability and points to stache://guides/apps + get_guide
+	rec := call(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"resources":{}`) || !strings.Contains(rec.Body.String(), `stache://guides/apps`) {
+		t.Fatalf("initialize missing resources/guide pointer: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// resources/list exposes stache://guides/apps
+	rec = call(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"uri":"stache://guides/apps"`) {
+		t.Fatalf("resources/list missing apps guide: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// resources/read returns the embedded stache-apps skill
+	rec = call(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": map[string]any{"uri": "stache://guides/apps"}})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "X-Stache-CSRF") || !strings.Contains(rec.Body.String(), "name: stache-apps") {
+		t.Fatalf("resources/read failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// resources/read with unknown URI returns JSON-RPC error
+	rec = call(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": map[string]any{"uri": "stache://guides/nope"}})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatalf("expected error for unknown resource URI: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// tools/call get_guide returns raw markdown skill
+	rec = call(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "get_guide", "arguments": map[string]any{"topic": "apps"}},
+	})
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) || !strings.Contains(rec.Body.String(), "name: stache-apps") {
+		t.Fatalf("get_guide tool failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestMCPBucketScopingAndCrossMove(t *testing.T) {
 	cfg := config.Config{
 		Listen:       "127.0.0.1:8080",

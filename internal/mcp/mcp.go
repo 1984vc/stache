@@ -15,6 +15,7 @@ import (
 
 	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/guides"
 	"github.com/1984vc/1984-stache/internal/lua"
 	"github.com/1984vc/1984-stache/internal/search"
 	"github.com/1984vc/1984-stache/internal/sqlitefs"
@@ -112,13 +113,62 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2025-03-26",
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "stache", "version": "0.3.0"},
-				"instructions":    "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and Lua tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec, run_lua, share_directory/update_share/unshare_directory, and state/comments tools. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins).",
+				"capabilities": map[string]any{
+					"tools":     map[string]any{},
+					"resources": map[string]any{},
+				},
+				"serverInfo":   map[string]any{"name": "stache", "version": "0.3.0"},
+				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and Lua tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec, run_lua, share_directory/update_share/unshare_directory, and state/comments tools. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins). When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
 			},
 		})
 	case "ping":
 		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
+	case "resources/list":
+		all := guides.All()
+		resList := make([]map[string]any, 0, len(all))
+		for _, g := range all {
+			resList = append(resList, map[string]any{
+				"uri":         g.URI,
+				"name":        g.Name,
+				"description": g.Description,
+				"mimeType":    g.MimeType,
+			})
+		}
+		writeJSON(w, http.StatusOK, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"resources": resList},
+		})
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0", ID: req.ID,
+				Error: &rpcError{Code: -32602, Message: "invalid params: uri is required"},
+			})
+			return
+		}
+		g, ok := guides.ByURI(strings.TrimSpace(params.URI))
+		if !ok {
+			writeJSON(w, http.StatusOK, rpcResponse{
+				JSONRPC: "2.0", ID: req.ID,
+				Error: &rpcError{Code: -32002, Message: "resource not found: " + params.URI},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"contents": []map[string]any{{
+					"uri":      g.URI,
+					"mimeType": g.MimeType,
+					"text":     g.Content,
+				}},
+			},
+		})
 	case "tools/list":
 		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}})
 	case "tools/call":
@@ -134,12 +184,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, isErr := h.callTool(r.Context(), actor, params.Name, params.Arguments)
-		rawText, _ := json.MarshalIndent(res, "", "  ")
+		var text string
+		if s, ok := res.(string); ok {
+			text = s
+		} else {
+			rawText, _ := json.MarshalIndent(res, "", "  ")
+			text = string(rawText)
+		}
 		writeJSON(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(rawText)}},
+				"content": []map[string]any{{"type": "text", "text": text}},
 				"isError": isErr,
 			},
 		})
@@ -304,6 +360,19 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 	}
 
 	switch name {
+	case "get_guide":
+		var a struct {
+			Topic string `json:"topic"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return fail(err)
+		}
+		g, ok := guides.ByTopic(strings.TrimSpace(a.Topic))
+		if !ok {
+			return fail(fmt.Errorf("unknown guide topic %q (available: apps)", a.Topic))
+		}
+		return g.Content, false
+
 	case "list_buckets":
 		list := h.buckets.AdminBuckets(actor.Email, actor.Roles)
 		if actor.Via == "admin-token" {
@@ -1029,6 +1098,7 @@ func toolDefinitions() []toolDef {
 	}}
 
 	return []toolDef{
+		{Name: "get_guide", Description: "Read an embedded Stache agent skill/guide (default topic: \"apps\" — the zero-build single-file HTML + SQLite app guide and starter kit). Call this before building an interactive app, CRM, tracker, or dashboard in Stache.", InputSchema: objSchema(map[string]any{"topic": map[string]any{"type": "string", "enum": []string{"apps"}, "description": "Guide topic (default: apps)"}})},
 		{Name: "list_buckets", Description: "List filesystem buckets you administer.", InputSchema: objSchema(map[string]any{})},
 		{Name: "create_bucket", Description: "Create a new independent bucket (instance admins only).", InputSchema: objSchema(map[string]any{"slug": str("Bucket slug (lowercase)"), "title": str("Display title"), "description": str("Description"), "admins": bucketSchema}, "slug")},
 		{Name: "update_bucket", Description: "Update a bucket's title, description, or admin list.", InputSchema: objSchema(map[string]any{"slug": str("Bucket slug"), "title": str("Display title"), "description": str("Description"), "admins": bucketSchema}, "slug")},

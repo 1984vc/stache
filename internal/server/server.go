@@ -98,6 +98,8 @@ func (s *Server) registerRoutes() {
 	// Agent surfaces (shell host only)
 	s.shellMux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 	s.shellMux.HandleFunc("GET /AGENTS.md", s.handleLLMsTxt)
+	s.shellMux.HandleFunc("GET /skills/stache-apps/SKILL.md", s.handleAppsSkill)
+	s.shellMux.HandleFunc("GET /guides/apps", s.handleAppsSkill)
 	s.shellMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
 	s.shellMux.HandleFunc("GET /cli", s.handleCLIScript)
 	s.contentMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
