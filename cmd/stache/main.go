@@ -38,6 +38,8 @@ func main() {
 
 	fs := flag.NewFlagSet("stache", flag.ExitOnError)
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "HTTP listen address (default loopback)")
+	contentListen := os.Getenv("STACHE_CONTENT_LISTEN")
+	fs.StringVar(&contentListen, "content-listen", contentListen, "optional separate HTTP listen address for content host")
 	fs.StringVar(&cfg.DataDir, "data", cfg.DataDir, "root data directory")
 	fs.StringVar(&cfg.PublicOrigin, "public-origin", cfg.PublicOrigin, "shell public origin")
 	fs.StringVar(&cfg.ContentOrigin, "content-origin", cfg.ContentOrigin, "content public origin")
@@ -74,10 +76,22 @@ func main() {
 		}
 	}
 
+	var handler http.Handler = srv
+	if contentListen != "" {
+		handler = srv.ShellHandler()
+	}
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           srv,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	var contentServer *http.Server
+	if contentListen != "" {
+		contentServer = &http.Server{
+			Addr:              contentListen,
+			Handler:           srv.ContentHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 	}
 
 	go func() {
@@ -87,6 +101,14 @@ func main() {
 			log.Fatalf("listen: %v", err)
 		}
 	}()
+	if contentServer != nil {
+		go func() {
+			log.Printf("stache content listener on http://%s", contentListen)
+			if err := contentServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("content listen: %v", err)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	log.Printf("shutting down...")
@@ -94,6 +116,11 @@ func main() {
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown error: %v", err)
+	}
+	if contentServer != nil {
+		if err := contentServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("content shutdown error: %v", err)
+		}
 	}
 }
 

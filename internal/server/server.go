@@ -174,6 +174,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.shellMux.ServeHTTP(w, r)
 }
 
+func (s *Server) ShellHandler() http.Handler   { return s.shellMux }
+func (s *Server) ContentHandler() http.Handler { return s.contentMux }
+
 func (s *Server) Close() {
 	if s.collab != nil {
 		s.collab.Close()
