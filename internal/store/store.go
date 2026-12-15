@@ -1,0 +1,1013 @@
+package store
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	metaDirName = ".stache"
+	shareFile   = "share.json"
+	stateDBName = "state.db"
+)
+
+var (
+	ErrInvalidPath = errors.New("invalid path")
+	ErrNotFound    = errors.New("not found")
+	ErrExists      = errors.New("already exists")
+	ErrNotEmpty    = errors.New("directory is not empty")
+	ErrNestedShare = errors.New("shares cannot be nested")
+	ErrBadRequest  = errors.New("bad request")
+)
+
+var slugRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$`)
+
+type Access struct {
+	Public  bool     `json:"public"`
+	Members bool     `json:"members"`
+	Emails  []string `json:"emails"`
+	Roles   []string `json:"roles"`
+}
+
+type StateConfig struct {
+	Enabled  bool    `json:"enabled"`
+	MaxBytes int     `json:"maxBytes"`
+	Write    *Access `json:"write"`
+}
+
+type CSP struct {
+	Mode         string   `json:"mode"`
+	ScriptHashes []string `json:"scriptHashes"`
+	Connect      []string `json:"connect"`
+	Images       []string `json:"images"`
+}
+
+type Share struct {
+	SchemaVersion int          `json:"schemaVersion"`
+	Slug          string       `json:"slug"`
+	Path          string       `json:"-"`
+	Title         string       `json:"title"`
+	Description   string       `json:"description"`
+	Kind          string       `json:"kind"`
+	Entry         string       `json:"entry"`
+	EntryMode     string       `json:"entryMode"`
+	Tags          []string     `json:"tags"`
+	Access        Access       `json:"access"`
+	State         StateConfig  `json:"state"`
+	CSP           CSP          `json:"csp"`
+	CreatedAt     string       `json:"createdAt"`
+	UpdatedAt     string       `json:"updatedAt"`
+}
+
+type ShareInput struct {
+	Slug        *string `json:"slug"`
+	Exact       bool    `json:"exact"`
+	Title       *string `json:"title"`
+	Description *string `json:"description"`
+	Entry       *string `json:"entry"`
+	EntryMode   *string `json:"entryMode"`
+	Kind        *string `json:"kind"`
+	Tags        *[]string `json:"tags"`
+	Access      *Access `json:"access"`
+	Public      *bool   `json:"public"`
+	State       *StateConfig `json:"state"`
+	CSP         *CSP    `json:"csp"`
+}
+
+type Entry struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Type        string `json:"type"`
+	Size        int64  `json:"size,omitempty"`
+	ContentType string `json:"contentType,omitempty"`
+	ModTime     string `json:"updatedAt,omitempty"`
+	Share       string `json:"share,omitempty"`
+}
+
+type Stat struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Type        string `json:"type"`
+	Size        int64  `json:"size,omitempty"`
+	ContentType string `json:"contentType,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ModTime     string `json:"updatedAt,omitempty"`
+	Share       string `json:"share,omitempty"`
+}
+
+type Store struct {
+	root      string
+	opMu      sync.Mutex
+	mu        sync.RWMutex
+	bySlug    map[string]*Share
+	byPath    map[string]*Share
+	evictHook func(absPrefix string)
+}
+
+func (s *Store) SetEvictHook(fn func(absPrefix string)) {
+	s.mu.Lock()
+	s.evictHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) evict(absPrefix string) {
+	s.mu.RLock()
+	fn := s.evictHook
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(absPrefix)
+	}
+}
+
+func New(root string) (*Store, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return nil, err
+	}
+	s := &Store{
+		root:   abs,
+		bySlug: map[string]*Share{},
+		byPath: map[string]*Share{},
+	}
+	if err := s.RefreshShares(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Root() string { return s.root }
+
+// CleanPath validates and normalizes a slash-separated path relative to the
+// filesystem root. The empty string is the root.
+func CleanPath(raw string, allowRoot bool) (string, error) {
+	value := strings.TrimSpace(raw)
+	value = strings.TrimPrefix(value, "/")
+	value = strings.TrimSuffix(value, "/")
+	if value == "" {
+		if allowRoot {
+			return "", nil
+		}
+		return "", ErrInvalidPath
+	}
+	parts := strings.Split(value, "/")
+	clean := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", ErrInvalidPath
+		}
+		if part == metaDirName || part == ".env" || part == ".dev.vars" || part == ".npmrc" || part == ".git" {
+			return "", ErrInvalidPath
+		}
+		if len(part) > 128 || strings.ContainsAny(part, "\\\x00\r\n") {
+			return "", ErrInvalidPath
+		}
+		clean = append(clean, part)
+	}
+	out := strings.Join(clean, "/")
+	if len(out) > 900 {
+		return "", ErrInvalidPath
+	}
+	return out, nil
+}
+
+func (s *Store) absPath(rel string) string {
+	if rel == "" {
+		return s.root
+	}
+	return filepath.Join(s.root, filepath.FromSlash(rel))
+}
+
+// resolveSafe rejects symlinks anywhere along the existing path.
+func (s *Store) resolveSafe(rel string) (string, error) {
+	if rel == "" {
+		return s.root, nil
+	}
+	current := s.root
+	for _, part := range strings.Split(rel, "/") {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return s.absPath(rel), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", ErrInvalidPath
+		}
+	}
+	return current, nil
+}
+
+func (s *Store) statRel(rel string) (fs.FileInfo, error) {
+	if rel == "" {
+		return os.Stat(s.root)
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return nil, err
+	}
+	return os.Lstat(s.absPath(rel))
+}
+
+func (s *Store) Exists(rel string) bool {
+	_, err := s.statRel(rel)
+	return err == nil
+}
+
+func (s *Store) IsDir(rel string) bool {
+	info, err := s.statRel(rel)
+	return err == nil && info.IsDir()
+}
+
+func (s *Store) List(rel string) ([]Entry, error) {
+	rel, err := CleanPath(rel, true)
+	if err != nil {
+		return nil, err
+	}
+	dirPath, err := s.resolveSafe(rel)
+	if err != nil {
+		return nil, err
+	}
+	items, err := os.ReadDir(dirPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	entries := make([]Entry, 0, len(items))
+	for _, item := range items {
+		name := item.Name()
+		if name == metaDirName {
+			continue
+		}
+		if item.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		childRel := name
+		if rel != "" {
+			childRel = rel + "/" + name
+		}
+		info, err := item.Info()
+		if err != nil {
+			continue
+		}
+		entry := Entry{
+			Name:    name,
+			Path:    childRel,
+			ModTime: info.ModTime().UTC().Format(time.RFC3339Nano),
+		}
+		if info.IsDir() {
+			entry.Type = "dir"
+			if share := s.ShareAtPath(childRel); share != nil {
+				entry.Share = share.Slug
+			}
+		} else {
+			entry.Type = "file"
+			entry.Size = info.Size()
+			entry.ContentType = ContentTypeFor(name)
+		}
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Type != entries[j].Type {
+			return entries[i].Type == "dir"
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries, nil
+}
+
+func (s *Store) Stat(rel string) (Stat, error) {
+	rel, err := CleanPath(rel, true)
+	if err != nil {
+		return Stat{}, err
+	}
+	info, err := s.statRel(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Stat{}, ErrNotFound
+		}
+		return Stat{}, err
+	}
+	name := filepath.Base(rel)
+	if rel == "" {
+		name = "/"
+	}
+	out := Stat{
+		Name:    name,
+		Path:    "/" + rel,
+		ModTime: info.ModTime().UTC().Format(time.RFC3339Nano),
+	}
+	if info.IsDir() {
+		out.Type = "dir"
+		if share := s.ShareAtPath(rel); share != nil {
+			out.Share = share.Slug
+		}
+		return out, nil
+	}
+	out.Type = "file"
+	out.Size = info.Size()
+	out.ContentType = ContentTypeFor(info.Name())
+	if data, err := os.ReadFile(s.absPath(rel)); err == nil {
+		sum := sha256.Sum256(data)
+		out.SHA256 = hex.EncodeToString(sum[:])
+	}
+	return out, nil
+}
+
+func (s *Store) MkdirAll(rel string) error {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return err
+	}
+	if s.Exists(rel) && !s.IsDir(rel) {
+		return ErrExists
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return err
+	}
+	return os.MkdirAll(s.absPath(rel), 0o755)
+}
+
+func (s *Store) WriteFile(rel string, data []byte, contentType string) (Stat, error) {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return Stat{}, err
+	}
+	if s.IsDir(rel) {
+		return Stat{}, ErrExists
+	}
+	parent := ""
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		parent = rel[:i]
+	}
+	if parent != "" {
+		if err := s.MkdirAll(parent); err != nil {
+			return Stat{}, err
+		}
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return Stat{}, err
+	}
+	if contentType == "" {
+		contentType = ContentTypeFor(rel)
+	}
+	if err := atomicWrite(s.absPath(rel), data, 0o644); err != nil {
+		return Stat{}, err
+	}
+	return s.Stat(rel)
+}
+
+func (s *Store) ReadFile(rel string) ([]byte, error) {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(s.absPath(rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	return data, err
+}
+
+func (s *Store) OpenFile(rel string) (*os.File, fs.FileInfo, error) {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := s.resolveSafe(rel); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.Open(s.absPath(rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func (s *Store) Move(from, to string) error {
+	from, err := CleanPath(from, false)
+	if err != nil {
+		return err
+	}
+	to, err = CleanPath(to, false)
+	if err != nil {
+		return err
+	}
+	if to == from {
+		return nil
+	}
+	if strings.HasPrefix(to+"/", from+"/") {
+		return ErrBadRequest
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if !s.Exists(from) {
+		return ErrNotFound
+	}
+	if s.Exists(to) {
+		return ErrExists
+	}
+	parent := parentPath(to)
+	if parent != "" && !s.IsDir(parent) {
+		return ErrNotFound
+	}
+	if _, err := s.resolveSafe(from); err != nil {
+		return err
+	}
+	if _, err := s.resolveSafe(to); err != nil {
+		return err
+	}
+	// Reject moves that would nest a share inside another share.
+	if err := s.checkMoveShares(from, to); err != nil {
+		return err
+	}
+	s.evict(s.absPath(from))
+	if err := os.Rename(s.absPath(from), s.absPath(to)); err != nil {
+		return err
+	}
+	return s.RefreshShares()
+}
+
+func (s *Store) checkMoveShares(from, to string) error {
+	shares := s.Shares()
+	var movedPaths []string
+	var otherPaths []*Share
+	for _, sh := range shares {
+		if sh.Path == from || strings.HasPrefix(sh.Path, from+"/") {
+			suffix := strings.TrimPrefix(sh.Path, from)
+			movedPaths = append(movedPaths, to+suffix)
+		} else {
+			otherPaths = append(otherPaths, sh)
+		}
+	}
+	for _, mp := range movedPaths {
+		for _, other := range otherPaths {
+			if overlaps(mp, other.Path) {
+				return fmt.Errorf("%w: moving would overlap %q at /%s", ErrNestedShare, other.Slug, other.Path)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) Copy(from, to string, recursive bool) error {
+	from, err := CleanPath(from, false)
+	if err != nil {
+		return err
+	}
+	to, err = CleanPath(to, false)
+	if err != nil {
+		return err
+	}
+	if from == to || strings.HasPrefix(to+"/", from+"/") {
+		return ErrBadRequest
+	}
+	if !s.Exists(from) {
+		return ErrNotFound
+	}
+	if s.Exists(to) {
+		return ErrExists
+	}
+	parent := parentPath(to)
+	if parent != "" && !s.IsDir(parent) {
+		return ErrNotFound
+	}
+	if _, err := s.resolveSafe(from); err != nil {
+		return err
+	}
+	if _, err := s.resolveSafe(to); err != nil {
+		return err
+	}
+	info, err := os.Lstat(s.absPath(from))
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return copyFile(s.absPath(from), s.absPath(to))
+	}
+	if !recursive {
+		entries, err := s.List(from)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			return ErrNotEmpty
+		}
+	}
+	return copyDir(s.absPath(from), s.absPath(to))
+}
+
+func (s *Store) Delete(rel string, recursive bool) error {
+	rel, err := CleanPath(rel, false)
+	if err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if _, err := s.resolveSafe(rel); err != nil {
+		return err
+	}
+	info, err := os.Lstat(s.absPath(rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		entries, err := os.ReadDir(s.absPath(rel))
+		if err != nil {
+			return err
+		}
+		visible := 0
+		for _, e := range entries {
+			if e.Name() != metaDirName {
+				visible++
+			}
+		}
+		if visible > 0 && !recursive {
+			return ErrNotEmpty
+		}
+		s.evict(s.absPath(rel))
+		if err := os.RemoveAll(s.absPath(rel)); err != nil {
+			return err
+		}
+	} else {
+		if err := os.Remove(s.absPath(rel)); err != nil {
+			return err
+		}
+	}
+	return s.RefreshShares()
+}
+
+func parentPath(rel string) string {
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		return rel[:i]
+	}
+	return ""
+}
+
+func atomicWrite(path string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".stache-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(to), ".stache-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, info.Mode().Perm())
+	return os.Rename(tmpName, to)
+}
+
+func copyDir(from, to string) error {
+	if err := os.MkdirAll(to, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == metaDirName || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		src := filepath.Join(from, entry.Name())
+		dst := filepath.Join(to, entry.Name())
+		if entry.IsDir() {
+			if err := copyDir(src, dst); err != nil {
+				return err
+			}
+		} else {
+			if err := copyFile(src, dst); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Shares
+// ---------------------------------------------------------------------------
+
+func (s *Store) RefreshShares() error {
+	stores := map[string]*Share{}
+	paths := map[string]*Share{}
+	err := filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if d.Name() == metaDirName {
+				sharePath := filepath.Join(path, shareFile)
+				data, readErr := os.ReadFile(sharePath)
+				if readErr == nil {
+					var share Share
+					if json.Unmarshal(data, &share) == nil && slugRe.MatchString(share.Slug) {
+						rel, relErr := filepath.Rel(s.root, filepath.Dir(path))
+						if relErr == nil {
+							rel = filepath.ToSlash(rel)
+							if rel == "." {
+								rel = ""
+							}
+							share.Path = rel
+							if _, duplicate := stores[share.Slug]; !duplicate {
+								copyShare := share
+								stores[share.Slug] = &copyShare
+								paths[rel] = &copyShare
+							}
+						}
+					}
+				}
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.bySlug = stores
+	s.byPath = paths
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) Shares() []*Share {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*Share, 0, len(s.bySlug))
+	for _, share := range s.bySlug {
+		copyShare := *share
+		out = append(out, &copyShare)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out
+}
+
+func (s *Store) ShareAtPath(path string) *Share {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if share, ok := s.byPath[path]; ok {
+		copyShare := *share
+		return &copyShare
+	}
+	return nil
+}
+
+func (s *Store) ResolveShare(pathOrSlug string) *Share {
+	value := strings.TrimSpace(pathOrSlug)
+	if value == "" {
+		return nil
+	}
+	s.mu.RLock()
+	if share, ok := s.bySlug[value]; ok {
+		copyShare := *share
+		s.mu.RUnlock()
+		return &copyShare
+	}
+	if path, err := CleanPath(value, true); err == nil {
+		if share, ok := s.byPath[path]; ok {
+			copyShare := *share
+			s.mu.RUnlock()
+			return &copyShare
+		}
+	}
+	s.mu.RUnlock()
+	return nil
+}
+
+func (s *Store) StateDBPath(share *Share) string {
+	return filepath.Join(s.absPath(share.Path), metaDirName, stateDBName)
+}
+
+func (s *Store) shareMetadataDir(path string) string {
+	return filepath.Join(s.absPath(path), metaDirName)
+}
+
+func (s *Store) writeShareFile(share *Share) error {
+	dir := s.shareMetadataDir(share.Path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(share, "", "  ")
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	return atomicWrite(filepath.Join(dir, shareFile), body, 0o644)
+}
+
+func slugify(value string) string {
+	value = strings.ToLower(value)
+	var b strings.Builder
+	lastDash := false
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 48 {
+		out = strings.Trim(out[:48], "-")
+	}
+	if out == "" {
+		return "files"
+	}
+	return out
+}
+
+func randomSuffix() string {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	buf := make([]byte, 4)
+	_, _ = rand.Read(buf)
+	for i := range buf {
+		buf[i] = alphabet[int(buf[i])%len(alphabet)]
+	}
+	return string(buf)
+}
+
+func overlaps(a, b string) bool {
+	if a == b || a == "" || b == "" {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func validateSlug(slug string) error {
+	if !slugRe.MatchString(slug) {
+		return fmt.Errorf("%w: slug must be lowercase letters, digits, dots, underscores or dashes", ErrBadRequest)
+	}
+	return nil
+}
+
+func applyShareInput(existing *Share, input ShareInput, actor string) *Share {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var share Share
+	if existing != nil {
+		share = *existing
+		share.Tags = append([]string(nil), existing.Tags...)
+		share.Access.Emails = append([]string(nil), existing.Access.Emails...)
+		share.Access.Roles = append([]string(nil), existing.Access.Roles...)
+		if existing.State.Write != nil {
+			w := *existing.State.Write
+			w.Emails = append([]string(nil), w.Emails...)
+			w.Roles = append([]string(nil), w.Roles...)
+			share.State.Write = &w
+		}
+		share.CSP.ScriptHashes = append([]string(nil), existing.CSP.ScriptHashes...)
+		share.CSP.Connect = append([]string(nil), existing.CSP.Connect...)
+		share.CSP.Images = append([]string(nil), existing.CSP.Images...)
+	} else {
+		share = Share{
+			SchemaVersion: 1,
+			Kind:          "auto",
+			EntryMode:     "auto",
+			Access:        Access{Members: true, Emails: []string{}, Roles: []string{}},
+			State: StateConfig{
+				Enabled:  true,
+				MaxBytes: 256 * 1024,
+				Write:    &Access{Emails: []string{actor}, Roles: []string{}},
+			},
+			CSP:       CSP{Mode: "artifact", ScriptHashes: []string{}, Connect: []string{}, Images: []string{}},
+			CreatedAt: now,
+		}
+	}
+	if input.Title != nil {
+		share.Title = strings.TrimSpace(*input.Title)
+	}
+	if input.Description != nil {
+		share.Description = strings.TrimSpace(*input.Description)
+	}
+	if input.Entry != nil {
+		share.Entry = strings.TrimPrefix(*input.Entry, "/")
+	}
+	if input.EntryMode != nil {
+		if *input.EntryMode != "auto" && *input.EntryMode != "pinned" {
+			return nil
+		}
+		share.EntryMode = *input.EntryMode
+	}
+	if input.Kind != nil {
+		switch *input.Kind {
+		case "auto", "app", "markdown", "static", "file", "collection":
+			share.Kind = *input.Kind
+		default:
+			return nil
+		}
+	}
+	if input.Tags != nil {
+		share.Tags = append([]string{}, (*input.Tags)...)
+	}
+	if input.Access != nil {
+		share.Access = *input.Access
+		share.Access.Emails = append([]string{}, input.Access.Emails...)
+		share.Access.Roles = append([]string{}, input.Access.Roles...)
+	}
+	if input.Public != nil {
+		share.Access.Public = *input.Public
+	}
+	if input.State != nil {
+		share.State = *input.State
+		if share.State.MaxBytes == 0 {
+			share.State.MaxBytes = 256 * 1024
+		}
+	}
+	if input.CSP != nil {
+		share.CSP = *input.CSP
+	}
+	share.UpdatedAt = now
+	return &share
+}
+
+func (s *Store) ShareDirectory(path string, input ShareInput, actor string) (Share, bool, error) {
+	path, err := CleanPath(path, true)
+	if err != nil {
+		return Share{}, false, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if !s.IsDir(path) {
+		return Share{}, false, ErrNotFound
+	}
+	existing := s.ShareAtPath(path)
+	var slug string
+	created := false
+	if existing != nil {
+		slug = existing.Slug
+		if input.Slug != nil && *input.Slug != "" && *input.Slug != existing.Slug {
+			return Share{}, false, fmt.Errorf("%w: directory is already shared as %q", ErrBadRequest, existing.Slug)
+		}
+	} else {
+		created = true
+		if input.Slug != nil && strings.TrimSpace(*input.Slug) != "" {
+			slug = strings.TrimSpace(*input.Slug)
+			if err := validateSlug(slug); err != nil {
+				return Share{}, false, err
+			}
+			if s.ResolveShare(slug) != nil {
+				return Share{}, false, fmt.Errorf("%w: slug already exists", ErrExists)
+			}
+		} else {
+			base := slugify(filepath.Base(path))
+			if input.Exact && s.ResolveShare(base) == nil {
+				slug = base
+			} else {
+				slug = base + "-" + randomSuffix()
+			}
+		}
+		for _, other := range s.Shares() {
+			if overlaps(path, other.Path) {
+				return Share{}, false, fmt.Errorf("%w: overlaps %q at /%s", ErrNestedShare, other.Slug, other.Path)
+			}
+		}
+	}
+	share := applyShareInput(existing, input, actor)
+	if share == nil {
+		return Share{}, false, fmt.Errorf("%w: invalid share fields", ErrBadRequest)
+	}
+	if created {
+		share.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	share.SchemaVersion = 1
+	share.Slug = slug
+	share.Path = path
+	if share.Title == "" {
+		if base := filepath.Base(path); path != "" && base != "." {
+			share.Title = base
+		} else {
+			share.Title = "Files"
+		}
+	}
+	if err := s.writeShareFile(share); err != nil {
+		return Share{}, false, err
+	}
+	if err := s.RefreshShares(); err != nil {
+		return Share{}, false, err
+	}
+	return *s.ResolveShare(slug), created, nil
+}
+
+func (s *Store) UpdateShare(pathOrSlug string, input ShareInput, actor string) (Share, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	existing := s.ResolveShare(pathOrSlug)
+	if existing == nil {
+		return Share{}, ErrNotFound
+	}
+	if input.Slug != nil && *input.Slug != "" && *input.Slug != existing.Slug {
+		return Share{}, fmt.Errorf("%w: changing slug is not supported", ErrBadRequest)
+	}
+	share := applyShareInput(existing, input, actor)
+	if share == nil {
+		return Share{}, fmt.Errorf("%w: invalid share fields", ErrBadRequest)
+	}
+	share.Path = existing.Path
+	share.Slug = existing.Slug
+	share.SchemaVersion = 1
+	if err := s.writeShareFile(share); err != nil {
+		return Share{}, err
+	}
+	if err := s.RefreshShares(); err != nil {
+		return Share{}, err
+	}
+	return *s.ResolveShare(share.Slug), nil
+}
+
+func (s *Store) Unshare(pathOrSlug string) (Share, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	share := s.ResolveShare(pathOrSlug)
+	if share == nil {
+		return Share{}, ErrNotFound
+	}
+	if err := os.Remove(filepath.Join(s.shareMetadataDir(share.Path), shareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Share{}, err
+	}
+	if err := s.RefreshShares(); err != nil {
+		return Share{}, err
+	}
+	return *share, nil
+}
