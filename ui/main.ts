@@ -2034,25 +2034,26 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         );
       }
 
-      right.append(
-        el(
-          "button",
-          {
-            class: "btn sm",
-            onClick: () => {
-              if (isFilesView) {
-                void goTo(folderPath, "", true);
-              } else {
-                void goTo(folderPath, "?view=files", true);
-              }
-            },
-          },
-          isFilesView ? "View" : "Files",
-        ),
-      );
-
+      const folderRel = isDir ? rel : parentDir(rel);
       if (adminBucket) {
-        right.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, rel) }, "Workspace"));
+        right.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
+      } else {
+        right.append(
+          el(
+            "button",
+            {
+              class: "btn sm",
+              onClick: () => {
+                if (isFilesView) {
+                  void goTo(folderPath, "", true);
+                } else {
+                  void goTo(folderPath, "?view=files", true);
+                }
+              },
+            },
+            isFilesView ? "View" : "Files",
+          ),
+        );
       }
       right.append(el("a", { class: "btn sm", href: directSrc, target: "_blank", rel: "noopener" }, "Direct ↗"));
     }

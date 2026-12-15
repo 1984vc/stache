@@ -422,6 +422,10 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		return
 	}
 	base := publicPathURL(b.Slug, rel)
+	filesSuffix := ""
+	if r.URL.Query().Get("view") == "files" {
+		filesSuffix = "?view=files"
+	}
 	rows := make([]listingRow, 0, len(entries))
 	for _, e := range entries {
 		href := base + url.PathEscape(e.Name)
@@ -432,7 +436,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 			ModTime: formatViewerTime(e.ModTime),
 		}
 		if e.Type == "dir" {
-			row.Href += "/"
+			row.Href += "/" + filesSuffix
 			row.Meta = "Folder"
 		} else {
 			row.Meta = formatSize(e.Size)
@@ -447,7 +451,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 	var parentHref string
 	if rel != "" {
 		parent := parentOf(rel)
-		parentHref = publicPathURL(b.Slug, parent)
+		parentHref = publicPathURL(b.Slug, parent) + filesSuffix
 	}
 
 	title := b.Title
