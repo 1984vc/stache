@@ -227,4 +227,46 @@ func TestShareReadOnlyAndWritePermissionsIncludingSQLite(t *testing.T) {
 		[]byte(`{"bucket":"main","path":"/collab/app.sqlite","sql":"DELETE FROM items"}`), outsider); rec.Code != 403 {
 		t.Fatalf("expected 403 for outsider sqlite exec, got %d", rec.Code)
 	}
+
+	// 3. Content-origin HTML apps (staches.example.com) can call same-origin sqlite/query and sqlite/exec.
+	srvView := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "member-view" {
+			return &Identity{Email: "member@1984.vc", Name: "Member", Via: "view"}
+		}
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	if rec := doReq(srvView, "POST", "stache.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/app/crm.sqlite","create":true,"sql":"CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('init');"}`), admin); rec.Code != 200 {
+		t.Fatalf("seed app sqlite: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srvView, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/app","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[],"write":true}}`), admin); rec.Code != 201 {
+		t.Fatalf("share app rw: %d %s", rec.Code, rec.Body.String())
+	}
+	// Same-origin query on content host works.
+	if rec := doReq(srvView, "POST", "staches.example.com", "/api/fs/sqlite/query",
+		[]byte(`{"bucket":"main","path":"/app/crm.sqlite","sql":"SELECT v FROM t"}`),
+		map[string]string{"X-Test-User": "member-view"}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "init") {
+		t.Fatalf("content-origin sqlite query: %d %s", rec.Code, rec.Body.String())
+	}
+	// Mutation on content host without X-Stache-CSRF is rejected (403).
+	if rec := doReq(srvView, "POST", "staches.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/app/crm.sqlite","sql":"INSERT INTO t VALUES ('no-csrf')"}`),
+		map[string]string{"X-Test-User": "member-view", "Origin": "https://staches.example.com"}); rec.Code != 403 {
+		t.Fatalf("expected 403 without CSRF header on content host, got %d", rec.Code)
+	}
+	// Mutation on content host with X-Stache-CSRF: 1 succeeds.
+	if rec := doReq(srvView, "POST", "staches.example.com", "/api/fs/sqlite/exec",
+		[]byte(`{"bucket":"main","path":"/app/crm.sqlite","sql":"INSERT INTO t VALUES ('from-app')"}`),
+		map[string]string{"X-Test-User": "member-view", "Origin": "https://staches.example.com", "X-Stache-CSRF": "1"}); rec.Code != 200 {
+		t.Fatalf("content-origin sqlite exec: %d %s", rec.Code, rec.Body.String())
+	}
+	// Admin-only shell endpoints stay unavailable on content host.
+	if rec := doReq(srvView, "GET", "staches.example.com", "/api/shares?bucket=main", nil,
+		map[string]string{"X-Test-User": "member-view"}); rec.Code != 404 {
+		t.Fatalf("expected 404 for /api/shares on content host, got %d", rec.Code)
+	}
 }

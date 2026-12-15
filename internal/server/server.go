@@ -149,9 +149,22 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("PATCH /api/stashes/{slug}/comments/{id}", s.handleCommentPatch)
 	s.shellMux.HandleFunc("GET /api/stashes/{slug}/collab", s.handleCollabWS)
 
-	// Content host routes
+	// Content host routes (viewer + path-scoped data APIs for HTML artifacts)
 	s.contentMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
 	s.contentMux.HandleFunc("/s/", s.handleServeShare)
+	s.contentMux.HandleFunc("GET /api/access", s.handlePathAccess)
+	s.contentMux.HandleFunc("GET /api/fs/list", s.handleFSList)
+	s.contentMux.HandleFunc("GET /api/fs/stat", s.handleFSStat)
+	s.contentMux.HandleFunc("GET /api/fs/file", s.handleFSFileGet)
+	s.contentMux.HandleFunc("HEAD /api/fs/file", s.handleFSFileGet)
+	s.contentMux.HandleFunc("PUT /api/fs/file", s.handleFSFilePut)
+	s.contentMux.HandleFunc("POST /api/fs/dir", s.handleFSMkdir)
+	s.contentMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
+	s.contentMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
+	s.contentMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
+	s.contentMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
+	s.contentMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
+	s.contentMux.HandleFunc("GET /api/search", s.handleSearchAPI)
 
 	// In single-origin mode (local dev), expose content routes on shellMux as well.
 	if !s.cfg.SeparateContentHost() {

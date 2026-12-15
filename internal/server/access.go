@@ -206,7 +206,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 	}
 	id := s.authenticate(r)
 	if s.isBucketAdmin(b, id) {
-		if !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+		if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 			return nil, nil, "", false, false
 		}
 		rel, err := store.CleanPath(rawPath, allowRoot)
@@ -223,7 +223,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 	}
 	sh := b.Store.ShareForPath(rel)
 	if sh != nil && sh.Access.Write && accessAllows(sh.Access, id) {
-		if id != nil && !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+		if id != nil && !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 			return nil, nil, "", false, false
 		}
 		return b, id, rel, false, true
@@ -251,10 +251,10 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity
 	return id, true
 }
 
-func checkMutationAllowed(w http.ResponseWriter, r *http.Request, id *Identity, publicOrigin string) bool {
-	if id.Via == "cookie" || id.Via == "dev" {
+func checkMutationAllowed(w http.ResponseWriter, r *http.Request, id *Identity, expectedOrigin string) bool {
+	if id.Via == "cookie" || id.Via == "dev" || id.Via == "view" {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin != "" && !strings.EqualFold(origin, publicOrigin) {
+		if origin != "" && !strings.EqualFold(origin, expectedOrigin) {
 			writeJSON(w, http.StatusForbidden, map[string]string{
 				"error":   "forbidden",
 				"message": "Cross-origin writes are not allowed.",
@@ -270,6 +270,13 @@ func checkMutationAllowed(w http.ResponseWriter, r *http.Request, id *Identity, 
 		}
 	}
 	return true
+}
+
+func (s *Server) mutationOriginFor(r *http.Request, id *Identity) string {
+	if s.cfg.SeparateContentHost() && (id.Via == "view" || config.MatchHost(r.Host, s.cfg.ContentHost(), s.cfg.ContentScheme())) {
+		return s.cfg.ContentOrigin
+	}
+	return s.cfg.PublicOrigin
 }
 
 func (s *Server) requireAdminMutation(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
