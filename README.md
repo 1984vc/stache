@@ -3,446 +3,411 @@
 [![ci](https://github.com/1984vc/1984-stache/actions/workflows/ci.yml/badge.svg)](https://github.com/1984vc/1984-stache/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A self-hosted home for small artifacts.** Upload a file, get a URL, and decide
-who can see it. Markdown docs, single-file HTML, PDFs, decks, images — plus a
-little JSON state that a bot with a token can read.
+**A self-hosted filesystem for documents, apps, and agent workspaces — share a
+directory, get a URL.**
 
-No repository, no build step, no checkout. Content lives in Cloudflare R2; the
-Worker and its Durable Objects are stateless application code. The project is
-used in production at **https://stache.1984.vc**.
+stache is a single CGO-free Go binary backed by a regular directory on disk. The
+admin filesystem is the source of truth: upload files, render Markdown on the
+fly, edit collaboratively, run sandboxed Lua across multiple files, work with
+ordinary SQLite database files, and publish any directory as a **stache**
+(`/s/<slug>/`) with its own access rules.
+
+There is no cloud dependency. Content lives on your filesystem; per-stache
+SQLite files and git history live next to it. Two origins (a shell origin and a
+content origin) keep untrusted shared HTML away from your session, and two
+Cloudflare Tunnels can expose both without opening inbound ports.
 
 ```text
-client ──token──> Worker ──authz──> R2 (files + manifest)
-                              └───> Durable Object (state, live editing)
+browser / CLI / agent ──> shell origin / MCP / admin API
+                              │
+                              ├── regular files on disk (<data>)
+                              ├── <dir>/.stache/share.json + state.db
+                              ├── git history (auto-commit)
+                              └── content origin /s/<slug>/ (public or gated)
 ```
-
-![The stache index](docs/home.png)
 
 ## What you get
 
-- **An admin filesystem on R2.** The bucket root is `/`; directories nest
-  arbitrarily and files live inside them. Admins get the whole tree; no
-  per-directory or per-admin ACLs. Agents use ordinary filesystem tools
-  (`ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`,
-  `edit_file`, `glob_files`, `grep_files`).
-- **Share a directory, get a stache.** Sharing any directory makes it a stache
-  at `/s/<slug>/` and exposes its entire subtree — files and nested folders —
-  to whoever the share allows. One stache level: subdirectories inside a shared
-  directory are not separate staches. Moving a shared directory keeps its
-  slug/URL.
-- **Apps and docs.** A shared directory can hold markdown docs, images, PDFs
-  or a static HTML/JS app with JSON state (`Stache.get/patch/put/subscribe`)
-  and CSP config. Markdown is published next to its source (`notes/plan.md` →
-  `notes/plan.html`) and relative `.md` links keep working.
-- **Agent-first building and sharing.** Filesystem tools plus
-  `share_directory`, `update_share`, `unshare_directory`, `list_shares` on MCP,
-  the CLI and HTTP API let an agent build files and publish a directory in a
-  couple of calls.
-- **Private by default.** Share access can be public, members-only, email globs
-  (`*@example.com`), roles, or any combination.
-- **A JSON document per stache.** CAS (`If-Match`), merge patches, an audit log
-  and a browser SDK. Bots can read and write it with a token.
-- **Markdown that behaves like an app.** `.md` uploads are rendered with a doc
-  template, TOC and typography. Admins can edit in a TipTap multiplayer editor
-  backed by the stache's Durable Object.
-- **Admin-only AI Search.** Each space has its own Cloudflare AI Search index.
-  Admins can search passages across the staches they can read; every hit is
-  re-checked against the current manifest, so deletes and narrowed access apply
-  immediately.
-- **Remote MCP with OAuth 2.1.** Connect Claude, Claude Code, OpenCode, Codex or
-  Cursor to `/mcp` over Streamable HTTP. OAuth 2.1 + PKCE starts automatically
-  (or pass a Bearer token). Coding-agent file tools (`glob_files`, `grep_files`,
-  `read_file`, `edit_file`, `write_file`) and generic CSV tools (`query_csv`,
-  `edit_csv`) let an agent work on stache as a living workspace.
-- **Agent-first discovery.** `/llms.txt`, `AGENTS.md`, a standalone `/cli`, a
-  remote MCP server at `/mcp`, and a `401` that explains how to authenticate
-  instead of redirecting to a login page.
-- **Google OAuth built in.** Point it at a Google OAuth client and you are done.
-  (An OIDC-style broker mode is also supported for existing SSO deployments.)
-- **Runs on Cloudflare's free tier shape.** Workers, R2, SQLite Durable Objects.
-  No servers, no database to operate.
-
-![A stache in the shell](docs/stache.png)
+- **A real filesystem.** Admins get the whole tree under `/`: `ls`, `stat`,
+  `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`,
+  `glob_files`, `grep_files`. Files are plain files on disk — back them up, sync
+  them, or inspect them with normal tools.
+- **Share a directory, get a stache.** Sharing a directory creates one stache at
+  `/s/<slug>/` exposing its entire subtree. There are no nested shares; moving a
+  shared directory keeps its slug and moves its `.stache/` metadata with it.
+- **Private per-stache metadata.** Every shared directory has a hidden
+  `.stache/` directory containing `share.json` (title, entry, access control,
+  write grants, CSP) and `state.db`. Admins can list/read `.stache/` through the
+  admin filesystem API and MCP; public serving and non-admin listings never show
+  it. Settings are committed with the filesystem in git.
+- **SQLite files as first-class artifacts.** Keep a CRM, contacts list, or any
+  other SQLite database in the filesystem (e.g. `/crm/contacts.sqlite`) and let
+  agents query and update it with `sqlite_query` / `sqlite_exec`, the HTTP API,
+  or the `sqlite` module inside `run_lua`.
+- **Transactional scripting with Lua.** `run_lua` runs a sandboxed Lua script
+  with `fs`, `json`, `csv`, and `sqlite` modules. Multi-file transforms and
+  SQLite updates stage into one optimistic transaction and commit atomically or
+  roll back together on error/conflict.
+- **Optimistic concurrency.** Every file has a `sha256`; writes support
+  `expected_sha256` / `If-Match` and `create_only` / `If-None-Match: *`, returning
+  `409 Conflict` with the current hash on mismatch. SQLite writes support the
+  same `expected_sha256` CAS.
+- **Markdown rendered on the fly.** `.md` files are rendered with GFM tables and
+  front-matter titles, no sibling `.html` needed; `?raw=1` returns the source.
+- **Collaborative Markdown editing.** A TipTap + Yjs editor is embedded in the
+  binary and syncs over WebSocket (`/api/stashes/{slug}/collab`) using
+  `Deln0r/ygo`, with SQLite persistence and debounced Markdown flushes that
+  preserve front matter.
+- **Git history.** The data root is a git repository; changes auto-commit every
+  60 seconds and on shutdown. Inspect and restore through `/api/history`.
+- **Fast search.** `rg` is used when installed, with a pure-Go fallback.
+- **Agent-first surfaces.** Streamable HTTP MCP at `/mcp`, `/llms.txt` /
+  `/AGENTS.md` guide, `/cli` standalone Node helper, and `/api/fs/*`.
+- **Auth that stays out of the filesystem path.** Google OIDC and broker mode,
+  30-day web sessions, device-flow personal tokens, OAuth 2.1 + PKCE for remote
+  MCP clients, and a static admin token for local testing.
+- **Single binary.** Frontend TypeScript is bundled with esbuild and embedded
+  with `//go:embed`. SQLite is pure-Go (`modernc.org/sqlite`), so the binary is
+  CGO-free and cross-compiles easily.
 
 ## Quickstart (local)
 
+Requirements: Go 1.27+, Node 22+ (only to build the embedded UI), and `git`
+(optional, for history; `rg` is optional, for faster search).
+
 ```bash
+git clone https://github.com/1984vc/1984-stache.git
+cd 1984-stache
 npm install
-cp .dev.vars.example .dev.vars
-npm run dev
+npm run build:ui          # writes internal/ui/dist for go:embed
+
+ADMIN_EMAILS=you@example.com \
+DEV_MODE=1 \
+PUBLIC_ORIGIN=http://127.0.0.1:8080 \
+go run ./cmd/stache serve -listen 127.0.0.1:8080 -data ./data
 ```
 
-Open <http://localhost:8787> and use the development sign-in:
+Open <http://127.0.0.1:8080> and sign in through the development login (enabled
+by `DEV_MODE=1`):
 
 ```text
-http://localhost:8787/dev/login?email=you@example.com&next=/
+http://127.0.0.1:8080/dev/login?email=you@example.com&next=/
 ```
 
-`/dev/login` only works when `ENVIRONMENT=development` **and** `DEV_AUTH=1`. A
-production deploy cannot be talked into minting a session from a query string.
-
-Upload from the browser, or from the standalone CLI printed at `/cli`:
+Or give the server a static admin bearer token for curl/MCP testing:
 
 ```bash
-mkdir -p ~/.local/bin
-curl -fsSL http://localhost:8787/cli -o ~/.local/bin/stache && chmod +x ~/.local/bin/stache
-stache login
-stache push deck.pdf
+STACHE_ADMIN_TOKEN=dev-token \
+ADMIN_EMAILS=you@example.com \
+go run ./cmd/stache serve -listen 127.0.0.1:8080 -data ./data
+
+curl -H "Authorization: Bearer dev-token" http://127.0.0.1:8080/api/fs/list
 ```
 
-## Deploy your own
-
-You need a Cloudflare account, a Google OAuth client, and about ten minutes.
-[`docs/self-hosting.md`](docs/self-hosting.md) has the detailed version,
-including custom domains and a separate content origin.
-
-1. **Log in to Cloudflare and create the bucket.**
-
-   ```bash
-   npx wrangler login
-   npx wrangler r2 bucket create stache
-   ```
-
-2. **Edit `wrangler.jsonc`.** At minimum:
-
-   ```jsonc
-   "vars": {
-     "AUTH_MODE": "google",
-     "ADMIN_EMAILS": "you@example.com",
-     "GOOGLE_HD": "example.com",        // recommended: restrict sign-in
-     "SIGNIN_EMAILS": "*@example.com"  // or restrict by email glob
-   }
-   ```
-
-   Empty `ADMIN_EMAILS` means nobody can create anything — that is deliberate.
-   Without `GOOGLE_HD`/`SIGNIN_EMAILS`, any verified Google account can sign in.
-
-3. **Deploy once to get your hostname.**
-
-   ```bash
-   npm run deploy
-   ```
-
-   Wrangler prints the `workers.dev` URL. Sign-in will not work until the
-   Google credentials are set, which is expected. Add a custom domain in the
-   `routes` block later if you want one.
-
-4. **Create a Google OAuth client.** In Google Cloud Console → APIs & Services →
-   Credentials → Create credentials → OAuth client ID → **Web application**.
-   Add an authorized redirect URI using the hostname from step 3:
-
-   ```text
-   https://<your-worker-host>/auth/callback
-   ```
-
-5. **Set the client credentials as Worker secrets.**
-
-   ```bash
-   npx wrangler secret put GOOGLE_CLIENT_ID
-   npx wrangler secret put GOOGLE_CLIENT_SECRET
-   ```
-
-   Secrets take effect on the next request; no redeploy is needed.
-
-6. **Sign in and publish.** Open the deployment, sign in with Google, press
-   **New doc**, and share the link.
-
-> **Serving uploaded HTML safely.** By default content is served from the same
-> origin as the session. That is fine when only trusted admins upload, which is
-> the v1 model. If you want uploaded HTML isolated from the session cookie, add
-> a second hostname (`staches.example.com`) and set `CONTENT_ORIGIN`; the shell
-> then frames content from that origin.
-
-The maintainers' own deployment uses `wrangler.1984.vc.jsonc` and
-`npm run deploy:1984`.
-
-## Using it
-
-### Browser
-
-- `/` — the admin filesystem browser (`/?path=/team/reports`), with directory
-  crumb trails, new folder/upload controls, share/unshare controls and links to
-  each stache's `/s/<slug>/`. Non-admins see only shared staches available to
-  their account; anonymous visitors get a sign-in page.
-- `/s/<slug>/` — a shared directory's public stache: landing page/app or folder
-  view (including nested paths like `/s/<slug>/q4/notes.html`), with the shell
-  toolbar for admins (**Share**, **Files**, **Edit**, **Delete**).
-- `/settings/tokens` — personal access tokens for terminals and agents.
-- `/search?q=…&space=…` — admin-only AI Search across passages. The home filter
-  still matches titles instantly; press Enter to run the index query.
-
-![The multiplayer editor](docs/editor.png)
-
-### CLI
-
-The Worker serves a zero-dependency Node CLI at `/cli`. It stores a 30-day
-token in `~/.config/stache/token` and works on Linux, macOS and WSL (Node 18+).
+Create a persistent personal token from the CLI subcommand:
 
 ```bash
-stache login                  # device flow: approve in the browser
-stache whoami                 # account and admin status
-stache mcp                    # print the remote MCP endpoint and auth options
-stache ls /                   # list the filesystem root
-stache ls /team/reports/q4    # list a directory
-stache stat /team/reports/q4/notes.md
-stache mkdir /team/reports/q4
-stache put ./packet /team/reports/q4   # upload a local file/folder
-stache cat /team/reports/q4/notes.md
-stache mv /team/reports/q4 /archive/q4
-stache cp /archive/q4 /archive/q4-copy --recursive
-stache rm /archive/q4-copy --recursive
-stache share /archive/q4 --slug q4-review --title "Q4 review" --public
-stache shares
-stache unshare /archive/q4     # files remain
-stache state q4-review patch '{"votes":1}'
-stache search "vla calibration"  # admin-only AI Search
+go run ./cmd/stache token create --email you@example.com --name laptop --data ./data
+# prints a stache_… bearer token
 ```
 
-Legacy space-scoped commands (`spaces`, `push --space`, `mv-folder`, `files`,
-`entry`, `title`, `versions`, `restore`, `comments`) remain supported for old
-stashes; new work uses the filesystem and shares.
-
-A bare `/s/<slug>/` serves the landing page derived from the **file set**: a
-pinned entry, else root `index.html`, else the only file, else the only
-document (`.md`, `.html`, `.pdf`), else the folder view. Assets do not count as
-documents, and adding a second document turns the landing page into the list.
-Pin an entry when a shared link must keep showing the same cover.
-
-A supplied name is a **seed**, not a lease on the URL: `"LP docs"` becomes
-`lp-docs-a3f9`. Use `--exact` (or `"exact":true`) only when a URL must be
-stable and is free.
-
-### HTTP API
-
-Everything the UI and CLI do is an HTTP call. Creating, uploading and deleting
-need an admin token; reading only needs view access.
+To test the two-origin split locally, add a second listener:
 
 ```bash
-# Mint a token with the device flow (30 days by default)
-curl -s -X POST https://stache.example.com/api/auth/device \
-  -H 'content-type: application/json' \
-  -d '{"name":"laptop","ttl_seconds":2592000}'
-
-# Spaces you can see
-curl -s -H "authorization: Bearer $STACHE_TOKEN" \
-  https://stache.example.com/api/spaces
-
-# Create a stache in a team space (omit space for Personal)
-curl -s -X POST https://stache.example.com/api/stashes \
-  -H "authorization: Bearer $STACHE_TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"space":"1984","name":"q4-review","exact":true,"title":"Q4 review"}'
-
-# Upload one file
-curl -s -X PUT "https://stache.example.com/api/stashes/q4-review/files/deck.pdf" \
-  -H "authorization: Bearer $STACHE_TOKEN" \
-  -H 'content-type: application/pdf' \
-  --data-binary @deck.pdf
-
-# Read or update structured state
-curl -s -H "authorization: Bearer $STACHE_TOKEN" \
-  https://stache.example.com/api/stashes/q4-review/state
+go run ./cmd/stache serve \
+  -listen 127.0.0.1:8080 \
+  -content-listen 127.0.0.1:8081 \
+  -data ./data
 ```
 
-See [`docs/api.md`](docs/api.md) for the full route table, state semantics and
-error codes.
+## Docker Compose + two Cloudflare Tunnels
 
-### Permissions
+The repository ships a [`Dockerfile`](Dockerfile) (multi-stage Node UI build →
+Go binary → small Alpine runtime with `git` and `ripgrep`) and a
+[`docker-compose.yml`](docker-compose.yml) that runs **stache plus two
+`cloudflared` connectors**, one for the shell origin and one for the content
+origin. Nothing binds a public port on the host; both tunnels dial out to
+Cloudflare.
 
-- **Admins have full access to the entire filesystem.** Every address in
-  `ADMIN_EMAILS` (and truthy role in `ADMIN_ROLES` in broker mode) can read,
-  write, move and delete anything. There are no admin-vs-admin ACLs or personal
-  space boundaries.
-- **Sharing is the only access boundary.** A shared directory's `access` rule
-  applies uniformly to its entire subtree; there are no per-subdirectory
-  permissions.
+### 1. Create the two tunnels in Cloudflare
 
-Inside a share, the rule looks like:
+In Cloudflare Zero Trust → Networks → Tunnels, create two tunnels (or one
+tunnel with two public hostnames if you prefer — the compose file expects two
+tokens):
 
-```json
-{
-  "public": false,
-  "members": true,
-  "emails": ["*@example.com", "board@example.org"],
-  "roles": ["hasDataroomAccess"]
-}
-```
-
-- **`public: true`** → anonymous visitors can read the shared subtree.
-- **`members: true`** → any signed-in user can read it.
-- **`emails`** are globs: `*` matches any run, the whole address must match,
-  case-insensitive. `*@example.com` is one domain; `*@*.example.com` includes
-  subdomains.
-- **`roles`** match truthy role claims. Google sign-in has no app roles; broker
-  mode does. Use email rules with Google.
-- All rules are OR'd. An empty rule list means nobody.
-
-State writes are separate (`state.write` on the share; the creator gets an
-email grant by default). Anonymous writes are never allowed. Unshared paths are
-invisible to non-admins; admin API/MCP access requires an admin identity.
-
-### State for apps and agents
-
-Each stache has one JSON document, global to the stache and preserved across
-re-uploads.
-
-| Method | Path | Needs |
+| Tunnel | Public hostname | Service URL inside Compose |
 | --- | --- | --- |
-| `GET` | `/api/stashes/:name/state` | view |
-| `PUT` | `/api/stashes/:name/state` | write — replaces |
-| `PATCH` | `/api/stashes/:name/state` | write — RFC 7396 merge |
-| `DELETE` | `/api/stashes/:name/state` | write — reset |
-| `GET` | `/api/stashes/:name/state/audit?limit=50` | view |
+| Shell | `stache.example.com` | `http://stache:8080` |
+| Content | `content.example.com` | `http://stache:8081` |
 
-`ETag` is `"v<version>"`; send `If-Match: "v3"` for compare-and-swap. A stale
-write gets `412` with the current document. `PATCH` is the friendly option for
-concurrent editors. Limits: 256 KiB by default (4 MiB max) and 120 writes per
-identity per minute.
+Copy each tunnel's connector token.
 
-Inside a stache, `/sdk/v1.js` exposes `Stache.get/patch/put/update/subscribe`
-using the visitor's cookies.
+### 2. Configure `.env`
 
-### Agents
-
-Tell a teammate's agent **"use https://stache.example.com to build and publish
-this, start at /llms.txt"** and it has everything:
-
-```text
-GET  /llms.txt          the guide (also /AGENTS.md, /agents.md, /agent.md, /.well-known/agent.md)
-GET  /cli               a zero-dependency Node CLI (stache mcp prints the MCP URL)
-POST /mcp               remote MCP server (Streamable HTTP; OAuth 2.1 or Bearer)
-GET  /                  the same guide when the client is not a browser
+```bash
+cp .env.example .env
 ```
 
-MCP clients such as Claude, Claude Code, OpenCode, Codex and Cursor connect
-directly to `https://stache.example.com/mcp`; OAuth 2.1 + PKCE discovery is
-automatic, and connected clients can be revoked at `/settings/tokens`. Agents
-get a regular filesystem (`ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`,
-`write_file`, `edit_file`, `glob_files`, `grep_files`, `query_csv`,
-`edit_csv`) plus sharing/app tools (`share_directory`, `update_share`,
-`get_share`, `list_shares`, `unshare_directory`, state/comments/versions). A
-typical app build is `mkdir /apps/tool`, write `index.html`/JS/CSS with
-`write_file`, then `share_directory /apps/tool slug=tool kind=app
-entry=index.html public=true`. See [`docs/api.md`](docs/api.md#filesystem-api).
+Set at minimum:
 
-A private stache returns `401` — not a redirect — with the access rule, the
-device-auth and MCP URLs and copy-pasteable `curl`. A bare `curl` to the origin
-gets the markdown guide; a browser still gets the HTML page.
+```dotenv
+PUBLIC_ORIGIN=https://stache.example.com
+CONTENT_ORIGIN=https://content.example.com
+ADMIN_EMAILS=you@example.com
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
+CLOUDFLARE_TUNNEL_TOKEN_SHELL=eyJ...
+CLOUDFLARE_TUNNEL_TOKEN_CONTENT=eyJ...
+```
+
+- Google OAuth redirect URI: `${PUBLIC_ORIGIN}/auth/callback`.
+- Leave `CONTENT_ORIGIN` equal to `PUBLIC_ORIGIN` only if you want single-origin
+  mode; with two tunnels use distinct hostnames so shared HTML is isolated from
+  the admin session.
+- `SESSION_SECRET` is optional; if omitted, one is generated and persisted in
+  `/data/.stache/app.db`.
+- Leave `STACHE_ADMIN_TOKEN` and `DEV_MODE` unset/0 in production.
+
+### 3. Build and start
+
+```bash
+docker compose up -d --build
+docker compose logs -f stache
+```
+
+Data (the filesystem, `.stache/app.db`, per-stache `state.db`, and the git
+history) is stored in the named volume `stache-data`, mounted at `/data`.
+
+```bash
+docker compose ps
+docker compose down            # keeps the stache-data volume
+```
+
+To make a token from inside the running container:
+
+```bash
+docker compose exec stache stache token create --email you@example.com --name cli
+```
+
+If you prefer to run the binary on a host without Docker, build it with
+`CGO_ENABLED=0 go build -o stache ./cmd/stache` after `npm run build:ui`, then
+run `stache serve` behind your own reverse proxy or tunnel.
 
 ## Configuration
 
-Non-secret values live in `wrangler.jsonc` (`vars`); Google credentials are
-secrets.
+Environment variables (flags exist for `-listen`, `-content-listen`, `-data`,
+`-public-origin`, `-content-origin`, `-dev`, `-admin-token`):
 
-| Name | Kind | Purpose |
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_MODE` | var | `google` (default when client credentials exist) or `broker` |
-| `GOOGLE_CLIENT_ID` | secret | Google OAuth web client |
-| `GOOGLE_CLIENT_SECRET` | secret | Google OAuth web client secret |
-| `GOOGLE_HD` | var | Restrict sign-in to one Workspace domain |
-| `SIGNIN_EMAILS` | var | Email globs allowed to sign in |
-| `ADMIN_EMAILS` | var | Email globs that may manage staches (empty = nobody) |
-| `ADMIN_ROLES` | var | Role claims that also grant admin (broker mode) |
-| `PUBLIC_ORIGIN` | var | Canonical origin for redirect URIs and links |
-| `CONTENT_ORIGIN` | var | Second origin for framed stache content (optional) |
-| `STACHE_BUCKET_NAME` | var | Human-readable bucket name for `/health` and docs |
-| `SEARCH_ENABLED` | var | `1` turns on admin-only AI Search (requires the `SEARCH` binding) |
-| `SEARCH_RATE` | binding | Optional Workers Rate Limiting binding for search queries |
-| `AUTH_URL`, `AUTH_ISSUER` | var | Broker mode only |
-| `EMBED_SECRET` | secret | Optional fixed HMAC key for view grants |
+| `STACHE_LISTEN` | `127.0.0.1:8080` | Shell/admin bind address |
+| `STACHE_CONTENT_LISTEN` | *(empty)* | Optional second bind address for the content origin |
+| `STACHE_DATA_DIR` | `./data` | Root filesystem directory |
+| `PUBLIC_ORIGIN` | `http://127.0.0.1:8080` | Shell origin (links, OAuth redirects, CSP `frame-ancestors`) |
+| `CONTENT_ORIGIN` | same as `PUBLIC_ORIGIN` | Content origin; set differently to isolate shared HTML |
+| `ADMIN_EMAILS` | *(empty)* | Comma-separated email globs; empty means nobody is admin |
+| `SESSION_SECRET` | generated | Optional fixed signing secret for sessions/view grants |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | *(empty)* | Google OIDC sign-in |
+| `GOOGLE_HOSTED_DOMAIN` | *(empty)* | Restrict Google sign-in to a Workspace domain |
+| `AUTH_BROKER_URL` / `AUTH_BROKER_CLIENT_ID` / `AUTH_BROKER_SECRET` | *(empty)* | Broker-mode SSO |
+| `DEV_MODE` | `0` | Enables `/dev/login` for local development |
+| `STACHE_ADMIN_TOKEN` | *(empty)* | Static bearer token with admin access (testing only; logs a warning) |
+| `STACHE_GIT_HISTORY` | `1` | Set `0` to disable git history |
 
-Local development reads `.dev.vars`; production reads Worker vars and secrets.
-The `dev` script rebuilds the editor bundle first, so `src/generated/` does not
-need to be committed.
+Fail-closed defaults: empty `ADMIN_EMAILS` means nobody is admin; empty share
+access rules mean nobody can read the share.
 
-### Broker mode
+## Filesystem model
 
-`stache` started as a relying party of a small self-hosted auth broker. That
-contract is still supported: set `AUTH_MODE=broker`, `AUTH_URL`, `AUTH_ISSUER`,
-and the broker must expose `/.well-known/jwks.json`, `/oauth/authorize` and
-`/oauth/token` (Authorization Code + PKCE, ES256 JWT, `aud` = this origin,
-`roles` claim). The 1984 deployment uses this. New self-hosted deployments
-should use Google.
+```text
+<data>/
+  .stache/app.db                 global auth DB: sessions, tokens, OAuth 2.1, device codes
+  .git/                          auto-committed history of the data root
+  crm/
+    contacts.sqlite              ordinary SQLite file, queryable by agents
+    notes.md                     rendered on the fly at /s/crm/notes.md
+    .stache/
+      share.json                 title, access (public/members/emails/roles), state write, CSP
+      state.db                   per-stache JSON state, audit log, comments, collab data
+  docs/
+    q4/
+      index.md
+      .stache/share.json
+```
 
-## Security model
+- Hidden/rejected everywhere: `.stache` in public serving and non-admin file
+  operations, `.git`, `.gitignore`, symlinks, `.env`, `.dev.vars`, `.npmrc`.
+- Admins can read `.stache/` metadata through `/api/fs/*` and MCP; metadata is
+  read-only there (change shares via `/api/shares`). Runtime SQLite databases are
+  gitignored; `share.json` files are committed.
+- Share access rules are OR'd: `public`, `members` (any signed-in user), email
+  globs (`*@example.com`), and broker roles. Share `state.write` controls
+  per-stache JSON state and comments separately.
+- A shared directory's landing page is derived from its files: pinned entry,
+  else `index.html`, else the only document, else folder listing. `?view=files`
+  forces a listing; `?raw=1` returns raw Markdown instead of rendered HTML.
 
-- Host-only, `HttpOnly`, `SameSite=Lax` session cookie; `Secure` in production.
-  It lasts 30 days and holds an opaque id backed by `TokenStore`; the provider
-  token never reaches the browser.
-- Google `id_token` is verified locally against Google's JWKS, with issuer,
-  audience, expiry, verified-email, nonce and optional hosted-domain checks.
-- Strict CSP on HTML: no external scripts or fonts, inline scripts allowed only
-  by upload-time hash, `frame-ancestors 'none'`, `base-uri 'none'`.
-- `connect-src 'self'` plus a per-stache allowlist, so a stache cannot post another
-  stache's state to an outside host.
-- Cookie writes require `X-Stache-CSRF: 1` and a matching `Origin`. Bearer tokens
-  are not ambient credentials and do not need it.
-- API tokens are stored as SHA-256 hashes, can be revoked, and expire (30 days
-  by default, 90 max).
-- The admin filesystem (`/api/fs/*`, `/api/shares*`) is admin-only; non-admins
-  can only read shared stache subtrees according to each share's access rule.
-  There are no per-admin filesystem ACLs.
-- Remote MCP (`/mcp`) is Bearer-only (session cookies are rejected). OAuth 2.1 +
-  PKCE + dynamic client registration live in `TokenStore`: 1-hour access tokens
-  are audience-bound to `<origin>/mcp`, and 30-day refresh tokens rotate on use
-  with replay revocation. Connected clients can be revoked at `/settings/tokens`.
-- Read-modify-write MCP tools CAS against the manifest `buildId` (`ifMatch`)
-  and commit `latest.json` with an R2 ETag precondition.
-- Gated content is `private`, never shared-cacheable.
-- `.env`, `.dev.vars`, `.npmrc` and friends are rejected before they reach R2.
+## SQLite, Lua, and agent tools
 
-Stashes share an origin with the session unless you set `CONTENT_ORIGIN`. Only
-admins upload in v1, so content is trusted. See [`SECURITY.md`](SECURITY.md) for
-the full model and how to report a vulnerability.
+SQLite databases are just files in the tree. For example, create a small CRM and
+query it over HTTP (admin bearer token):
+
+```bash
+# Create /crm/contacts.sqlite and its schema
+curl -s -X POST https://stache.example.com/api/fs/sqlite/exec \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/crm/contacts.sqlite","create":true,"sql":"CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT)"}'
+
+# Insert with bind params and CAS on the returned sha256
+curl -s -X POST https://stache.example.com/api/fs/sqlite/exec \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/crm/contacts.sqlite","sql":"INSERT INTO contacts (name,email) VALUES (?,?)","params":["Ada","ada@example.com"],"expected_sha256":"<sha>"}'
+
+# Read-only query
+curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
+  -H "Authorization: Bearer $STACHE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/crm/contacts.sqlite","sql":"SELECT name, email FROM contacts"}'
+```
+
+Inside `run_lua`, the `sqlite` module stages database changes through the same
+optimistic transaction as `fs` writes:
+
+```lua
+assert(sqlite.exec("/crm/contacts.sqlite",
+  "CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT)"))
+assert(sqlite.exec("/crm/contacts.sqlite",
+  "INSERT INTO contacts (name, email) VALUES (?, ?)", {"Grace", "grace@example.com"}))
+
+local rows = assert(sqlite.query("/crm/contacts.sqlite",
+  "SELECT name, email FROM contacts ORDER BY id"))
+assert(fs.write("/crm/contacts.md", "Contacts: " .. rows.rowCount))
+```
+
+If the script errors after the `sqlite.exec`, both the SQLite change and the
+Markdown file are rolled back.
+
+### MCP tools (`/mcp`, Bearer-only)
+
+- **Filesystem:** `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`
+- **Files & search:** `read_file`, `write_file`, `edit_file`, `glob_files`,
+  `grep_files`, `run_lua`
+- **SQLite:** `sqlite_query`, `sqlite_exec`
+- **Shares:** `share_directory`, `update_share`, `get_share`, `list_shares`,
+  `unshare_directory`
+- **State & comments:** `get_state`, `put_state`, `patch_state`,
+  `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
+
+Connect Claude, Claude Code, OpenCode, Codex, Cursor, etc. to
+`https://<PUBLIC_ORIGIN host>/mcp`. OAuth 2.1 + PKCE discovery is supported
+(`/.well-known/oauth-protected-resource`, `/oauth/register`, `/oauth/token`), or
+pass `Authorization: Bearer stache_…`. Session cookies are never accepted at
+`/mcp`.
+
+`GET /llms.txt` (also `/AGENTS.md`) returns the always-current agent guide with
+input schemas, semantics, and copy-pasteable curl. `GET /cli` serves a
+zero-dependency Node helper for basic filesystem and share calls.
+
+### HTTP API summary (admin endpoints use Bearer or admin session)
+
+```text
+GET  /health
+GET  /llms.txt, /AGENTS.md, /cli, /robots.txt
+GET  /                                 embedded web UI (filesystem browser)
+GET  /settings/tokens, /activate
+GET  /s/<slug>/...                     public or gated content (content origin)
+
+GET  /api/auth/me
+POST /api/auth/logout
+GET  /api/tokens, POST /api/tokens, DELETE /api/tokens/{id}
+POST /api/device/start, /api/device/poll, /api/device/approve
+GET/POST /oauth/authorize, POST /oauth/token, POST /oauth/revoke, POST /oauth/register
+POST /mcp
+
+GET    /api/fs/list?path=/
+GET    /api/fs/stat?path=/x
+GET|HEAD|PUT /api/fs/file?path=/x    CAS via If-Match / If-None-Match, Range supported
+POST   /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/lua
+DELETE /api/fs?path=/x&recursive=1
+POST   /api/fs/sqlite/query, /api/fs/sqlite/exec
+
+GET|POST /api/shares, GET|PATCH|DELETE /api/shares/{slug}
+GET|PUT|PATCH|DELETE /api/stashes/{slug}/state
+GET|POST /api/stashes/{slug}/comments, PATCH /api/stashes/{slug}/comments/{id}
+GET  /api/stashes/{slug}/collab        WebSocket (Yjs sync/awareness)
+GET  /api/search?q=...
+GET  /api/history, POST /api/history/commit, GET /api/history/show,
+POST /api/history/restore
+```
+
+See the live `/llms.txt` on your instance for the authoritative request/response
+shapes, and [`docs/api.md`](docs/api.md) for background (parts of `docs/`
+describe the earlier Cloudflare Workers runtime and are kept for history).
+
+## Auth and permissions
+
+- **Google OIDC:** set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` and add
+  `${PUBLIC_ORIGIN}/auth/callback` as an authorized redirect URI. Use
+  `GOOGLE_HOSTED_DOMAIN` to restrict to a Workspace domain.
+- **Broker mode:** set `AUTH_BROKER_URL`, `AUTH_BROKER_CLIENT_ID`, and
+  `AUTH_BROKER_SECRET`; tokens/roles come from your broker's JWKS.
+- **Dev mode:** `DEV_MODE=1` enables `/dev/login` (never enable in production).
+- **Personal tokens:** 30-day device flow or `stache token create`; stored as
+  SHA-256 hashes and revocable at `/settings/tokens`.
+- **OAuth 2.1 for MCP:** dynamic client registration, PKCE S256, 1-hour
+  audience-bound access tokens, rotating refresh tokens with family revocation.
+- **Content origin isolation:** when `CONTENT_ORIGIN` differs from
+  `PUBLIC_ORIGIN`, a signed shell session on the shell origin mints a short-lived
+  grant and redirects to `CONTENT_ORIGIN/_open`, which sets an `HttpOnly` view
+  cookie for the content host. Public shares work anonymously on the content
+  host without any cookie.
+- **Admin surface:** `/api/fs/*`, `/api/shares*`, `/api/history*`, `/api/search`,
+  `/mcp`, and collab require an admin identity. Non-admins can only read shares
+  allowed by each share's access rule. Writes through cookie sessions require
+  `X-Stache-CSRF: 1` and a matching `Origin`; bearer tokens are not ambient
+  credentials.
+- **Security headers:** public HTML carries a strict CSP with
+  `frame-ancestors` limited to the shell origin, `base-uri 'none'`, and
+  `X-Content-Type-Options: nosniff`; gated content is `Cache-Control: no-store`.
 
 ## Development
 
 ```bash
-npm run dev        # wrangler dev + local R2 and Durable Objects
-npm run typecheck  # tsc (Worker + Node sides)
-npm test           # vitest
-npm run build:editor
+npm install
+npm run build:ui       # rebuild ui/main.ts + editor/ into internal/ui/dist
+go test ./...
+go build -o stache ./cmd/stache
+./stache serve -listen 127.0.0.1:8080 -data /tmp/stache-dev
 ```
 
-The editor (`editor/`) is bundled by `scripts/build-editor.mjs` into a
-content-hashed asset. `predev`, `pretest`, `pretypecheck` and `predeploy`
-rebuild it, so a fresh clone works with the normal scripts.
+The UI bundle is generated and embedded at compile time; `internal/ui/dist` is
+not committed, so run `npm run build:ui` before `go build` from a fresh checkout
+(the Dockerfile does this automatically).
 
-Repository map:
+Project layout:
 
 ```text
-src/            Worker, auth, API, MCP, pages, Durable Objects
-src/fs.ts       R2 filesystem nodes, shares, directory operations
-src/mcp/        remote MCP server, protocol and filesystem/share tools
-src/agent-guide.ts public /llms.txt guide; src/cli-script.ts /cli
-shared/         markdown, permissions, manifests, spaces, glob, edit, csv, text-files
-editor/         TipTap + Yjs editor bundle
-tests/          vitest
-docs/           self-hosting, API, architecture, spaces, screenshots
-scripts/        editor build
-wrangler.jsonc  default self-hosted config
-wrangler.1984.vc.jsonc  maintainers' production config
+cmd/stache/             CLI entrypoint: serve, token create
+internal/store/         filesystem CRUD, shares, on-the-fly Markdown, CAS/Tx
+internal/state/         per-stache SQLite (state, audit, comments)
+internal/sqlitefs/      SQLite file query/exec with CAS and byte-level helpers for Lua
+internal/lua/           sandboxed gopher-lua runtime with fs/json/csv/sqlite modules
+internal/search/        rg + Go fallback search, glob
+internal/history/       git auto-commit, log/show/restore
+internal/collab/        Yjs WebSocket rooms over Deln0r/ygo + SQLite persistence
+internal/auth/          global app.db auth, sessions, tokens, device flow, OAuth 2.1, OIDC
+internal/mcp/           Streamable HTTP MCP server and tools
+internal/server/        host router, admin/content APIs, public serving, CSP
+internal/config/        env config and host matching
+internal/ui/            embedded frontend (built by scripts/build-ui.mjs)
+ui/, editor/            TypeScript shell UI and TipTap/Yjs editor sources
+Dockerfile, docker-compose.yml, .env.example   container + two-tunnel deployment
+src/, shared/, tests/   legacy Cloudflare Workers runtime and tests (pre-Go)
+docs/                   design notes and legacy documentation
 ```
-
-## Docs
-
-- [Self-hosting](docs/self-hosting.md) — Google OAuth, custom domains, content
-  origin, Cloudflare Access, MCP and continuous deploy
-- [HTTP API](docs/api.md) — every route, MCP/OAuth, state semantics, errors
-- [Architecture](docs/architecture.md) — R2 manifests, Durable Objects, the
-  shell/content split, the collaborative editor, MCP
-- [Filesystem design notes](docs/filesystem.md) — nodes, shares, permissions and agent tooling
-- [Earlier spaces/AI Search notes](docs/spaces.md) — historical planning context
-- [Agent guide](https://stache.1984.vc/llms.txt) — the live version of what the
-  server serves at `/llms.txt`
-
-## Contributing
-
-Issues and pull requests are welcome. Start with
-[`CONTRIBUTING.md`](CONTRIBUTING.md). By participating you agree to the
-[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-[MIT](LICENSE). The name and the hosted deployment at `stache.1984.vc` are the
-maintainers'; the code is yours to run.
+[MIT](LICENSE).

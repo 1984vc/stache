@@ -1,0 +1,70 @@
+name: stache
+
+services:
+  stache:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: stache:local
+    restart: unless-stopped
+    environment:
+      STACHE_LISTEN: 0.0.0.0:8080
+      STACHE_CONTENT_LISTEN: 0.0.0.0:8081
+      STACHE_DATA_DIR: /data
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN in .env}
+      CONTENT_ORIGIN: ${CONTENT_ORIGIN:?Set CONTENT_ORIGIN in .env}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_HOSTED_DOMAIN: ${GOOGLE_HOSTED_DOMAIN:-}
+      AUTH_BROKER_URL: ${AUTH_BROKER_URL:-}
+      AUTH_BROKER_CLIENT_ID: ${AUTH_BROKER_CLIENT_ID:-}
+      AUTH_BROKER_SECRET: ${AUTH_BROKER_SECRET:-}
+      DEV_MODE: ${DEV_MODE:-0}
+      STACHE_ADMIN_TOKEN: ${STACHE_ADMIN_TOKEN:-}
+      STACHE_GIT_HISTORY: ${STACHE_GIT_HISTORY:-1}
+    volumes:
+      - stache-data:/data
+    expose:
+      - "8080"
+      - "8081"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health | grep -q '\"ok\":true'"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+
+  # Tunnel for the shell origin (PUBLIC_ORIGIN).
+  # Cloudflare dashboard public hostname service: http://stache:8080
+  cloudflared-shell:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN_SHELL:?Set CLOUDFLARE_TUNNEL_TOKEN_SHELL in .env}
+    depends_on:
+      stache:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+  # Tunnel for the content origin (CONTENT_ORIGIN).
+  # Cloudflare dashboard public hostname service: http://stache:8081
+  cloudflared-content:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN_CONTENT:?Set CLOUDFLARE_TUNNEL_TOKEN_CONTENT in .env}
+    depends_on:
+      stache:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  stache-data:
