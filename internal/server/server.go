@@ -8,9 +8,11 @@ import (
 
 	"github.com/1984vc/1984-stache/internal/auth"
 	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/mcp"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
+	"github.com/1984vc/1984-stache/internal/ui"
 )
 
 type Server struct {
@@ -18,10 +20,15 @@ type Server struct {
 	store      *store.Store
 	stateCache *state.StoreCache
 	auth       *auth.Handler
+	history    *history.Manager
 	authFn     Authenticator
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
+}
+
+func (s *Server) SetHistory(h *history.Manager) {
+	s.history = h
 }
 
 func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache, authHandlers ...*auth.Handler) *Server {
@@ -58,6 +65,22 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
 	s.shellMux.HandleFunc("POST /api/fs/lua", s.handleFSLua)
+
+	// Search & Git history API (shell host only)
+	s.shellMux.HandleFunc("GET /api/search", s.handleSearchAPI)
+	s.shellMux.HandleFunc("GET /api/history", s.handleHistoryLog)
+	s.shellMux.HandleFunc("POST /api/history/commit", s.handleHistoryCommit)
+	s.shellMux.HandleFunc("GET /api/history/show", s.handleHistoryShow)
+	s.shellMux.HandleFunc("POST /api/history/restore", s.handleHistoryRestore)
+
+	// Embedded TypeScript UI (shell host only)
+	s.shellMux.Handle("GET /assets/", ui.AssetsHandler())
+	s.shellMux.HandleFunc("GET /{$}", ui.ServeShellHTML)
+	s.shellMux.HandleFunc("GET /settings/tokens", ui.ServeShellHTML)
+	s.shellMux.HandleFunc("GET /activate", ui.ServeShellHTML)
+	if s.cfg.SeparateContentHost() {
+		s.shellMux.HandleFunc("GET /s/", ui.ServeShellHTML)
+	}
 
 	// Agent surfaces (shell host only)
 	s.shellMux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)

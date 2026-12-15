@@ -15,6 +15,7 @@ import (
 
 	"github.com/1984vc/1984-stache/internal/auth"
 	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/server"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
@@ -61,14 +62,23 @@ func main() {
 	srv := server.New(cfg, st, stateCache, auth.NewHandler(cfg, authStore))
 	defer srv.Close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if os.Getenv("STACHE_GIT_HISTORY") != "0" {
+		if hist, err := history.Open(st.Root()); err != nil {
+			log.Printf("git history init warning: %v", err)
+		} else if hist.Enabled() {
+			srv.SetHistory(hist)
+			hist.StartAutoCommit(ctx, 60*time.Second)
+		}
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	go func() {
 		log.Printf("stache listening on http://%s (public=%s content=%s data=%s)",
