@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -15,7 +16,7 @@ type Identity struct {
 	Name  string   `json:"name"`
 	Sub   string   `json:"sub"`
 	Roles []string `json:"roles"`
-	Via   string   `json:"via"` // "cookie", "bearer", "dev", "view"
+	Via   string   `json:"via"` // "cookie", "bearer", "dev", "view", "admin-token"
 }
 
 type Authenticator func(r *http.Request) *Identity
@@ -50,6 +51,8 @@ func principalToIdentity(p *auth.Principal) *Identity {
 	}
 }
 
+// isAdmin reports instance-level administration: creating buckets and managing
+// tokens/device flow. It does not by itself grant access to bucket contents.
 func (s *Server) isAdmin(id *Identity) bool {
 	if id == nil {
 		return false
@@ -67,6 +70,25 @@ func (s *Server) isAdmin(id *Identity) bool {
 		}
 	}
 	return false
+}
+
+// isBucketAdmin checks membership in a bucket's own admin list. The static
+// local-testing admin token is a superuser for every bucket.
+func (s *Server) isBucketAdmin(b *buckets.Bucket, id *Identity) bool {
+	if b == nil || id == nil {
+		return false
+	}
+	if id.Via == "admin-token" {
+		return true
+	}
+	return b.IsAdmin(id.Email, id.Roles)
+}
+
+func (s *Server) resolveShare(slug string) (*buckets.Bucket, *store.Share) {
+	if s.buckets == nil {
+		return nil, nil
+	}
+	return s.buckets.FindShare(slug)
 }
 
 func matchGlob(pattern, value string) bool {
@@ -107,15 +129,15 @@ func accessAllows(a store.Access, id *Identity) bool {
 	return false
 }
 
-func (s *Server) canReadShare(sh *store.Share, id *Identity) bool {
-	if s.isAdmin(id) {
+func (s *Server) canReadShare(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if s.isBucketAdmin(b, id) {
 		return true
 	}
 	return accessAllows(sh.Access, id)
 }
 
-func (s *Server) canWriteState(sh *store.Share, id *Identity) bool {
-	if s.isAdmin(id) {
+func (s *Server) canWriteState(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if s.isBucketAdmin(b, id) {
 		return true
 	}
 	if sh.State.Write == nil {
@@ -136,11 +158,32 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity
 	if !s.isAdmin(id) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":   "forbidden",
-			"message": "Only stache admins can use this endpoint.",
+			"message": "Admin access required for this endpoint.",
 		})
 		return nil, false
 	}
 	return id, true
+}
+
+func checkMutationAllowed(w http.ResponseWriter, r *http.Request, id *Identity, publicOrigin string) bool {
+	if id.Via == "cookie" || id.Via == "dev" {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" && !strings.EqualFold(origin, publicOrigin) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":   "forbidden",
+				"message": "Cross-origin writes are not allowed.",
+			})
+			return false
+		}
+		if r.Header.Get("X-Stache-CSRF") != "1" {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":   "csrf",
+				"message": "Missing X-Stache-CSRF header.",
+			})
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) requireAdminMutation(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
@@ -148,24 +191,69 @@ func (s *Server) requireAdminMutation(w http.ResponseWriter, r *http.Request) (*
 	if !ok {
 		return nil, false
 	}
-	if id.Via == "cookie" || id.Via == "dev" {
-		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin != "" && !strings.EqualFold(origin, s.cfg.PublicOrigin) {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error":   "forbidden",
-				"message": "Cross-origin writes are not allowed.",
-			})
-			return nil, false
-		}
-		if r.Header.Get("X-Stache-CSRF") != "1" {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error":   "csrf",
-				"message": "Missing X-Stache-CSRF header.",
-			})
-			return nil, false
-		}
+	if !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+		return nil, false
 	}
 	return id, true
+}
+
+// requireBucketAdmin resolves the bucket and requires the caller to be an
+// admin of that bucket.
+func (s *Server) requireBucketAdmin(w http.ResponseWriter, r *http.Request, bucketSlug string) (*buckets.Bucket, *Identity, bool) {
+	id := s.authenticate(r)
+	if id == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "message": "Sign in as a bucket admin."})
+		return nil, nil, false
+	}
+	bucketSlug = strings.TrimSpace(bucketSlug)
+	if bucketSlug == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bucket_required", "message": "A bucket is required for this operation."})
+		return nil, nil, false
+	}
+	b := s.buckets.Get(bucketSlug)
+	if b == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bucket_not_found", "message": "Bucket not found."})
+		return nil, nil, false
+	}
+	if !s.isBucketAdmin(b, id) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Bucket admin access required."})
+		return nil, nil, false
+	}
+	return b, id, true
+}
+
+func (s *Server) requireBucketAdminMutation(w http.ResponseWriter, r *http.Request, bucketSlug string) (*buckets.Bucket, *Identity, bool) {
+	b, id, ok := s.requireBucketAdmin(w, r, bucketSlug)
+	if !ok {
+		return nil, nil, false
+	}
+	if !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+		return nil, nil, false
+	}
+	return b, id, true
+}
+
+// requireBucketManager allows either the bucket's own admins or instance admins
+// (for bucket metadata and admin-list management).
+func (s *Server) requireBucketManager(w http.ResponseWriter, r *http.Request, bucketSlug string, mutation bool) (*buckets.Bucket, *Identity, bool) {
+	id := s.authenticate(r)
+	if id == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return nil, nil, false
+	}
+	b := s.buckets.Get(bucketSlug)
+	if b == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bucket_not_found", "message": "Bucket not found."})
+		return nil, nil, false
+	}
+	if !s.isBucketAdmin(b, id) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Bucket admin access required."})
+		return nil, nil, false
+	}
+	if mutation && !checkMutationAllowed(w, r, id, s.cfg.PublicOrigin) {
+		return nil, nil, false
+	}
+	return b, id, true
 }
 
 func (s *Server) writeAccessDenied(w http.ResponseWriter, id *Identity) {

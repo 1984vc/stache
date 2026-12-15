@@ -7,47 +7,41 @@ import (
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/collab"
 	"github.com/1984vc/1984-stache/internal/config"
-	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/mcp"
 	"github.com/1984vc/1984-stache/internal/state"
-	"github.com/1984vc/1984-stache/internal/store"
 	"github.com/1984vc/1984-stache/internal/ui"
 )
 
 type Server struct {
 	cfg        config.Config
-	store      *store.Store
+	buckets    *buckets.Manager
 	stateCache *state.StoreCache
 	collab     *collab.Manager
 	auth       *auth.Handler
-	history    *history.Manager
 	authFn     Authenticator
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
 }
 
-func (s *Server) SetHistory(h *history.Manager) {
-	s.history = h
-}
-
-func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache, authHandlers ...*auth.Handler) *Server {
+func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, authHandlers ...*auth.Handler) *Server {
 	var ah *auth.Handler
 	if len(authHandlers) > 0 {
 		ah = authHandlers[0]
 	}
 	s := &Server{
 		cfg:        cfg,
-		store:      st,
+		buckets:    bm,
 		stateCache: stateCache,
-		collab:     collab.NewManager(st, stateCache),
+		collab:     collab.NewManager(stateCache),
 		auth:       ah,
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
 	}
-	st.SetEvictHook(stateCache.ClosePrefix)
+	bm.SetEvictHook(stateCache.ClosePrefix)
 	s.registerRoutes()
 	return s
 }
@@ -57,7 +51,13 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /health", s.handleHealth)
 	s.contentMux.HandleFunc("GET /health", s.handleHealth)
 
-	// Admin filesystem API (shell host only)
+	// Buckets (independent filesystems with their own admins and git history)
+	s.shellMux.HandleFunc("GET /api/buckets", s.handleBucketsList)
+	s.shellMux.HandleFunc("POST /api/buckets", s.handleBucketCreate)
+	s.shellMux.HandleFunc("GET /api/buckets/{bucket}", s.handleBucketGet)
+	s.shellMux.HandleFunc("PATCH /api/buckets/{bucket}", s.handleBucketUpdate)
+
+	// Admin filesystem API (shell host only; scoped by bucket)
 	s.shellMux.HandleFunc("GET /api/fs/list", s.handleFSList)
 	s.shellMux.HandleFunc("GET /api/fs/stat", s.handleFSStat)
 	s.shellMux.HandleFunc("GET /api/fs/file", s.handleFSFileGet)
@@ -105,7 +105,7 @@ func (s *Server) registerRoutes() {
 	}
 
 	// MCP Streamable HTTP (shell host only, strictly Bearer-only)
-	mcpHandler := mcp.New(s.cfg, s.store, s.stateCache, func(r *http.Request) *mcp.Actor {
+	mcpHandler := mcp.New(s.cfg, s.buckets, s.stateCache, func(r *http.Request) *mcp.Actor {
 		if s.auth == nil {
 			return nil
 		}
@@ -117,7 +117,9 @@ func (s *Server) registerRoutes() {
 		return &mcp.Actor{
 			Email:   id.Email,
 			Name:    id.Name,
+			Roles:   id.Roles,
 			IsAdmin: s.isAdmin(id),
+			Via:     id.Via,
 		}
 	})
 	s.shellMux.Handle("/mcp", mcpHandler)
@@ -187,14 +189,19 @@ func (s *Server) Close() {
 }
 
 func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.requireAdmin(w, r)
-	if !ok {
-		return
-	}
 	slug := r.PathValue("slug")
-	sh := s.store.ResolveShare(slug)
+	b, sh := s.resolveShare(slug)
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	id := s.authenticate(r)
+	if id == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if !s.isBucketAdmin(b, id) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Bucket admin access required."})
 		return
 	}
 	relSub := r.URL.Query().Get("path")
@@ -204,7 +211,7 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 	if relSub == "" {
 		relSub = "index.md"
 	}
-	s.collab.ServeWS(w, r, sh, relSub, id.Email, id.Name)
+	s.collab.ServeWS(w, r, b.Store, sh, relSub, id.Email, id.Name)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -213,13 +220,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	sh := s.store.ResolveShare(slug)
+	b, sh := s.resolveShare(slug)
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(sh, id) {
+	if !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}

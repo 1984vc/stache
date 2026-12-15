@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
@@ -94,14 +95,14 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sh := s.store.ResolveShare(slug)
+	b, sh := s.resolveShare(slug)
 	if sh == nil {
 		http.NotFound(w, r)
 		return
 	}
 
 	id := s.authenticate(r)
-	if !s.canReadShare(sh, id) {
+	if !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -115,44 +116,44 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 	// Explicit folder listing view.
 	if r.URL.Query().Get("view") == "files" {
 		dirRel := joinShareRel(sh.Path, cleanSub)
-		if !s.store.IsDir(dirRel) {
+		if !b.Store.IsDir(dirRel) {
 			http.NotFound(w, r)
 			return
 		}
-		s.serveDirectoryListing(w, r, sh, cleanSub, dirRel)
+		s.serveDirectoryListing(w, r, b, sh, cleanSub, dirRel)
 		return
 	}
 
 	// Resolve candidate file within the share subtree.
-	if targetRel, ok := s.resolveShareFile(sh, cleanSub); ok {
-		s.serveShareFile(w, r, sh, targetRel)
+	if targetRel, ok := s.resolveShareFile(b, sh, cleanSub); ok {
+		s.serveShareFile(w, r, b, sh, targetRel)
 		return
 	}
 
 	// Directory without an index file -> folder listing.
 	dirRel := joinShareRel(sh.Path, cleanSub)
-	if s.store.IsDir(dirRel) {
+	if b.Store.IsDir(dirRel) {
 		if cleanSub != "" && !strings.HasSuffix(r.URL.Path, "/") {
 			http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
 			return
 		}
-		s.serveDirectoryListing(w, r, sh, cleanSub, dirRel)
+		s.serveDirectoryListing(w, r, b, sh, cleanSub, dirRel)
 		return
 	}
 
 	// SPA fallback for app staches.
 	if sh.Kind == "app" {
 		idx := joinShareRel(sh.Path, "index.html")
-		if s.store.Exists(idx) && !s.store.IsDir(idx) {
-			s.serveShareFile(w, r, sh, idx)
+		if b.Store.Exists(idx) && !b.Store.IsDir(idx) {
+			s.serveShareFile(w, r, b, sh, idx)
 			return
 		}
 	}
 
 	// Custom 404.html if present at share root.
 	notFoundRel := joinShareRel(sh.Path, "404.html")
-	if s.store.Exists(notFoundRel) && !s.store.IsDir(notFoundRel) {
-		data, err := s.store.ReadFile(notFoundRel)
+	if b.Store.Exists(notFoundRel) && !b.Store.IsDir(notFoundRel) {
+		data, err := b.Store.ReadFile(notFoundRel)
 		if err == nil {
 			s.setDocHeaders(w, sh, "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
@@ -176,7 +177,7 @@ func joinShareRel(sharePath, sub string) string {
 	return sharePath + "/" + sub
 }
 
-func (s *Server) resolveShareFile(sh *store.Share, cleanSub string) (string, bool) {
+func (s *Server) resolveShareFile(b *buckets.Bucket, sh *store.Share, cleanSub string) (string, bool) {
 	var candidates []string
 	if cleanSub == "" {
 		if sh.Entry != "" {
@@ -199,17 +200,17 @@ func (s *Server) resolveShareFile(sh *store.Share, cleanSub string) (string, boo
 
 	for _, c := range candidates {
 		rel := joinShareRel(sh.Path, c)
-		if s.store.Exists(rel) && !s.store.IsDir(rel) {
+		if b.Store.Exists(rel) && !b.Store.IsDir(rel) {
 			return rel, true
 		}
 	}
 	return "", false
 }
 
-func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, sh *store.Share, rel string) {
+func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
 	// Render markdown on the fly unless ?raw=1 is requested.
 	if store.IsMarkdown(rel) && r.URL.Query().Get("raw") != "1" {
-		data, err := s.store.ReadFile(rel)
+		data, err := b.Store.ReadFile(rel)
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -227,7 +228,7 @@ func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, sh *stor
 		return
 	}
 
-	f, info, err := s.store.OpenFile(rel)
+	f, info, err := b.Store.OpenFile(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -249,8 +250,8 @@ func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, sh *stor
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
-func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, sh *store.Share, cleanSub, dirRel string) {
-	entries, err := s.store.List(dirRel)
+func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, cleanSub, dirRel string) {
+	entries, err := b.Store.List(dirRel)
 	if err != nil {
 		http.NotFound(w, r)
 		return

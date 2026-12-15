@@ -6,11 +6,12 @@
 **A self-hosted filesystem for documents, apps, and agent workspaces — share a
 directory, get a URL.**
 
-stache is a single CGO-free Go binary backed by a regular directory on disk. The
-admin filesystem is the source of truth: upload files, render Markdown on the
-fly, edit collaboratively, run sandboxed Lua across multiple files, work with
-ordinary SQLite database files, and publish any directory as a **stache**
-(`/s/<slug>/`) with its own access rules.
+stache is a single CGO-free Go binary backed by a regular directory on disk.
+Files live in independent **buckets** (for example **Team** and **MDP**), each
+its own filesystem, git repository, and admin list. Inside a bucket you can
+upload files, render Markdown on the fly, edit collaboratively, run sandboxed
+Lua across multiple files, work with ordinary SQLite database files, and
+publish any directory as a **stache** (`/s/<slug>/`) with its own access rules.
 
 There is no cloud dependency. Content lives on your filesystem; per-stache
 SQLite files and git history live next to it. Two origins (a shell origin and a
@@ -28,10 +29,16 @@ browser / CLI / agent ──> shell origin / MCP / admin API
 
 ## What you get
 
-- **A real filesystem.** Admins get the whole tree under `/`: `ls`, `stat`,
-  `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`,
-  `glob_files`, `grep_files`. Files are plain files on disk — back them up, sync
-  them, or inspect them with normal tools.
+- **Buckets with separate filesystems and admins.** A bucket is a top-level
+  group like `team` or `mdp` with its own filesystem root, its own git
+  repository under `<bucket>/.git`, and its own admin list in
+  `.stache/bucket.json`. Bucket admins have full access inside their buckets;
+  all agent/API tools are scoped to one bucket. Moving/copying between buckets
+  is allowed only for someone who administers both.
+- **A real filesystem.** Within a bucket, admins get the whole tree under `/`:
+  `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`,
+  `edit_file`, `glob_files`, `grep_files`. Files are plain files on disk — back
+  them up, sync them, or inspect them with normal tools.
 - **Share a directory, get a stache.** Sharing a directory creates one stache at
   `/s/<slug>/` exposing its entire subtree. There are no nested shares; moving a
   shared directory keeps its slug and moves its `.stache/` metadata with it.
@@ -87,6 +94,14 @@ PUBLIC_ORIGIN=http://127.0.0.1:8080 \
 go run ./cmd/stache serve -listen 127.0.0.1:8080 -data ./data
 ```
 
+Create your first bucket from the CLI (or from the UI once signed in as an
+instance admin):
+
+```bash
+go run ./cmd/stache bucket create --data ./data \
+  --slug team --title Team --admins '*@example.com'
+```
+
 Open <http://127.0.0.1:8080> and sign in through the development login (enabled
 by `DEV_MODE=1`):
 
@@ -101,7 +116,7 @@ STACHE_ADMIN_TOKEN=dev-token \
 ADMIN_EMAILS=you@example.com \
 go run ./cmd/stache serve -listen 127.0.0.1:8080 -data ./data
 
-curl -H "Authorization: Bearer dev-token" http://127.0.0.1:8080/api/fs/list
+curl -H "Authorization: Bearer dev-token" "http://127.0.0.1:8080/api/fs/list?bucket=team&path=/"
 ```
 
 Create a persistent personal token from the CLI subcommand:
@@ -205,7 +220,7 @@ Environment variables (flags exist for `-listen`, `-content-listen`, `-data`,
 | `STACHE_DATA_DIR` | `./data` | Root filesystem directory |
 | `PUBLIC_ORIGIN` | `http://127.0.0.1:8080` | Shell origin (links, OAuth redirects, CSP `frame-ancestors`) |
 | `CONTENT_ORIGIN` | same as `PUBLIC_ORIGIN` | Content origin; set differently to isolate shared HTML |
-| `ADMIN_EMAILS` | *(empty)* | Comma-separated email globs; empty means nobody is admin |
+| `ADMIN_EMAILS` | *(empty)* | Instance admins (comma-separated email globs): create buckets and manage tokens. Bucket content access is controlled separately by each bucket's `admins` list |
 | `SESSION_SECRET` | generated | Optional fixed signing secret for sessions/view grants |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | *(empty)* | Google OIDC sign-in |
 | `GOOGLE_HOSTED_DOMAIN` | *(empty)* | Restrict Google sign-in to a Workspace domain |
@@ -221,25 +236,31 @@ access rules mean nobody can read the share.
 
 ```text
 <data>/
-  .stache/app.db                 global auth DB: sessions, tokens, OAuth 2.1, device codes
-  .git/                          auto-committed history of the data root
-  crm/
-    contacts.sqlite              ordinary SQLite file, queryable by agents
-    notes.md                     rendered on the fly at /s/crm/notes.md
+  .stache/app.db                 instance auth DB: sessions, tokens, OAuth 2.1, device codes
+  team/                          bucket "team" (its own filesystem, .git, admins)
+    .git/                        auto-committed history for this bucket only
     .stache/
-      share.json                 title, access (public/members/emails/roles), state write, CSP
-      state.db                   per-stache JSON state, audit log, comments, collab data
-  docs/
-    q4/
-      index.md
-      .stache/share.json
+      bucket.json                bucket title/description/admins
+    crm/
+      contacts.sqlite            ordinary SQLite file, queryable by bucket agents
+      notes.md                   rendered on the fly at /s/crm/notes.md
+      .stache/
+        share.json               title, access (public/members/emails/roles), state write, CSP
+        state.db                 per-stache JSON state, audit log, comments, collab data
+  mdp/                           separate bucket with its own admins, files, and git history
+    .stache/bucket.json
+    ...
 ```
 
 - Hidden/rejected everywhere: `.stache` in public serving and non-admin file
   operations, `.git`, `.gitignore`, symlinks, `.env`, `.dev.vars`, `.npmrc`.
-- Admins can read `.stache/` metadata through `/api/fs/*` and MCP; metadata is
-  read-only there (change shares via `/api/shares`). Runtime SQLite databases are
-  gitignored; `share.json` files are committed.
+- Bucket admins can read their bucket's `.stache/` metadata through `/api/fs/*`
+  and MCP; it is read-only there (change shares via `/api/shares` and bucket
+  metadata/admins via `/api/buckets`). Runtime SQLite databases are gitignored;
+  `share.json` and `bucket.json` files are committed in each bucket's git repo.
+- Bucket creation and admin management: `POST /api/buckets` (instance admin) or
+  `stache bucket create --slug team --title Team --admins a@example.com,b@example.com`.
+  A bucket's admins are email globs and/or broker roles; empty denies everyone.
 - Share access rules are OR'd: `public`, `members` (any signed-in user), email
   globs (`*@example.com`), and broker roles. Share `state.write` controls
   per-stache JSON state and comments separately.
@@ -249,27 +270,27 @@ access rules mean nobody can read the share.
 
 ## SQLite, Lua, and agent tools
 
-SQLite databases are just files in the tree. For example, create a small CRM and
-query it over HTTP (admin bearer token):
+SQLite databases are just files inside a bucket. For example, create a small CRM
+in the `team` bucket and query it over HTTP (bucket-admin bearer token):
 
 ```bash
-# Create /crm/contacts.sqlite and its schema
+# Create /crm/contacts.sqlite in bucket "team" and its schema
 curl -s -X POST https://stache.example.com/api/fs/sqlite/exec \
   -H "Authorization: Bearer $STACHE_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/crm/contacts.sqlite","create":true,"sql":"CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT)"}'
+  -d '{"bucket":"team","path":"/crm/contacts.sqlite","create":true,"sql":"CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT, email TEXT)"}'
 
 # Insert with bind params and CAS on the returned sha256
 curl -s -X POST https://stache.example.com/api/fs/sqlite/exec \
   -H "Authorization: Bearer $STACHE_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/crm/contacts.sqlite","sql":"INSERT INTO contacts (name,email) VALUES (?,?)","params":["Ada","ada@example.com"],"expected_sha256":"<sha>"}'
+  -d '{"bucket":"team","path":"/crm/contacts.sqlite","sql":"INSERT INTO contacts (name,email) VALUES (?,?)","params":["Ada","ada@example.com"],"expected_sha256":"<sha>"}'
 
 # Read-only query
 curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
   -H "Authorization: Bearer $STACHE_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/crm/contacts.sqlite","sql":"SELECT name, email FROM contacts"}'
+  -d '{"bucket":"team","path":"/crm/contacts.sqlite","sql":"SELECT name, email FROM contacts"}'
 ```
 
 Inside `run_lua`, the `sqlite` module stages database changes through the same
@@ -291,7 +312,11 @@ Markdown file are rolled back.
 
 ### MCP tools (`/mcp`, Bearer-only)
 
-- **Filesystem:** `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`
+All bucket-scoped tools take a `bucket` argument; `mv`/`cp` also accept
+`from_bucket`/`to_bucket` for cross-bucket moves when the caller administers both.
+
+- **Buckets:** `list_buckets`, `create_bucket`, `update_bucket`
+- **Filesystem (`bucket` required):** `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`
 - **Files & search:** `read_file`, `write_file`, `edit_file`, `glob_files`,
   `grep_files`, `run_lua`
 - **SQLite:** `sqlite_query`, `sqlite_exec`
@@ -319,6 +344,8 @@ GET  /                                 embedded web UI (filesystem browser)
 GET  /settings/tokens, /activate
 GET  /s/<slug>/...                     public or gated content (content origin)
 
+GET|POST /api/buckets, GET|PATCH /api/buckets/{bucket}
+
 GET  /api/auth/me
 POST /api/auth/logout
 GET  /api/tokens, POST /api/tokens, DELETE /api/tokens/{id}
@@ -326,19 +353,21 @@ POST /api/device/start, /api/device/poll, /api/device/approve
 GET/POST /oauth/authorize, POST /oauth/token, POST /oauth/revoke, POST /oauth/register
 POST /mcp
 
-GET    /api/fs/list?path=/
-GET    /api/fs/stat?path=/x
-GET|HEAD|PUT /api/fs/file?path=/x    CAS via If-Match / If-None-Match, Range supported
-POST   /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/lua
-DELETE /api/fs?path=/x&recursive=1
-POST   /api/fs/sqlite/query, /api/fs/sqlite/exec
+GET    /api/fs/list?bucket=team&path=/
+GET    /api/fs/stat?bucket=team&path=/x
+GET|HEAD|PUT /api/fs/file?bucket=team&path=/x    CAS via If-Match / If-None-Match, Range supported
+POST   /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/lua   ({"bucket":"team",...})
+DELETE /api/fs?bucket=team&path=/x&recursive=1
+POST   /api/fs/sqlite/query, /api/fs/sqlite/exec  ({"bucket":"team",...})
+       move/copy across buckets: {"from_bucket":"team","from":"/x","to_bucket":"mdp","to":"/y"}
 
-GET|POST /api/shares, GET|PATCH|DELETE /api/shares/{slug}
+GET|POST /api/shares?bucket=team / {"bucket":"team",...}
+GET|PATCH|DELETE /api/shares/{slug}
 GET|PUT|PATCH|DELETE /api/stashes/{slug}/state
 GET|POST /api/stashes/{slug}/comments, PATCH /api/stashes/{slug}/comments/{id}
 GET  /api/stashes/{slug}/collab        WebSocket (Yjs sync/awareness)
-GET  /api/search?q=...
-GET  /api/history, POST /api/history/commit, GET /api/history/show,
+GET  /api/search?bucket=team&q=...
+GET  /api/history?bucket=team, POST /api/history/commit, GET /api/history/show,
 POST /api/history/restore
 ```
 
@@ -363,8 +392,13 @@ describe the earlier Cloudflare Workers runtime and are kept for history).
   grant and redirects to `CONTENT_ORIGIN/_open`, which sets an `HttpOnly` view
   cookie for the content host. Public shares work anonymously on the content
   host without any cookie.
-- **Admin surface:** `/api/fs/*`, `/api/shares*`, `/api/history*`, `/api/search`,
-  `/mcp`, and collab require an admin identity. Non-admins can only read shares
+- **Bucket admin surface:** `/api/fs/*`, `/api/shares*`, `/api/history*`,
+  `/api/search`, `/mcp`, and collab require an admin identity for the relevant
+  bucket. Each bucket has its own admin list (`admins.emails`, `admins.roles`)
+  stored in `<bucket>/.stache/bucket.json`; instance admins (`ADMIN_EMAILS`) can
+  create buckets but do **not** automatically read or write their contents.
+  Bucket admins of both source and destination may move/copy between buckets;
+  every other operation is scoped to one bucket. Non-admins can only read shares
   allowed by each share's access rule. Writes through cookie sessions require
   `X-Stache-CSRF: 1` and a matching `Origin`; bearer tokens are not ambient
   credentials.
@@ -390,6 +424,7 @@ Project layout:
 
 ```text
 cmd/stache/             CLI entrypoint: serve, token create
+internal/buckets/       bucket discovery, per-bucket admins, separate stores + git histories
 internal/store/         filesystem CRUD, shares, on-the-fly Markdown, CAS/Tx
 internal/state/         per-stache SQLite (state, audit, comments)
 internal/sqlitefs/      SQLite file query/exec with CAS and byte-level helpers for Lua

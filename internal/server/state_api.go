@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -33,31 +34,31 @@ func parseIfMatchVersion(r *http.Request) (*int, error) {
 	return &v, nil
 }
 
-func (s *Server) resolveStateStore(w http.ResponseWriter, slug string) (*store.Share, *state.Store, bool) {
-	sh := s.store.ResolveShare(slug)
+func (s *Server) resolveStateStore(w http.ResponseWriter, slug string) (*buckets.Bucket, *store.Share, *state.Store, bool) {
+	b, sh := s.resolveShare(slug)
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	if !sh.State.Enabled {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "state_disabled"})
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	st, err := s.stateCache.Get(s.store.StateDBPath(sh))
+	st, err := s.stateCache.Get(b.Store.StateDBPath(sh))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "state_open_failed", "message": err.Error()})
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	return sh, st, true
+	return b, sh, st, true
 }
 
 func (s *Server) handleStateGet(w http.ResponseWriter, r *http.Request) {
-	sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
+	b, sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
 	if !ok {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(sh, id) {
+	if !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -71,12 +72,12 @@ func (s *Server) handleStateGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatePut(w http.ResponseWriter, r *http.Request) {
-	sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
+	b, sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
 	if !ok {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(sh, id) {
+	if !s.canWriteState(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -113,12 +114,12 @@ func (s *Server) handleStatePut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatePatch(w http.ResponseWriter, r *http.Request) {
-	sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
+	b, sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
 	if !ok {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(sh, id) {
+	if !s.canWriteState(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -154,12 +155,12 @@ func (s *Server) handleStatePatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStateDelete(w http.ResponseWriter, r *http.Request) {
-	sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
+	b, sh, st, ok := s.resolveStateStore(w, r.PathValue("slug"))
 	if !ok {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(sh, id) {
+	if !s.canWriteState(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -173,17 +174,17 @@ func (s *Server) handleStateDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommentsList(w http.ResponseWriter, r *http.Request) {
-	sh := s.store.ResolveShare(r.PathValue("slug"))
+	b, sh := s.resolveShare(r.PathValue("slug"))
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(sh, id) {
+	if !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
-	st, err := s.stateCache.Get(s.store.StateDBPath(sh))
+	st, err := s.stateCache.Get(b.Store.StateDBPath(sh))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": err.Error()})
 		return
@@ -200,13 +201,13 @@ func (s *Server) handleCommentsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommentsCreate(w http.ResponseWriter, r *http.Request) {
-	sh := s.store.ResolveShare(r.PathValue("slug"))
+	b, sh := s.resolveShare(r.PathValue("slug"))
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	id := s.authenticate(r)
-	if id == nil || !s.canReadShare(sh, id) {
+	if id == nil || !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -224,7 +225,7 @@ func (s *Server) handleCommentsCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "body is required"})
 		return
 	}
-	st, err := s.stateCache.Get(s.store.StateDBPath(sh))
+	st, err := s.stateCache.Get(b.Store.StateDBPath(sh))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": err.Error()})
 		return
@@ -245,13 +246,13 @@ func (s *Server) handleCommentsCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCommentPatch(w http.ResponseWriter, r *http.Request) {
-	sh := s.store.ResolveShare(r.PathValue("slug"))
+	b, sh := s.resolveShare(r.PathValue("slug"))
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	id := s.authenticate(r)
-	if id == nil || !s.canReadShare(sh, id) {
+	if id == nil || !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -262,7 +263,7 @@ func (s *Server) handleCommentPatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	st, err := s.stateCache.Get(s.store.StateDBPath(sh))
+	st, err := s.stateCache.Get(b.Store.StateDBPath(sh))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": err.Error()})
 		return

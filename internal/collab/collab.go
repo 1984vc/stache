@@ -35,7 +35,6 @@ type User struct {
 }
 
 type Manager struct {
-	store      *store.Store
 	stateCache *state.StoreCache
 	upgrader   websocket.Upgrader
 
@@ -43,9 +42,8 @@ type Manager struct {
 	rooms map[string]*room
 }
 
-func NewManager(st *store.Store, stateCache *state.StoreCache) *Manager {
+func NewManager(stateCache *state.StoreCache) *Manager {
 	return &Manager{
-		store:      st,
 		stateCache: stateCache,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
@@ -68,7 +66,7 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, sh *store.Share, relSub string, email, name string) {
+func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, st *store.Store, sh *store.Share, relSub string, email, name string) {
 	cleanSub, err := store.CleanPath(relSub, false)
 	if err != nil {
 		http.Error(w, "invalid path", http.StatusBadRequest)
@@ -78,7 +76,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, sh *store.Shar
 	if sh.Path != "" {
 		fullRel = sh.Path + "/" + cleanSub
 	}
-	if !m.store.Exists(fullRel) || m.store.IsDir(fullRel) {
+	if !st.Exists(fullRel) || st.IsDir(fullRel) {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
@@ -88,7 +86,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, sh *store.Shar
 		return
 	}
 
-	rm, err := m.getOrLoadRoom(sh, cleanSub, fullRel)
+	rm, err := m.getOrLoadRoom(st, sh, cleanSub, fullRel)
 	if err != nil {
 		_ = conn.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
 		_ = conn.Close()
@@ -116,8 +114,8 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, sh *store.Shar
 	rm.leave(c)
 }
 
-func (m *Manager) getOrLoadRoom(sh *store.Share, relSub, fullRel string) (*room, error) {
-	key := sh.Slug + ":" + relSub
+func (m *Manager) getOrLoadRoom(st *store.Store, sh *store.Share, relSub, fullRel string) (*room, error) {
+	key := st.Root() + ":" + sh.Slug + ":" + relSub
 	m.mu.Lock()
 	if existing, ok := m.rooms[key]; ok {
 		m.mu.Unlock()
@@ -126,7 +124,7 @@ func (m *Manager) getOrLoadRoom(sh *store.Share, relSub, fullRel string) (*room,
 	}
 	m.mu.Unlock()
 
-	stStore, err := m.stateCache.Get(m.store.StateDBPath(sh))
+	stStore, err := m.stateCache.Get(st.StateDBPath(sh))
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +132,7 @@ func (m *Manager) getOrLoadRoom(sh *store.Share, relSub, fullRel string) (*room,
 		return nil, err
 	}
 
-	raw, err := m.store.ReadFile(fullRel)
+	raw, err := st.ReadFile(fullRel)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +172,7 @@ func (m *Manager) getOrLoadRoom(sh *store.Share, relSub, fullRel string) (*room,
 
 	rm := &room{
 		mgr:         m,
+		st:          st,
 		slug:        sh.Slug,
 		relSub:      relSub,
 		fullRel:     fullRel,
@@ -275,6 +274,7 @@ func (c *client) readLoop() {
 
 type room struct {
 	mgr         *Manager
+	st          *store.Store
 	slug        string
 	relSub      string
 	fullRel     string
@@ -354,7 +354,7 @@ func (rm *room) leave(c *client) {
 }
 
 func (rm *room) checkExternalChange() {
-	raw, err := rm.mgr.store.ReadFile(rm.fullRel)
+	raw, err := rm.st.ReadFile(rm.fullRel)
 	if err != nil {
 		return
 	}
@@ -494,7 +494,7 @@ func (rm *room) flushNow() {
 	content := rm.frontmatter + md
 	rm.mu.Unlock()
 
-	st, err := rm.mgr.store.WriteFile(rm.fullRel, []byte(content), "text/markdown; charset=utf-8")
+	st, err := rm.st.WriteFile(rm.fullRel, []byte(content), "text/markdown; charset=utf-8")
 	if err != nil {
 		return
 	}

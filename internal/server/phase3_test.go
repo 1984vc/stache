@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/state"
-	"github.com/1984vc/1984-stache/internal/store"
 )
 
 func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
@@ -27,9 +27,12 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	st, err := store.New(dir)
+	bm, err := buckets.New(dir, false)
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("buckets.New: %v", err)
+	}
+	if _, err := bm.Create(buckets.CreateInput{Slug: "main", Title: "Main", Admins: &buckets.Admins{Emails: []string{"admin@1984.vc"}}}, ""); err != nil {
+		t.Fatalf("create bucket: %v", err)
 	}
 	authStore, err := auth.Open(filepath.Join(dir, ".stache", "app.db"), "")
 	if err != nil {
@@ -37,7 +40,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 	defer authStore.Close()
 
-	srv := New(cfg, st, state.NewCache(), auth.NewHandler(cfg, authStore))
+	srv := New(cfg, bm, state.NewCache(), auth.NewHandler(cfg, authStore))
 	defer srv.Close()
 
 	adminPrincipal := auth.Principal{Email: "admin@1984.vc", Name: "Admin", Sub: "sub-1"}
@@ -59,7 +62,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 
 	// /mcp accepts Bearer token and can call run_lua + share_directory
-	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"code":"assert(fs.write('/priv/index.md', '# Secret'))"}}}`), map[string]string{
+	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"bucket":"main","code":"assert(fs.write('/priv/index.md', '# Secret'))"}}}`), map[string]string{
 		"Authorization": "Bearer " + bearerTok,
 	})
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
@@ -67,7 +70,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 
 	// Share /priv privately (members/admin only)
-	rec = doReq(srv, "POST", "stache.example.com", "/api/shares", []byte(`{"path":"/priv","slug":"priv","public":false}`), map[string]string{
+	rec = doReq(srv, "POST", "stache.example.com", "/api/shares", []byte(`{"bucket":"main","path":"/priv","slug":"priv","public":false}`), map[string]string{
 		"Authorization": "Bearer " + bearerTok,
 	})
 	if rec.Code != 201 {

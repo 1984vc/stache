@@ -12,12 +12,13 @@ import (
 )
 
 func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	if !ok {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"query": "", "matches": []search.GrepMatch{}, "truncated": false})
+		writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "query": "", "matches": []search.GrepMatch{}, "truncated": false})
 		return
 	}
 	basePath := r.URL.Query().Get("path")
@@ -26,7 +27,7 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	matches, truncated, err := search.Grep(r.Context(), s.store, search.GrepOptions{
+	matches, truncated, err := search.Grep(r.Context(), b.Store, search.GrepOptions{
 		Pattern:       q,
 		BasePath:      basePath,
 		Include:       include,
@@ -42,6 +43,7 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 		matches = []search.GrepMatch{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":    b.Slug,
 		"query":     q,
 		"matches":   matches,
 		"truncated": truncated,
@@ -49,51 +51,55 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistoryLog(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	if !ok {
 		return
 	}
-	if s.history == nil || !s.history.Enabled() {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "entries": []history.Entry{}})
+	if b.History == nil || !b.History.Enabled() {
+		writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "enabled": false, "entries": []history.Entry{}})
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	entries, err := s.history.Log(r.Context(), r.URL.Query().Get("path"), limit)
+	entries, err := b.History.Log(r.Context(), r.URL.Query().Get("path"), limit)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "entries": entries})
+	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "enabled": true, "entries": entries})
 }
 
 func (s *Server) handleHistoryCommit(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdminMutation(w, r); !ok {
-		return
-	}
-	if s.history == nil || !s.history.Enabled() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
-		return
-	}
 	var body struct {
+		Bucket  string `json:"bucket"`
 		Message string `json:"message"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	sha, committed, err := s.history.Commit(r.Context(), body.Message)
+	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	if !ok {
+		return
+	}
+	if b.History == nil || !b.History.Enabled() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
+		return
+	}
+	sha, committed, err := b.History.Commit(r.Context(), body.Message)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "commit_failed", "message": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"committed": committed, "sha": sha})
+	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "committed": committed, "sha": sha})
 }
 
 func (s *Server) handleHistoryShow(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
+	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	if !ok {
 		return
 	}
-	if s.history == nil || !s.history.Enabled() {
+	if b.History == nil || !b.History.Enabled() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
 		return
 	}
-	data, err := s.history.Show(r.Context(), r.URL.Query().Get("sha"), r.URL.Query().Get("path"))
+	data, err := b.History.Show(r.Context(), r.URL.Query().Get("sha"), r.URL.Query().Get("path"))
 	if errors.Is(err, history.ErrBadSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": err.Error()})
 		return
@@ -107,22 +113,24 @@ func (s *Server) handleHistoryShow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdminMutation(w, r); !ok {
-		return
-	}
-	if s.history == nil || !s.history.Enabled() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
-		return
-	}
 	var body struct {
-		SHA  string `json:"sha"`
-		Path string `json:"path"`
+		Bucket string `json:"bucket"`
+		SHA    string `json:"sha"`
+		Path   string `json:"path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
 		return
 	}
-	newSHA, err := s.history.Restore(r.Context(), body.SHA, body.Path)
+	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	if !ok {
+		return
+	}
+	if b.History == nil || !b.History.Enabled() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
+		return
+	}
+	newSHA, err := b.History.Restore(r.Context(), body.SHA, body.Path)
 	if errors.Is(err, history.ErrBadSHA) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": err.Error()})
 		return
@@ -131,6 +139,6 @@ func (s *Server) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "restore_failed", "message": err.Error()})
 		return
 	}
-	_ = s.store.RefreshShares()
-	writeJSON(w, http.StatusOK, map[string]any{"restored": true, "sha": newSHA})
+	_ = b.Store.RefreshShares()
+	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "restored": true, "sha": newSHA})
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,15 +11,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
-	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/server"
 	"github.com/1984vc/1984-stache/internal/state"
-	"github.com/1984vc/1984-stache/internal/store"
 )
 
 func main() {
@@ -30,6 +31,10 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 && args[0] == "token" {
 		runTokenCmd(cfg, args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "bucket" {
+		runBucketCmd(cfg, args[1:])
 		return
 	}
 	if len(args) > 0 && args[0] == "serve" {
@@ -54,30 +59,25 @@ func main() {
 		log.Printf("WARNING: static admin bearer token enabled (testing only; unset STACHE_ADMIN_TOKEN / -admin-token in production)")
 	}
 
-	st, err := store.New(cfg.DataDir)
+	historyEnabled := os.Getenv("STACHE_GIT_HISTORY") != "0"
+	bm, err := buckets.New(cfg.DataDir, historyEnabled)
 	if err != nil {
-		log.Fatalf("store: %v", err)
+		log.Fatalf("buckets: %v", err)
 	}
-	authStore, err := auth.Open(filepath.Join(st.Root(), ".stache", "app.db"), cfg.SessionSecret)
+	authStore, err := auth.Open(filepath.Join(bm.Root(), ".stache", "app.db"), cfg.SessionSecret)
 	if err != nil {
 		log.Fatalf("auth db: %v", err)
 	}
 	defer authStore.Close()
 
 	stateCache := state.NewCache()
-	srv := server.New(cfg, st, stateCache, auth.NewHandler(cfg, authStore))
+	srv := server.New(cfg, bm, stateCache, auth.NewHandler(cfg, authStore))
 	defer srv.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	if os.Getenv("STACHE_GIT_HISTORY") != "0" {
-		if hist, err := history.Open(st.Root()); err != nil {
-			log.Printf("git history init warning: %v", err)
-		} else if hist.Enabled() {
-			srv.SetHistory(hist)
-			hist.StartAutoCommit(ctx, 60*time.Second)
-		}
+	if historyEnabled {
+		bm.StartAutoCommit(ctx, 60*time.Second)
 	}
 
 	var handler http.Handler = srv
@@ -100,7 +100,7 @@ func main() {
 
 	go func() {
 		log.Printf("stache listening on http://%s (public=%s content=%s data=%s)",
-			cfg.Listen, cfg.PublicOrigin, cfg.ContentOrigin, st.Root())
+			cfg.Listen, cfg.PublicOrigin, cfg.ContentOrigin, bm.Root())
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}
@@ -158,4 +158,75 @@ func runTokenCmd(cfg config.Config, args []string) {
 		log.Fatalf("create token: %v", err)
 	}
 	fmt.Println(raw)
+}
+
+func runBucketCmd(cfg config.Config, args []string) {
+	if len(args) == 0 {
+		log.Fatalf("usage: stache bucket <create|list> ...")
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("bucket create", flag.ExitOnError)
+		slug := fs.String("slug", "", "bucket slug (e.g. team)")
+		title := fs.String("title", "", "display title (e.g. Team)")
+		description := fs.String("description", "", "description")
+		admins := fs.String("admins", "", "comma-separated admin emails/globs")
+		roles := fs.String("roles", "", "comma-separated admin roles")
+		dataDir := fs.String("data", cfg.DataDir, "root data directory")
+		_ = fs.Parse(args[1:])
+		if *slug == "" {
+			log.Fatalf("--slug is required")
+		}
+		abs, err := filepath.Abs(*dataDir)
+		if err != nil {
+			log.Fatalf("data dir: %v", err)
+		}
+		bm, err := buckets.New(abs, os.Getenv("STACHE_GIT_HISTORY") != "0")
+		if err != nil {
+			log.Fatalf("buckets: %v", err)
+		}
+		adminList := splitList(*admins)
+		roleList := splitList(*roles)
+		if len(adminList) == 0 && len(roleList) == 0 {
+			log.Fatalf("at least one --admins or --roles value is required")
+		}
+		b, err := bm.Create(buckets.CreateInput{
+			Slug:        *slug,
+			Title:       *title,
+			Description: *description,
+			Admins:      &buckets.Admins{Emails: adminList, Roles: roleList},
+		}, "")
+		if err != nil {
+			log.Fatalf("create bucket: %v", err)
+		}
+		raw, _ := json.MarshalIndent(b.Meta, "", "  ")
+		fmt.Println(string(raw))
+	case "list":
+		fs := flag.NewFlagSet("bucket list", flag.ExitOnError)
+		dataDir := fs.String("data", cfg.DataDir, "root data directory")
+		_ = fs.Parse(args[1:])
+		abs, err := filepath.Abs(*dataDir)
+		if err != nil {
+			log.Fatalf("data dir: %v", err)
+		}
+		bm, err := buckets.New(abs, false)
+		if err != nil {
+			log.Fatalf("buckets: %v", err)
+		}
+		for _, b := range bm.List() {
+			fmt.Printf("%s\t%s\tadmins=%s roles=%s\n", b.Slug, b.Title, strings.Join(b.Admins.Emails, ","), strings.Join(b.Admins.Roles, ","))
+		}
+	default:
+		log.Fatalf("usage: stache bucket <create|list> ...")
+	}
+}
+
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

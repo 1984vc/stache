@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/state"
-	"github.com/1984vc/1984-stache/internal/store"
 )
 
 func newTestServer(t *testing.T, authFn Authenticator) *Server {
@@ -25,11 +25,14 @@ func newTestServer(t *testing.T, authFn Authenticator) *Server {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	st, err := store.New(cfg.DataDir)
+	bm, err := buckets.New(cfg.DataDir, false)
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("buckets.New: %v", err)
 	}
-	srv := New(cfg, st, state.NewCache())
+	if _, err := bm.Create(buckets.CreateInput{Slug: "main", Title: "Main", Admins: &buckets.Admins{Emails: []string{"admin@1984.vc"}}}, ""); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+	srv := New(cfg, bm, state.NewCache())
 	srv.SetAuthenticator(authFn)
 	t.Cleanup(srv.Close)
 	return srv
@@ -66,26 +69,26 @@ func TestPhase2FailClosedAndCSRF(t *testing.T) {
 	})
 
 	// Unauthenticated -> 401
-	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?path=/", nil, nil); rec.Code != 401 {
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/", nil, nil); rec.Code != 401 {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 	// Non-admin -> 403
-	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?path=/", nil, map[string]string{"X-Test-User": "member"}); rec.Code != 403 {
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/", nil, map[string]string{"X-Test-User": "member"}); rec.Code != 403 {
 		t.Fatalf("expected 403, got %d", rec.Code)
 	}
 	// Cookie mutation without CSRF header -> 403
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"path":"/a"}`), map[string]string{"X-Test-User": "admin-cookie"}); rec.Code != 403 {
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"bucket":"main","path":"/a"}`), map[string]string{"X-Test-User": "admin-cookie"}); rec.Code != 403 {
 		t.Fatalf("expected 403 for missing CSRF, got %d", rec.Code)
 	}
 	// Cookie mutation with CSRF header -> 201
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"path":"/a"}`), map[string]string{
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"bucket":"main","path":"/a"}`), map[string]string{
 		"X-Test-User":   "admin-cookie",
 		"X-Stache-CSRF": "1",
 	}); rec.Code != 201 {
 		t.Fatalf("expected 201 with CSRF, got %d: %s", rec.Code, rec.Body.String())
 	}
 	// Content host cannot reach admin API -> 404
-	if rec := doReq(srv, "GET", "staches.example.com", "/api/fs/list?path=/", nil, map[string]string{"X-Test-User": "admin-bearer"}); rec.Code != 404 {
+	if rec := doReq(srv, "GET", "staches.example.com", "/api/fs/list?bucket=main&path=/", nil, map[string]string{"X-Test-User": "admin-bearer"}); rec.Code != 404 {
 		t.Fatalf("expected 404 on content host for /api/fs/list, got %d", rec.Code)
 	}
 }
@@ -104,19 +107,19 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 	adminHdr := map[string]string{"X-Test-User": "admin"}
 
 	// Create directory & upload markdown + binary file.
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"path":"/docs/q4"}`), adminHdr); rec.Code != 201 {
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"bucket":"main","path":"/docs/q4"}`), adminHdr); rec.Code != 201 {
 		t.Fatalf("mkdir: %d %s", rec.Code, rec.Body.String())
 	}
 	mdBody := []byte("---\ntitle: Q4 Notes\n---\n# Hello Q4\n")
-	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?path=/docs/q4/index.md", mdBody, adminHdr); rec.Code != 200 {
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/docs/q4/index.md", mdBody, adminHdr); rec.Code != 200 {
 		t.Fatalf("put index.md: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?path=/docs/q4/data.txt", []byte("0123456789"), adminHdr); rec.Code != 200 {
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/docs/q4/data.txt", []byte("0123456789"), adminHdr); rec.Code != 200 {
 		t.Fatalf("put data.txt: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Share directory as public.
-	shareReq := []byte(`{"path":"/docs/q4","slug":"q4","public":true}`)
+	shareReq := []byte(`{"bucket":"main","path":"/docs/q4","slug":"q4","public":true}`)
 	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares", shareReq, adminHdr); rec.Code != 201 {
 		t.Fatalf("share: %d %s", rec.Code, rec.Body.String())
 	}

@@ -24,67 +24,80 @@ MCP endpoint: %s/mcp (Streamable HTTP JSON-RPC 2.0, Bearer token or OAuth 2.1)
 
 ## Model
 
-Stache is a regular filesystem with whole-subtree directory shares:
-- Admins have full filesystem access under '/'.
-- Sharing a directory creates one stache at '/s/<slug>/' exposing its entire subtree.
-- Shares cannot be nested; moving a shared directory carries its share and per-stache SQLite state automatically.
-- Every shared directory has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, access control, write rules, CSP) and 'state.db'. Admins can list, stat, and read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
-- '.git/' is hidden everywhere; git history captures the filesystem including '.stache/share.json' (runtime SQLite DBs are gitignored).
+Stache is a set of independent filesystem buckets (for example "team" and "mdp"):
+- Each bucket is its own filesystem root, its own git repository, and its own list of bucket admins (email globs and/or roles in '.stache/bucket.json').
+- Bucket admins have full read/write access inside their bucket. A user who administers two buckets can move or copy files between them; all other tools are scoped to one bucket.
+- Every filesystem, SQLite, Lua, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
+- Sharing a directory creates one stache at '/s/<slug>/' exposing its entire subtree. Share slugs are globally unique across buckets; shares cannot be nested.
+- Every shared directory has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, access control, write rules, CSP) and 'state.db'. Bucket admins can list/stat/read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
+- Instance admins (ADMIN_EMAILS) create buckets and manage bucket metadata; bucket content requires being in that bucket's admins.
+- '.git/' is hidden everywhere; each bucket's git history captures its files including '.stache/share.json' and '.stache/bucket.json' (runtime SQLite DBs are gitignored).
 
-## SQLite files in the filesystem
+## SQLite files in a bucket
 
-SQLite databases are ordinary files (for example '/crm/contacts.sqlite'). Agents can create, query, and update them in place:
-- Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
-- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. Supports optimistic CAS on the database file sha256 and returns the new sha256.
-- In 'run_lua', the 'sqlite' module provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
+SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside a bucket. Agents can create, query, and update them in place:
+- Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"bucket": "team", "path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
+- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. Supports optimistic CAS on the database file sha256 and returns the new sha256.
+- In 'run_lua' (MCP "bucket" argument), the 'sqlite' module provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
 
 ## Concurrency & Scripting
 
 - File reads and stats return 'sha256' (and HTTP 'ETag').
-- Single-file writes ('write_file', 'edit_file', 'PUT /api/fs/file') support optimistic CAS via 'expected_sha256' / 'If-Match' and 'create_only' / 'If-None-Match: *', returning '409 Conflict' with the current 'sha256' on mismatch.
-- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_lua': a sandboxed Lua runtime with 'fs', 'json', 'csv', and 'sqlite' modules running inside an optimistic transaction (commits atomically or rolls back on error/conflict).
+- Single-file writes ('write_file', 'edit_file', 'PUT /api/fs/file?bucket=team&path=/x') support optimistic CAS via 'expected_sha256' / 'If-Match' and 'create_only' / 'If-None-Match: *', returning '409 Conflict' with the current 'sha256' on mismatch.
+- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_lua': a sandboxed Lua runtime scoped to one bucket with 'fs', 'json', 'csv', and 'sqlite' modules running inside an optimistic transaction.
+- Cross-bucket moves/copies require the caller to be an admin of both buckets: POST '/api/fs/move' or '/api/fs/copy' with {"from_bucket": "team", "from": "/x", "to_bucket": "mdp", "to": "/y"}. Moving a directory carries its share binding and SQLite state; copying skips bucket metadata.
 
 ## MCP Tools
 
-- Filesystem: ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for admins)
+- Buckets: list_buckets, create_bucket, update_bucket
+- Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
 - Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_lua
 - SQLite files: sqlite_query, sqlite_exec
-- Shares: share_directory, update_share, get_share, list_shares, unshare_directory
+- Shares: share_directory (takes bucket), update_share, get_share, list_shares (takes bucket), unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
 
-## HTTP API (Admin)
+## HTTP API (Bucket scoped)
 
-- GET  /api/fs/list?path=/
-- GET  /api/fs/stat?path=/file
-- GET|HEAD|PUT /api/fs/file?path=/file (supports Range, If-Match, If-None-Match: *)
-- POST /api/fs/dir   {"path": "/dir"}
-- POST /api/fs/move  {"from": "/a", "to": "/b"}
-- POST /api/fs/copy  {"from": "/a", "to": "/b", "recursive": true}
-- DELETE /api/fs?path=/x&recursive=1
-- POST /api/fs/lua   {"code": "...", "dry_run": false}
-- POST /api/fs/sqlite/query {"path": "...", "sql": "SELECT ...", "params": []}
-- POST /api/fs/sqlite/exec  {"path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
-- GET|POST /api/shares, GET|PATCH|DELETE /api/shares/:slug
+- GET|POST /api/buckets, GET|PATCH /api/buckets/:bucket
+- GET  /api/fs/list?bucket=team&path=/
+- GET  /api/fs/stat?bucket=team&path=/file
+- GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (supports Range, If-Match, If-None-Match: *)
+- POST /api/fs/dir   {"bucket": "team", "path": "/dir"}
+- POST /api/fs/move  {"bucket": "team", "from": "/a", "to": "/b"} or {"from_bucket": "team", "from": "/a", "to_bucket": "mdp", "to": "/b"}
+- POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket
+- DELETE /api/fs?bucket=team&path=/x&recursive=1
+- POST /api/fs/lua   {"bucket": "team", "code": "...", "dry_run": false}
+- POST /api/fs/sqlite/query {"bucket": "team", "path": "...", "sql": "SELECT ...", "params": []}
+- POST /api/fs/sqlite/exec  {"bucket": "team", "path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
+- GET|POST /api/shares (list/create with "bucket"), GET|PATCH|DELETE /api/shares/:slug
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
+- GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}
 `, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
 	_, _ = w.Write([]byte(guide))
 }
 
 func (s *Server) handleCLIScript(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	script := fmt.Sprintf(`#!/usr/bin/env node
 // Minimal zero-dependency Stache CLI helper for %s
-// Usage: STACHE_TOKEN=... node stache.mjs <ls|cat|put|mkdir|mv|rm|share|unshare|shares> ...
+// Usage: STACHE_TOKEN=... STACHE_BUCKET=team node stache.mjs <buckets|ls|cat|put|mkdir|mv|cp|rm|search|share|shares|unshare> ...
 const ORIGIN = process.env.STACHE_ORIGIN || %q;
 const TOKEN = process.env.STACHE_TOKEN || "";
+const BUCKET = process.env.STACHE_BUCKET || "";
 if (!TOKEN) {
   console.error("Set STACHE_TOKEN (create one at " + ORIGIN + "/settings/tokens)");
   process.exit(1);
 }
 const headers = { Authorization: "Bearer " + TOKEN };
 const [cmd, ...args] = process.argv.slice(2);
-
+function needBucket() {
+  if (!BUCKET) {
+    console.error("Set STACHE_BUCKET to the bucket slug (see: node stache.mjs buckets)");
+    process.exit(1);
+  }
+  return BUCKET;
+}
 async function api(method, path, body, extra = {}) {
   const res = await fetch(ORIGIN + path, { method, headers: { ...headers, ...extra }, body });
   const text = await res.text();
@@ -94,40 +107,48 @@ async function api(method, path, body, extra = {}) {
   }
   return text;
 }
-
 switch (cmd) {
+  case "buckets":
+    console.log(await api("GET", "/api/buckets"));
+    break;
   case "ls":
-    console.log(await api("GET", "/api/fs/list?path=" + encodeURIComponent(args[0] || "/")));
+    console.log(await api("GET", "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/")));
     break;
   case "cat":
-    process.stdout.write(await api("GET", "/api/fs/file?path=" + encodeURIComponent(args[0] || "")));
+    process.stdout.write(await api("GET", "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "")));
     break;
   case "put": {
     const chunks = [];
     for await (const c of process.stdin) chunks.push(c);
-    console.log(await api("PUT", "/api/fs/file?path=" + encodeURIComponent(args[0] || ""), Buffer.concat(chunks)));
+    console.log(await api("PUT", "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || ""), Buffer.concat(chunks)));
     break;
   }
   case "mkdir":
-    console.log(await api("POST", "/api/fs/dir", JSON.stringify({ path: args[0] }), { "Content-Type": "application/json" }));
+    console.log(await api("POST", "/api/fs/dir", JSON.stringify({ bucket: needBucket(), path: args[0] }), { "Content-Type": "application/json" }));
     break;
   case "mv":
-    console.log(await api("POST", "/api/fs/move", JSON.stringify({ from: args[0], to: args[1] }), { "Content-Type": "application/json" }));
+    console.log(await api("POST", "/api/fs/move", JSON.stringify({ bucket: needBucket(), from: args[0], to: args[1] }), { "Content-Type": "application/json" }));
+    break;
+  case "cp":
+    console.log(await api("POST", "/api/fs/copy", JSON.stringify({ bucket: needBucket(), from: args[0], to: args[1], recursive: args.includes("-r") }), { "Content-Type": "application/json" }));
     break;
   case "rm":
-    console.log(await api("DELETE", "/api/fs?path=" + encodeURIComponent(args[0] || "") + (args.includes("-r") ? "&recursive=1" : "")));
+    console.log(await api("DELETE", "/api/fs?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "") + (args.includes("-r") ? "&recursive=1" : "")));
+    break;
+  case "search":
+    console.log(await api("GET", "/api/search?bucket=" + encodeURIComponent(needBucket()) + "&q=" + encodeURIComponent(args[0] || "")));
     break;
   case "shares":
-    console.log(await api("GET", "/api/shares"));
+    console.log(await api("GET", "/api/shares?bucket=" + encodeURIComponent(needBucket())));
     break;
   case "share":
-    console.log(await api("POST", "/api/shares", JSON.stringify({ path: args[0], slug: args[1], public: args.includes("--public") }), { "Content-Type": "application/json" }));
+    console.log(await api("POST", "/api/shares", JSON.stringify({ bucket: needBucket(), path: args[0], slug: args[1], public: args.includes("--public") }), { "Content-Type": "application/json" }));
     break;
   case "unshare":
     console.log(await api("DELETE", "/api/shares/" + encodeURIComponent(args[0] || "")));
     break;
   default:
-    console.error("Usage: stache <ls|cat|put|mkdir|mv|rm|shares|share|unshare> [args...]");
+    console.error("Usage: STACHE_BUCKET=team stache <buckets|ls|cat|put|mkdir|mv|cp|rm|search|shares|share|unshare> [args...]");
     process.exit(1);
 }
 `, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
@@ -135,10 +156,8 @@ switch (cmd) {
 }
 
 func (s *Server) handleFSLua(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdminMutation(w, r); !ok {
-		return
-	}
 	var body struct {
+		Bucket    string `json:"bucket"`
 		Code      string `json:"code"`
 		DryRun    bool   `json:"dry_run"`
 		TimeoutMS int    `json:"timeout_ms"`
@@ -147,11 +166,15 @@ func (s *Server) handleFSLua(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
+	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	if !ok {
+		return
+	}
 	if strings.TrimSpace(body.Code) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "code is required"})
 		return
 	}
-	res, err := lua.Run(r.Context(), s.store, body.Code, lua.Options{
+	res, err := lua.Run(r.Context(), b.Store, body.Code, lua.Options{
 		DryRun:  body.DryRun,
 		Timeout: time.Duration(body.TimeoutMS) * time.Millisecond,
 	})

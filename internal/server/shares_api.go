@@ -2,13 +2,16 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
 type shareSummary struct {
+	Bucket        string            `json:"bucket"`
 	Slug          string            `json:"slug"`
 	Path          string            `json:"path"`
 	Title         string            `json:"title"`
@@ -46,12 +49,17 @@ func describeAccess(a store.Access) string {
 	return strings.Join(parts, "; ")
 }
 
-func toShareSummary(sh store.Share) shareSummary {
+func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 	tags := sh.Tags
 	if tags == nil {
 		tags = []string{}
 	}
+	bucketSlug := ""
+	if b != nil {
+		bucketSlug = b.Slug
+	}
 	return shareSummary{
+		Bucket:        bucketSlug,
 		Slug:          sh.Slug,
 		Path:          apiPath(sh.Path),
 		Title:         sh.Title,
@@ -71,87 +79,110 @@ func toShareSummary(sh store.Share) shareSummary {
 }
 
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
-		return
-	}
-	shares := s.store.Shares()
-	out := make([]shareSummary, 0, len(shares))
-	for _, sh := range shares {
-		out = append(out, toShareSummary(*sh))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"shares": out})
-}
-
-func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.requireAdminMutation(w, r)
+	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
 	if !ok {
 		return
 	}
+	shares := b.Store.Shares()
+	out := make([]shareSummary, 0, len(shares))
+	for _, sh := range shares {
+		out = append(out, toShareSummary(b, *sh))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "shares": out})
+}
+
+func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Path *string `json:"path"`
+		Bucket string  `json:"bucket"`
+		Path   *string `json:"path"`
 		store.ShareInput
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
+	b, id, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	if !ok {
+		return
+	}
 	if body.Path == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "path is required"})
 		return
 	}
-	sh, created, err := s.store.ShareDirectory(*body.Path, body.ShareInput, id.Email)
+	if body.Slug != nil && strings.TrimSpace(*body.Slug) != "" {
+		if otherBucket, existing := s.resolveShare(strings.TrimSpace(*body.Slug)); existing != nil && otherBucket != nil && otherBucket.Slug != b.Slug {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", *body.Slug, otherBucket.Slug)})
+			return
+		}
+	}
+	sh, created, err := b.Store.ShareDirectory(*body.Path, body.ShareInput, id.Email)
 	if err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	if otherBucket, existing := s.resolveShare(sh.Slug); existing != nil && otherBucket != nil && otherBucket.Slug != b.Slug {
+		_, _ = b.Store.Unshare(sh.Slug)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", sh.Slug, otherBucket.Slug)})
 		return
 	}
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
 	}
-	writeJSON(w, status, map[string]any{"share": toShareSummary(sh), "created": created})
+	writeJSON(w, status, map[string]any{"share": toShareSummary(b, sh), "created": created})
 }
 
 func (s *Server) handleShareGet(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
-		return
-	}
 	slug := r.PathValue("slug")
-	sh := s.store.ResolveShare(slug)
+	b, sh := s.resolveShare(slug)
 	if sh == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(*sh)})
+	if _, _, ok := s.requireBucketAdmin(w, r, b.Slug); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(b, *sh)})
 }
 
 func (s *Server) handleSharePatch(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.requireAdminMutation(w, r)
+	slug := r.PathValue("slug")
+	b, _ := s.resolveShare(slug)
+	if b == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	_, id, ok := s.requireBucketAdminMutation(w, r, b.Slug)
 	if !ok {
 		return
 	}
-	slug := r.PathValue("slug")
 	var input store.ShareInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	sh, err := s.store.UpdateShare(slug, input, id.Email)
+	sh, err := b.Store.UpdateShare(slug, input, id.Email)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(sh)})
+	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(b, sh)})
 }
 
 func (s *Server) handleShareDelete(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdminMutation(w, r); !ok {
+	slug := r.PathValue("slug")
+	b, sh := s.resolveShare(slug)
+	if sh == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	slug := r.PathValue("slug")
-	sh, err := s.store.Unshare(slug)
+	if _, _, ok := s.requireBucketAdminMutation(w, r, b.Slug); !ok {
+		return
+	}
+	removed, err := b.Store.Unshare(slug)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"unshared": true, "share": toShareSummary(sh)})
+	writeJSON(w, http.StatusOK, map[string]any{"unshared": true, "share": toShareSummary(b, removed)})
 }

@@ -29,11 +29,11 @@ func TestCollabSeedSyncAndFlush(t *testing.T) {
 
 	cache := state.NewCache()
 	defer cache.CloseAll()
-	mgr := NewManager(st, cache)
+	mgr := NewManager(cache)
 	defer mgr.Close()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mgr.ServeWS(w, r, &sh, "note.md", r.URL.Query().Get("email"), "User")
+		mgr.ServeWS(w, r, st, &sh, "note.md", r.URL.Query().Get("email"), "User")
 	}))
 	defer ts.Close()
 

@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/state"
-	"github.com/1984vc/1984-stache/internal/store"
 )
 
 func TestMCPBearerOnlyAndTools(t *testing.T) {
@@ -21,14 +21,17 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 		AdminEmails:  []string{"admin@1984.vc"},
 	}
 	_ = cfg.Validate()
-	st, err := store.New(cfg.DataDir)
+	bm, err := buckets.New(cfg.DataDir, false)
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("buckets.New: %v", err)
+	}
+	if _, err := bm.Create(buckets.CreateInput{Slug: "main", Title: "Main", Admins: &buckets.Admins{Emails: []string{"admin@1984.vc"}}}, ""); err != nil {
+		t.Fatalf("create bucket: %v", err)
 	}
 	cache := state.NewCache()
 	defer cache.CloseAll()
 
-	h := New(cfg, st, cache, func(r *http.Request) *Actor {
+	h := New(cfg, bm, cache, func(r *http.Request) *Actor {
 		if r.Header.Get("Authorization") == "Bearer good" {
 			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
 		}
@@ -63,7 +66,7 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{
 			"name":      "write_file",
-			"arguments": map[string]any{"path": "/data.csv", "content": "k,v\na,1\nb,2\n"},
+			"arguments": map[string]any{"bucket": "main", "path": "/data.csv", "content": "k,v\na,1\nb,2\n"},
 		},
 	})
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
@@ -75,6 +78,7 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 		"params": map[string]any{
 			"name": "run_lua",
 			"arguments": map[string]any{
+				"bucket": "main",
 				"code": `
 local rows = assert(csv.parse(assert(fs.read("/data.csv")), true))
 rows[2].v = "99"
@@ -87,7 +91,7 @@ return #rows
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
 		t.Fatalf("run_lua failed: %s", rec.Body.String())
 	}
-	got, _ := st.ReadFile("data.csv")
+	got, _ := bm.Get("main").Store.ReadFile("data.csv")
 	if string(got) != "k,v\na,1\nb,99\n" {
 		t.Fatalf("unexpected data.csv after run_lua: %q", string(got))
 	}
@@ -101,13 +105,16 @@ func TestMCPSQLiteTools(t *testing.T) {
 		AdminEmails:  []string{"admin@1984.vc"},
 	}
 	_ = cfg.Validate()
-	st, err := store.New(cfg.DataDir)
+	bm, err := buckets.New(cfg.DataDir, false)
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("buckets.New: %v", err)
+	}
+	if _, err := bm.Create(buckets.CreateInput{Slug: "main", Title: "Main", Admins: &buckets.Admins{Emails: []string{"admin@1984.vc"}}}, ""); err != nil {
+		t.Fatalf("create bucket: %v", err)
 	}
 	cache := state.NewCache()
 	defer cache.CloseAll()
-	h := New(cfg, st, cache, func(r *http.Request) *Actor {
+	h := New(cfg, bm, cache, func(r *http.Request) *Actor {
 		if r.Header.Get("Authorization") == "Bearer good" {
 			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
 		}
@@ -126,6 +133,7 @@ func TestMCPSQLiteTools(t *testing.T) {
 		"params": map[string]any{
 			"name": "sqlite_exec",
 			"arguments": map[string]any{
+				"bucket": "main",
 				"path":   "/crm/contacts.sqlite",
 				"create": true,
 				"sql":    "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO contacts (name) VALUES (?)",
@@ -140,10 +148,82 @@ func TestMCPSQLiteTools(t *testing.T) {
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{
 			"name":      "sqlite_query",
-			"arguments": map[string]any{"path": "/crm/contacts.sqlite", "sql": "SELECT name FROM contacts"},
+			"arguments": map[string]any{"bucket": "main", "path": "/crm/contacts.sqlite", "sql": "SELECT name FROM contacts"},
 		},
 	})
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Ada") || strings.Contains(rec.Body.String(), `"isError":true`) {
 		t.Fatalf("mcp sqlite_query failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMCPBucketScopingAndCrossMove(t *testing.T) {
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+		AdminEmails:  []string{"super@example.com"},
+	}
+	_ = cfg.Validate()
+	bm, err := buckets.New(cfg.DataDir, false)
+	if err != nil {
+		t.Fatalf("buckets.New: %v", err)
+	}
+	for _, in := range []buckets.CreateInput{
+		{Slug: "team", Title: "Team", Admins: &buckets.Admins{Emails: []string{"team@example.com", "mdp@example.com"}}},
+		{Slug: "mdp", Title: "MDP", Admins: &buckets.Admins{Emails: []string{"mdp@example.com"}}},
+	} {
+		if _, err := bm.Create(in, ""); err != nil {
+			t.Fatalf("create bucket %s: %v", in.Slug, err)
+		}
+	}
+	cache := state.NewCache()
+	defer cache.CloseAll()
+	h := New(cfg, bm, cache, func(r *http.Request) *Actor {
+		switch r.Header.Get("Authorization") {
+		case "Bearer team":
+			return &Actor{Email: "team@example.com", Name: "Team"}
+		case "Bearer mdp":
+			return &Actor{Email: "mdp@example.com", Name: "MDP"}
+		}
+		return nil
+	})
+	call := func(token, method, name string, args map[string]any) string {
+		body := map[string]any{"jsonrpc": "2.0", "id": 1, "method": method}
+		if name != "" {
+			body["params"] = map[string]any{"name": name, "arguments": args}
+		}
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://stache.example.com/mcp", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s %s status %d: %s", name, method, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	// Team admin sees team only; non-global bucket admin is allowed to use MCP.
+	if out := call("team", "tools/call", "list_buckets", map[string]any{}); !strings.Contains(out, `\"team\"`) || strings.Contains(out, `\"mdp\"`) {
+		t.Fatalf("team list_buckets: %s", out)
+	}
+	if out := call("team", "tools/call", "write_file", map[string]any{"bucket": "team", "path": "/a.txt", "content": "hello"}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("team write failed: %s", out)
+	}
+	if out := call("team", "tools/call", "ls", map[string]any{"bucket": "mdp"}); !strings.Contains(out, `"isError":true`) {
+		t.Fatalf("team should not list mdp: %s", out)
+	}
+	if out := call("team", "tools/call", "mv", map[string]any{"from_bucket": "team", "from": "/a.txt", "to_bucket": "mdp", "to": "/a.txt"}); !strings.Contains(out, `"isError":true`) {
+		t.Fatalf("team single-bucket admin cross move should fail: %s", out)
+	}
+	// MDP admin is admin of both and can move between buckets.
+	if out := call("mdp", "tools/call", "mkdir", map[string]any{"bucket": "mdp", "path": "/in"}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("mkdir: %s", out)
+	}
+	if out := call("mdp", "tools/call", "mv", map[string]any{"from_bucket": "team", "from": "/a.txt", "to_bucket": "mdp", "to": "/in/a.txt"}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("mdp cross move failed: %s", out)
+	}
+	if out := call("mdp", "tools/call", "read_file", map[string]any{"bucket": "mdp", "path": "/in/a.txt"}); !strings.Contains(out, "hello") {
+		t.Fatalf("read moved file: %s", out)
 	}
 }

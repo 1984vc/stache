@@ -879,6 +879,12 @@ func overlaps(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+// ValidateSlug checks whether a bucket/share slug is syntactically valid.
+func ValidateSlug(slug string) error { return validateSlug(slug) }
+
+// Slugify converts a human label into a slug.
+func Slugify(value string) string { return slugify(value) }
+
 func validateSlug(slug string) error {
 	if !slugRe.MatchString(slug) {
 		return fmt.Errorf("%w: slug must be lowercase letters, digits, dots, underscores or dashes", ErrBadRequest)
@@ -1073,4 +1079,142 @@ func (s *Store) Unshare(pathOrSlug string) (Share, error) {
 		return Share{}, err
 	}
 	return *share, nil
+}
+
+// CopyFromStore copies a file or directory from another bucket's store into
+// this store. Like same-store Copy, bucket-local metadata (.stache) is not
+// copied, so copied directories are not shared automatically.
+func (s *Store) CopyFromStore(src *Store, from, to string, recursive bool) error {
+	if src == s || src.Root() == s.Root() {
+		return s.Copy(from, to, recursive)
+	}
+	from, err := CleanPath(from, false)
+	if err != nil {
+		return err
+	}
+	to, err = CleanPath(to, false)
+	if err != nil {
+		return err
+	}
+	if !src.Exists(from) {
+		return ErrNotFound
+	}
+	if s.Exists(to) {
+		return ErrExists
+	}
+	parent := parentPath(to)
+	if parent != "" && !s.IsDir(parent) {
+		return ErrNotFound
+	}
+	if _, err := src.resolveSafe(from); err != nil {
+		return err
+	}
+	if _, err := s.resolveSafe(to); err != nil {
+		return err
+	}
+	info, err := os.Lstat(src.absPath(from))
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		if err := copyFile(src.absPath(from), s.absPath(to)); err != nil {
+			return err
+		}
+		return s.RefreshShares()
+	}
+	if !recursive {
+		entries, err := src.List(from)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			return ErrNotEmpty
+		}
+	}
+	if err := copyDir(src.absPath(from), s.absPath(to)); err != nil {
+		return err
+	}
+	return s.RefreshShares()
+}
+
+// MoveFromStore moves a file or directory from another bucket's store into
+// this store, preserving its .stache metadata (share binding and SQLite state)
+// for directories. Both stores' share caches are refreshed.
+func (s *Store) MoveFromStore(src *Store, from, to string) error {
+	if src == s || src.Root() == s.Root() {
+		return s.Move(from, to)
+	}
+	from, err := CleanPath(from, false)
+	if err != nil {
+		return err
+	}
+	to, err = CleanPath(to, false)
+	if err != nil {
+		return err
+	}
+	if from == to {
+		return nil
+	}
+	unlock := lockStores(src, s)
+	defer unlock()
+	if !src.Exists(from) {
+		return ErrNotFound
+	}
+	if s.Exists(to) {
+		return ErrExists
+	}
+	parent := parentPath(to)
+	if parent != "" && !s.IsDir(parent) {
+		return ErrNotFound
+	}
+	if _, err := src.resolveSafe(from); err != nil {
+		return err
+	}
+	if _, err := s.resolveSafe(to); err != nil {
+		return err
+	}
+	// Reject moves that would nest a moved share inside a destination share
+	// (or overlap an existing destination share).
+	var movedPaths []string
+	for _, sh := range src.Shares() {
+		if sh.Path == from || strings.HasPrefix(sh.Path, from+"/") {
+			suffix := strings.TrimPrefix(sh.Path, from)
+			movedPaths = append(movedPaths, to+suffix)
+		}
+	}
+	if len(movedPaths) > 0 {
+		for _, other := range s.Shares() {
+			for _, mp := range movedPaths {
+				if overlaps(mp, other.Path) {
+					return fmt.Errorf("%w: moving would overlap %q at /%s", ErrNestedShare, other.Slug, other.Path)
+				}
+			}
+		}
+	}
+	src.evict(src.absPath(from))
+	s.evict(s.absPath(to))
+	if err := os.Rename(src.absPath(from), s.absPath(to)); err != nil {
+		return err
+	}
+	if err := src.RefreshShares(); err != nil {
+		return err
+	}
+	return s.RefreshShares()
+}
+
+func lockStores(a, b *Store) func() {
+	if a.Root() <= b.Root() {
+		a.opMu.Lock()
+		b.opMu.Lock()
+		return func() {
+			b.opMu.Unlock()
+			a.opMu.Unlock()
+		}
+	}
+	b.opMu.Lock()
+	a.opMu.Lock()
+	return func() {
+		a.opMu.Unlock()
+		b.opMu.Unlock()
+	}
 }

@@ -15,11 +15,20 @@ interface Entry {
 
 interface Share {
   slug: string;
+  bucket?: string;
   path: string;
   title: string;
   url: string;
   accessSummary: string;
   access: { public: boolean };
+}
+
+interface Bucket {
+  slug: string;
+  title: string;
+  description: string;
+  admins: { emails: string[]; roles: string[] };
+  isAdmin: boolean;
 }
 
 const CSRF_HEADERS = { "X-Stache-CSRF": "1" };
@@ -104,13 +113,14 @@ function topbar(user: User | null): HTMLElement {
 
 async function renderFilesystem(root: HTMLElement, user: User | null) {
   const params = new URLSearchParams(location.search);
+  const bucketSlug = params.get("bucket") || "";
   const currentPath = params.get("path") || "/";
   const wrap = el("main", { class: "wrap" });
   root.replaceChildren(topbar(user), wrap);
 
   if (!user) {
     wrap.append(
-      el("div", { class: "card" }, el("div", { class: "empty" }, "Sign in as an admin to browse and share files.")),
+      el("div", { class: "card" }, el("div", { class: "empty" }, "Sign in as a bucket admin to browse and share files.")),
     );
     return;
   }
@@ -119,21 +129,89 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
   wrap.append(bannerSlot);
   const showError = (msg: string) => bannerSlot.replaceChildren(el("div", { class: "error" }, msg));
 
-  let data: { path: string; parent: string | null; share: Share | null; entries: Entry[] };
+  let bucketRes: { buckets: Bucket[]; canCreate: boolean };
   try {
-    data = await api(`/api/fs/list?path=${encodeURIComponent(currentPath)}`);
+    bucketRes = await api("/api/buckets");
+  } catch (err: any) {
+    showError(err.message);
+    return;
+  }
+  const buckets = bucketRes.buckets || [];
+
+  if (!bucketSlug || !buckets.some((b) => b.slug === bucketSlug)) {
+    wrap.append(el("h2", { style: "margin-top:0" }, "Buckets"));
+    const grid = el("div", { class: "card" });
+    const tbody = el("tbody");
+    for (const b of buckets) {
+      tbody.append(
+        el(
+          "tr",
+          {},
+          el("td", {}, el("a", { class: "mono", href: `/?bucket=${encodeURIComponent(b.slug)}` }, b.title || b.slug)),
+          el("td", { class: "muted" }, b.description || ""),
+          el("td", { class: "mono muted" }, [...(b.admins.emails || []), ...(b.admins.roles || []).map((r) => "role:" + r)].join(", ")),
+        ),
+      );
+    }
+    if (buckets.length === 0) {
+      tbody.append(el("tr", {}, el("td", { colspan: 3, class: "empty" }, "No buckets you administer yet.")));
+    }
+    grid.append(
+      el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "Bucket"), el("th", {}, "Description"), el("th", {}, "Admins"))), tbody),
+    );
+    wrap.append(grid);
+
+    if (bucketRes.canCreate) {
+      const slugInput = el("input", { class: "input", placeholder: "slug (e.g. team)" });
+      const titleInput = el("input", { class: "input", placeholder: "Title (e.g. Team)" });
+      const adminsInput = el("input", { class: "input", placeholder: "Admin emails/globs, comma separated (defaults to you)", style: "min-width:280px" });
+      const create = async () => {
+        const slug = slugInput.value.trim();
+        if (!slug) return;
+        const emails = adminsInput.value.split(",").map((x) => x.trim()).filter(Boolean);
+        try {
+          await api("/api/buckets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ slug, title: titleInput.value.trim() || slug, admins: emails.length ? { emails } : undefined }),
+          });
+          location.href = `/?bucket=${encodeURIComponent(slug)}`;
+        } catch (err: any) {
+          showError(err.message);
+        }
+      };
+      wrap.append(
+        el("h2", {}, "New bucket"),
+        el(
+          "div",
+          { class: "row", style: "margin-bottom:24px" },
+          slugInput,
+          titleInput,
+          adminsInput,
+          el("button", { class: "btn primary", onClick: create }, "Create bucket"),
+        ),
+      );
+    }
+    return;
+  }
+
+  const bucket = buckets.find((b) => b.slug === bucketSlug)!;
+
+  let data: { bucket: string; path: string; parent: string | null; share: Share | null; entries: Entry[] };
+  try {
+    data = await api(`/api/fs/list?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(currentPath)}`);
   } catch (err: any) {
     showError(err.message);
     return;
   }
 
-  // Breadcrumbs
-  const crumbs = el("div", { class: "crumbs" }, el("a", { href: "/" }, "/"));
+  // Breadcrumbs scoped to this bucket.
+  const crumbs = el("div", { class: "crumbs" }, el("a", { href: `/?bucket=${encodeURIComponent(bucket.slug)}` }, bucket.title || bucket.slug));
   const parts = data.path === "/" ? [] : data.path.replace(/^\/+|\/+$/g, "").split("/");
   let acc = "";
   for (const part of parts) {
     acc += "/" + part;
-    const href = `/?path=${encodeURIComponent(acc)}`;
+    const href = `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(acc)}`;
     crumbs.append(el("span", { class: "muted" }, "/"), el("a", { href }, part));
   }
   if (data.share) {
@@ -149,10 +227,17 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
       ),
     );
   }
-  wrap.append(crumbs);
+  wrap.append(
+    el(
+      "div",
+      { class: "row", style: "margin-bottom:12px" },
+      crumbs,
+      el("a", { class: "btn", href: "/" }, "All buckets"),
+    ),
+  );
 
   // Toolbar: search, new folder, upload, share/unshare
-  const searchInput = el("input", { class: "input", placeholder: "Search files...", style: "min-width:220px" });
+  const searchInput = el("input", { class: "input", placeholder: "Search files in this bucket...", style: "min-width:220px" });
   const searchResults = el("div", { style: "margin-bottom:16px" });
   searchInput.addEventListener("keydown", async (e) => {
     if (e.key !== "Enter") return;
@@ -163,7 +248,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
     }
     try {
       const res = await api<{ matches: { path: string; line: number; text: string }[] }>(
-        `/api/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(data.path)}`,
+        `/api/search?bucket=${encodeURIComponent(bucket.slug)}&q=${encodeURIComponent(q)}&path=${encodeURIComponent(data.path)}`,
       );
       if (res.matches.length === 0) {
         searchResults.replaceChildren(el("div", { class: "card" }, el("div", { class: "empty" }, `No matches for "${q}"`)));
@@ -192,7 +277,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
     for (const f of files) {
       const dest = data.path === "/" ? `/${f.name}` : `${data.path}/${f.name}`;
       try {
-        await api(`/api/fs/file?path=${encodeURIComponent(dest)}`, {
+        await api(`/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(dest)}`, {
           method: "PUT",
           headers: { "Content-Type": f.type || "application/octet-stream" },
           body: await f.arrayBuffer(),
@@ -220,7 +305,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
             await api("/api/fs/dir", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ path: dest }),
+              body: JSON.stringify({ bucket: bucket.slug, path: dest }),
             });
             location.reload();
           } catch (err: any) {
@@ -262,7 +347,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
               await api("/api/shares", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ path: data.path, slug, public: pub }),
+                body: JSON.stringify({ bucket: bucket.slug, path: data.path, slug, public: pub }),
               });
               location.reload();
             } catch (err: any) {
@@ -284,15 +369,19 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
       el(
         "tr",
         {},
-        el("td", { colspan: 3 }, el("a", { class: "mono", href: `/?path=${encodeURIComponent(data.parent)}` }, "..")),
+        el(
+          "td",
+          { colspan: 3 },
+          el("a", { class: "mono", href: `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(data.parent)}` }, ".."),
+        ),
       ),
     );
   }
   for (const entry of data.entries) {
     const isDir = entry.type === "dir";
     const href = isDir
-      ? `/?path=${encodeURIComponent(entry.path)}`
-      : `/api/fs/file?path=${encodeURIComponent(entry.path)}`;
+      ? `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}`
+      : `/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}`;
     const badge = entry.share
       ? el("a", { class: "badge pub", href: `/s/${encodeURIComponent(entry.share)}/`, style: "margin-left:8px" }, `/s/${entry.share}/`)
       : null;
@@ -312,7 +401,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
               onClick: async () => {
                 if (!confirm(`Delete ${entry.path}?`)) return;
                 try {
-                  await api(`/api/fs?path=${encodeURIComponent(entry.path)}&recursive=1`, { method: "DELETE" });
+                  await api(`/api/fs?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}&recursive=1`, { method: "DELETE" });
                   location.reload();
                 } catch (err: any) {
                   showError(err.message);
