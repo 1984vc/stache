@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -11,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -182,5 +185,142 @@ func TestStaticAdminToken(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer wrong")
 	if p := h.AuthenticateBearer(req); p != nil {
 		t.Fatalf("wrong token should not authenticate: %+v", p)
+	}
+}
+
+func TestBrokerES256LoginFlow(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	kid := "broker-key-1"
+	pad := func(n *big.Int) []byte {
+		b := n.Bytes()
+		out := make([]byte, 32)
+		copy(out[32-len(b):], b)
+		return out
+	}
+	signES256 := func(claims map[string]any) string {
+		h, _ := json.Marshal(map[string]string{"alg": "ES256", "kid": kid})
+		c, _ := json.Marshal(claims)
+		body := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(c)
+		digest := sha256.Sum256([]byte(body))
+		r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+		if err != nil {
+			t.Fatalf("ecdsa.Sign: %v", err)
+		}
+		return body + "." + base64.RawURLEncoding.EncodeToString(append(pad(r), pad(s)...))
+	}
+
+	var gotChallenge, gotVerifier string
+	var brokerSrv *httptest.Server
+	brokerSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/jwks.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kid": kid,
+					"kty": "EC",
+					"crv": "P-256",
+					"alg": "ES256",
+					"x":   base64.RawURLEncoding.EncodeToString(pad(priv.PublicKey.X)),
+					"y":   base64.RawURLEncoding.EncodeToString(pad(priv.PublicKey.Y)),
+				}},
+			})
+		case "/oauth/token":
+			_ = r.ParseForm()
+			gotVerifier = r.Form.Get("code_verifier")
+			if r.Form.Get("code") != "broker-code" || r.Form.Get("redirect_uri") != "https://stache.example.com/auth/callback" {
+				http.Error(w, "bad exchange", http.StatusBadRequest)
+				return
+			}
+			aud := "https://stache.example.com"
+			tok := signES256(map[string]any{
+				"iss":            brokerSrv.URL,
+				"aud":            aud,
+				"sub":            "user-1",
+				"email":          "alice@1984.vc",
+				"email_verified": true,
+				"name":           "Alice",
+				"roles":          map[string]bool{"isAdmin": true, "isLp": false},
+				"exp":            time.Now().Add(time.Hour).Unix(),
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": tok, "token_type": "Bearer"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer brokerSrv.Close()
+
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{
+		Listen:           "127.0.0.1:8080",
+		DataDir:          t.TempDir(),
+		PublicOrigin:     "https://stache.example.com",
+		AuthBrokerURL:    brokerSrv.URL,
+		AuthBrokerIssuer: brokerSrv.URL,
+		AdminEmails:      []string{"alice@1984.vc"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	h := NewHandler(cfg, st)
+	mux := http.NewServeMux()
+	h.RegisterShellRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "https://stache.example.com/auth/login?next=/", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("login status = %d", rec.Code)
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || loc.Path != "/oauth/authorize" || loc.Query().Get("response_type") != "code" || loc.Query().Get("code_challenge_method") != "S256" {
+		t.Fatalf("unexpected broker authorize redirect: %q %v", rec.Header().Get("Location"), err)
+	}
+	gotChallenge = loc.Query().Get("code_challenge")
+	state := loc.Query().Get("state")
+	var stateCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == stateCookieName {
+			stateCookie = c
+		}
+	}
+	if stateCookie == nil {
+		t.Fatalf("missing oauth state cookie")
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "https://stache.example.com/auth/callback?code=broker-code&state="+url.QueryEscape(state), nil)
+	req.AddCookie(stateCookie)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotVerifier == "" {
+		t.Fatalf("broker did not receive code_verifier")
+	}
+	sum := sha256.Sum256([]byte(gotVerifier))
+	if base64.RawURLEncoding.EncodeToString(sum[:]) != gotChallenge {
+		t.Fatalf("PKCE verifier does not match challenge")
+	}
+	var sessionCookie string
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c.Value
+		}
+	}
+	if sessionCookie == "" {
+		t.Fatalf("missing session cookie after broker callback")
+	}
+	req = httptest.NewRequest("GET", "https://stache.example.com/api/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sessionCookie})
+	p := h.AuthenticateShell(req)
+	if p == nil || p.Email != "alice@1984.vc" || p.Name != "Alice" {
+		t.Fatalf("unexpected principal from session: %+v", p)
 	}
 }

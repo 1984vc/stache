@@ -21,6 +21,7 @@ type Config struct {
 	GoogleClientSecret string
 	GoogleHostedDomain string
 	AuthBrokerURL      string
+	AuthBrokerIssuer   string
 	AuthBrokerClientID string
 	AuthBrokerSecret   string
 	SessionSecret      string
@@ -44,6 +45,7 @@ func FromEnv() (Config, error) {
 		GoogleClientSecret: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
 		GoogleHostedDomain: strings.TrimSpace(os.Getenv("GOOGLE_HOSTED_DOMAIN")),
 		AuthBrokerURL:      strings.TrimSpace(os.Getenv("AUTH_BROKER_URL")),
+		AuthBrokerIssuer:   strings.TrimSpace(firstNonEmpty(os.Getenv("AUTH_BROKER_ISSUER"), os.Getenv("AUTH_ISSUER"))),
 		AuthBrokerClientID: strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
 		AuthBrokerSecret:   strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
 		SessionSecret:      strings.TrimSpace(os.Getenv("SESSION_SECRET")),
@@ -69,6 +71,9 @@ func (c *Config) Validate() error {
 	c.publicURL = pub
 	c.PublicOrigin = pub.Scheme + "://" + pub.Host
 
+	if c.AuthBrokerIssuer == "" && c.AuthBrokerURL != "" {
+		c.AuthBrokerIssuer = strings.TrimRight(c.AuthBrokerURL, "/")
+	}
 	if strings.TrimSpace(c.ContentOrigin) == "" {
 		c.contentURL = pub
 		c.ContentOrigin = c.PublicOrigin
@@ -167,4 +172,13 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

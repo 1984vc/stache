@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -138,17 +140,20 @@ func (h *Handler) AuthenticateContent(r *http.Request) *Principal {
 // --- Login / Callback / Logout ---
 
 type loginState struct {
-	Nonce string `json:"nonce"`
-	Next  string `json:"next"`
-	Exp   int64  `json:"exp"`
+	Nonce        string `json:"nonce"`
+	Next         string `json:"next"`
+	Exp          int64  `json:"exp"`
+	CodeVerifier string `json:"codeVerifier,omitempty"`
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	next := sanitizeNext(r.URL.Query().Get("next"))
+	codeVerifier := randomToken(32)
 	stateTok, err := h.store.SignJSON(loginState{
-		Nonce: randomHex(12),
-		Next:  next,
-		Exp:   time.Now().Add(10 * time.Minute).Unix(),
+		Nonce:        randomHex(12),
+		Next:         next,
+		Exp:          time.Now().Add(10 * time.Minute).Unix(),
+		CodeVerifier: codeVerifier,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "state_sign_failed"})
@@ -167,16 +172,20 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	redirectURI := h.cfg.PublicOrigin + "/auth/callback"
 	// Broker mode takes precedence if configured.
 	if h.cfg.AuthBrokerURL != "" {
-		u, err := url.Parse(strings.TrimRight(h.cfg.AuthBrokerURL, "/") + "/authorize")
+		u, err := url.Parse(strings.TrimRight(h.cfg.AuthBrokerURL, "/") + "/oauth/authorize")
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "invalid_broker_url"})
 			return
 		}
 		q := u.Query()
-		q.Set("client_id", h.cfg.AuthBrokerClientID)
+		if h.cfg.AuthBrokerClientID != "" {
+			q.Set("client_id", h.cfg.AuthBrokerClientID)
+		}
 		q.Set("redirect_uri", redirectURI)
 		q.Set("response_type", "code")
 		q.Set("state", stateTok)
+		q.Set("code_challenge", pkceChallenge(codeVerifier))
+		q.Set("code_challenge_method", "S256")
 		u.RawQuery = q.Encode()
 		http.Redirect(w, r, u.String(), http.StatusFound)
 		return
@@ -229,18 +238,22 @@ func (h *Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	redirectURI := h.cfg.PublicOrigin + "/auth/callback"
 	var principal Principal
 	if h.cfg.AuthBrokerURL != "" {
-		tokenURL := strings.TrimRight(h.cfg.AuthBrokerURL, "/") + "/token"
-		idToken, err := h.verifier.ExchangeCode(r.Context(), tokenURL, h.cfg.AuthBrokerClientID, h.cfg.AuthBrokerSecret, code, redirectURI)
+		accessToken, err := h.verifier.ExchangeBrokerCode(r.Context(), h.cfg.AuthBrokerURL, h.cfg.AuthBrokerClientID, h.cfg.AuthBrokerSecret, code, redirectURI, st.CodeVerifier)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "broker_exchange_failed", "message": err.Error()})
 			return
 		}
-		claims, err := h.verifier.VerifyIDToken(r.Context(), idToken, h.cfg.AuthBrokerClientID, "")
+		jwksURL := strings.TrimRight(h.cfg.AuthBrokerURL, "/") + "/.well-known/jwks.json"
+		issuer := h.cfg.AuthBrokerIssuer
+		if issuer == "" {
+			issuer = strings.TrimRight(h.cfg.AuthBrokerURL, "/")
+		}
+		claims, err := h.verifier.VerifyBrokerToken(r.Context(), accessToken, jwksURL, issuer, h.cfg.PublicOrigin)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "broker_verify_failed", "message": err.Error()})
 			return
 		}
-		principal = Principal{Email: claims.Email, Name: claims.Name, Sub: claims.Sub, Roles: claims.Roles, Via: "cookie"}
+		principal = Principal{Email: claims.Email, Name: claims.Name, Sub: claims.Sub, Roles: claims.RoleList(), Via: "cookie"}
 	} else {
 		idToken, err := h.verifier.ExchangeCode(r.Context(), "", h.cfg.GoogleClientID, h.cfg.GoogleClientSecret, code, redirectURI)
 		if err != nil {
@@ -695,4 +708,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func pkceChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
