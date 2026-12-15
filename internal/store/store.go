@@ -223,7 +223,8 @@ func (s *Store) resolveSafe(rel string) (string, error) {
 		return s.root, nil
 	}
 	current := s.root
-	for _, part := range strings.Split(rel, "/") {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
 		if errors.Is(err, os.ErrNotExist) {
@@ -234,6 +235,9 @@ func (s *Store) resolveSafe(rel string) (string, error) {
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", ErrInvalidPath
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return "", fmt.Errorf("%w: /%s is a file", ErrExists, strings.Join(parts[:i+1], "/"))
 		}
 	}
 	return current, nil
@@ -477,6 +481,28 @@ func (s *Store) openFile(rel string, allowMeta bool) (*os.File, fs.FileInfo, err
 	return f, info, nil
 }
 
+func (s *Store) ensureParentDir(rel string) error {
+	parent := parentPath(rel)
+	if parent == "" {
+		return nil
+	}
+	if _, err := s.resolveSafe(parent); err != nil {
+		return err
+	}
+	cur := ""
+	for _, part := range strings.Split(parent, "/") {
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		if s.Exists(cur) && !s.IsDir(cur) {
+			return fmt.Errorf("%w: destination parent /%s is a file", ErrExists, cur)
+		}
+	}
+	return os.MkdirAll(s.absPath(parent), 0o755)
+}
+
 func (s *Store) Move(from, to string) error {
 	from, err := CleanPath(from, false)
 	if err != nil {
@@ -495,14 +521,10 @@ func (s *Store) Move(from, to string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if !s.Exists(from) {
-		return ErrNotFound
+		return fmt.Errorf("%w: source /%s", ErrNotFound, from)
 	}
 	if s.Exists(to) {
 		return ErrExists
-	}
-	parent := parentPath(to)
-	if parent != "" && !s.IsDir(parent) {
-		return ErrNotFound
 	}
 	if _, err := s.resolveSafe(from); err != nil {
 		return err
@@ -512,6 +534,9 @@ func (s *Store) Move(from, to string) error {
 	}
 	// Reject moves that would nest a share inside another share.
 	if err := s.checkMoveShares(from, to); err != nil {
+		return err
+	}
+	if err := s.ensureParentDir(to); err != nil {
 		return err
 	}
 	s.evict(s.absPath(from))
@@ -556,14 +581,10 @@ func (s *Store) Copy(from, to string, recursive bool) error {
 		return ErrBadRequest
 	}
 	if !s.Exists(from) {
-		return ErrNotFound
+		return fmt.Errorf("%w: source /%s", ErrNotFound, from)
 	}
 	if s.Exists(to) {
 		return ErrExists
-	}
-	parent := parentPath(to)
-	if parent != "" && !s.IsDir(parent) {
-		return ErrNotFound
 	}
 	if _, err := s.resolveSafe(from); err != nil {
 		return err
@@ -576,6 +597,9 @@ func (s *Store) Copy(from, to string, recursive bool) error {
 		return err
 	}
 	if !info.IsDir() {
+		if err := s.ensureParentDir(to); err != nil {
+			return err
+		}
 		return copyFile(s.absPath(from), s.absPath(to))
 	}
 	if !recursive {
@@ -586,6 +610,9 @@ func (s *Store) Copy(from, to string, recursive bool) error {
 		if len(entries) > 0 {
 			return ErrNotEmpty
 		}
+	}
+	if err := s.ensureParentDir(to); err != nil {
+		return err
 	}
 	return copyDir(s.absPath(from), s.absPath(to))
 }
@@ -1113,14 +1140,10 @@ func (s *Store) CopyFromStore(src *Store, from, to string, recursive bool) error
 		return err
 	}
 	if !src.Exists(from) {
-		return ErrNotFound
+		return fmt.Errorf("%w: source /%s", ErrNotFound, from)
 	}
 	if s.Exists(to) {
 		return ErrExists
-	}
-	parent := parentPath(to)
-	if parent != "" && !s.IsDir(parent) {
-		return ErrNotFound
 	}
 	if _, err := src.resolveSafe(from); err != nil {
 		return err
@@ -1133,6 +1156,9 @@ func (s *Store) CopyFromStore(src *Store, from, to string, recursive bool) error
 		return err
 	}
 	if !info.IsDir() {
+		if err := s.ensureParentDir(to); err != nil {
+			return err
+		}
 		if err := copyFile(src.absPath(from), s.absPath(to)); err != nil {
 			return err
 		}
@@ -1146,6 +1172,9 @@ func (s *Store) CopyFromStore(src *Store, from, to string, recursive bool) error
 		if len(entries) > 0 {
 			return ErrNotEmpty
 		}
+	}
+	if err := s.ensureParentDir(to); err != nil {
+		return err
 	}
 	if err := copyDir(src.absPath(from), s.absPath(to)); err != nil {
 		return err
@@ -1168,20 +1197,13 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 	if err != nil {
 		return err
 	}
-	if from == to {
-		return nil
-	}
 	unlock := lockStores(src, s)
 	defer unlock()
 	if !src.Exists(from) {
-		return ErrNotFound
+		return fmt.Errorf("%w: source /%s", ErrNotFound, from)
 	}
 	if s.Exists(to) {
 		return ErrExists
-	}
-	parent := parentPath(to)
-	if parent != "" && !s.IsDir(parent) {
-		return ErrNotFound
 	}
 	if _, err := src.resolveSafe(from); err != nil {
 		return err
@@ -1206,6 +1228,9 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 				}
 			}
 		}
+	}
+	if err := s.ensureParentDir(to); err != nil {
+		return err
 	}
 	src.evict(src.absPath(from))
 	s.evict(s.absPath(to))

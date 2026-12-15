@@ -39,7 +39,7 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 
 SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside a bucket. Agents can create, query, and update them in place:
 - Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"bucket": "team", "path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
-- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. Supports optimistic CAS on the database file sha256 and returns the new sha256.
+- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. All statements run inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Supports optimistic CAS on the database file sha256 and returns the new sha256.
 - In 'run_lua' (MCP "bucket" argument), the 'sqlite' module provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
 
 ## Concurrency & Scripting

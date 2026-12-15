@@ -124,10 +124,14 @@ func TestBucketsIsolationCrossMoveAndShares(t *testing.T) {
 		[]byte(`{"from_bucket":"team","from":"/shared/note.md","to_bucket":"mdp","to":"/import/note2.md"}`), team); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross move by single-bucket admin, got %d", rec.Code)
 	}
-	// Target must exist parent and not exist.
+	// Missing source returns 404; copying into a missing parent auto-creates it.
 	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/move",
-		[]byte(`{"from_bucket":"team","from":"/shared/note.md","to_bucket":"mdp","to":"/missing/note.md"}`), mdp); rec.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 missing parent, got %d", rec.Code)
+		[]byte(`{"from_bucket":"team","from":"/shared/does-not-exist.md","to_bucket":"mdp","to":"/import/nope.md"}`), mdp); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 missing source, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/copy",
+		[]byte(`{"from_bucket":"team","from":"/shared/note.md","to_bucket":"mdp","to":"/auto-created/sub/note.md"}`), mdp); rec.Code != 200 {
+		t.Fatalf("expected cross-bucket copy to auto-create parent dirs, got %d %s", rec.Code, rec.Body.String())
 	}
 	// Cross-bucket move by admin of both.
 	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/move",

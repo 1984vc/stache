@@ -335,12 +335,12 @@ func execAbs(ctx context.Context, abs string, exists bool, sqlText string, param
 	res, err := tx.ExecContext(ctx, sqlText, params...)
 	if err != nil {
 		_ = tx.Rollback()
-		return ExecResult{}, err
+		return ExecResult{}, wrapExecError(err)
 	}
 	rowsAffected, _ := res.RowsAffected()
 	lastID, _ := res.LastInsertId()
 	if err := tx.Commit(); err != nil {
-		return ExecResult{}, err
+		return ExecResult{}, wrapExecError(err)
 	}
 	if err := db.Close(); err != nil {
 		return ExecResult{}, err
@@ -360,6 +360,19 @@ func execAbs(ctx context.Context, abs string, exists bool, sqlText string, param
 		RowsAffected:    rowsAffected,
 		LastInsertRowID: lastID,
 	}, nil
+}
+
+func wrapExecError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "cannot start a transaction within a transaction") ||
+		strings.Contains(msg, "cannot commit - no transaction is active") ||
+		strings.Contains(msg, "cannot rollback - no transaction is active") {
+		return fmt.Errorf("%w (sqlite_exec already runs your SQL inside an automatic transaction; remove BEGIN/COMMIT/ROLLBACK and send the statements directly)", err)
+	}
+	return err
 }
 
 func normalizeValue(v any) any {

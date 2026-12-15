@@ -89,3 +89,21 @@ func TestSQLiteBytesForLua(t *testing.T) {
 		t.Fatalf("expected error for invalid SQL")
 	}
 }
+
+func TestSQLiteExecBeginCommitErrorHint(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	if _, err := Exec(ctx, st, "app.sqlite", `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`, nil, true, nil); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, err = Exec(ctx, st, "app.sqlite", `BEGIN; INSERT INTO t(v) VALUES ('x'); COMMIT;`, nil, false, nil)
+	if err == nil {
+		t.Fatalf("expected error when SQL includes BEGIN/COMMIT")
+	}
+	if !strings.Contains(err.Error(), "already runs your SQL inside an automatic transaction") {
+		t.Fatalf("expected helpful transaction hint, got: %v", err)
+	}
+}

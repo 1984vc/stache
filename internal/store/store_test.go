@@ -274,3 +274,53 @@ func TestAdminMetadataAccess(t *testing.T) {
 		t.Fatalf("expected WriteFile to reject .stache, got %v", err)
 	}
 }
+
+func TestCopyAndMoveAutoCreateParentDirs(t *testing.T) {
+	a, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New a: %v", err)
+	}
+	b, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New b: %v", err)
+	}
+
+	if _, err := a.WriteFile("src/note.md", []byte("hello"), ""); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	// Copy into a nested folder that does not exist yet.
+	if err := a.Copy("src/note.md", "new/nested/dir/note.md", false); err != nil {
+		t.Fatalf("Copy auto-mkdir: %v", err)
+	}
+	got, err := a.ReadFile("new/nested/dir/note.md")
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ReadFile copied: %q %v", string(got), err)
+	}
+
+	// Move into a nested folder that does not exist yet.
+	if err := a.Move("new/nested/dir/note.md", "moved/deep/note.md"); err != nil {
+		t.Fatalf("Move auto-mkdir: %v", err)
+	}
+	if a.Exists("new/nested/dir/note.md") || !a.Exists("moved/deep/note.md") {
+		t.Fatalf("Move did not relocate file")
+	}
+
+	// Destination parent that is a regular file returns ErrExists.
+	if err := a.Copy("src/note.md", "moved/deep/note.md/child.md", false); !errors.Is(err, ErrExists) {
+		t.Fatalf("expected ErrExists when parent is a file, got %v", err)
+	}
+
+	// Cross-bucket CopyFromStore and MoveFromStore auto-create parents, including same relative path.
+	if err := b.CopyFromStore(a, "src/note.md", "cross/sub/note.md", false); err != nil {
+		t.Fatalf("CopyFromStore auto-mkdir: %v", err)
+	}
+	if !b.Exists("cross/sub/note.md") {
+		t.Fatalf("expected cross/sub/note.md in bucket b")
+	}
+	if err := b.MoveFromStore(a, "src/note.md", "src/note.md"); err != nil {
+		t.Fatalf("MoveFromStore same rel path: %v", err)
+	}
+	if a.Exists("src/note.md") || !b.Exists("src/note.md") {
+		t.Fatalf("MoveFromStore same rel path did not move file across buckets")
+	}
+}
