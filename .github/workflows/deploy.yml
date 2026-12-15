@@ -56,3 +56,12 @@ jobs:
         run: |
           instabox push "$INSTABOX_MACHINE" /tmp/stache /data/stache/bin/stache.new
           instabox exec "$INSTABOX_MACHINE" -- 'sudo install -m 755 /data/stache/bin/stache.new /data/stache/bin/stache && rm -f /data/stache/bin/stache.new && sudo systemctl restart stache && sleep 1 && sudo systemctl is-active stache'
+
+      - name: Save Instabox snapshot
+        if: env.INSTABOX_API_KEY != ''
+        run: |
+          SNAP_NAME="${INSTABOX_MACHINE}-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}"
+          instabox snapshot save "$INSTABOX_MACHINE" \
+            --name "$SNAP_NAME" \
+            --description "Deploy ${GITHUB_SHA::7} (run ${GITHUB_RUN_ID})" \
+            --no-wait
