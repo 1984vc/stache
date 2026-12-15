@@ -43,6 +43,19 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "not_empty", "message": err.Error()})
 	case errors.Is(err, store.ErrNestedShare):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "nested_share", "message": err.Error()})
+	case errors.Is(err, store.ErrConflict):
+		var ce *store.ConflictError
+		if errors.As(err, &ce) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":    "conflict",
+				"message":  ce.Error(),
+				"path":     "/" + ce.Path,
+				"expected": ce.Expected,
+				"actual":   ce.Actual,
+			})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "conflict", "message": err.Error()})
 	default:
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": err.Error()})
 	}
@@ -165,11 +178,18 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "too_large", "maxBytes": maxUploadBytes})
 		return
 	}
-	st, err := s.store.WriteFile(rel, data, r.Header.Get("Content-Type"))
+	var expectedSHA *string
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" {
+		clean := strings.Trim(strings.TrimPrefix(ifMatch, "W/"), `"`)
+		expectedSHA = &clean
+	}
+	createOnly := strings.TrimSpace(r.Header.Get("If-None-Match")) == "*"
+	st, err := s.store.WriteFileCAS(rel, data, r.Header.Get("Content-Type"), expectedSHA, createOnly)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	w.Header().Set("ETag", `"`+st.SHA256+`"`)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file": map[string]any{
 			"path":        st.Path,
