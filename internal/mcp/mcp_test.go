@@ -290,3 +290,55 @@ func TestMCPBucketScopingAndCrossMove(t *testing.T) {
 		t.Fatalf("read moved file: %s", out)
 	}
 }
+
+func TestMCPReadOnlyScopeBlocksMutations(t *testing.T) {
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+		AdminEmails:  []string{"admin@1984.vc"},
+	}
+	_ = cfg.Validate()
+	bm, err := buckets.New(cfg.DataDir, false)
+	if err != nil {
+		t.Fatalf("buckets.New: %v", err)
+	}
+	if _, err := bm.Create(buckets.CreateInput{Slug: "main", Title: "Main", Admins: &buckets.Admins{Emails: []string{"admin@1984.vc"}}}, ""); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+	cache := state.NewCache()
+	defer cache.CloseAll()
+	h := New(cfg, bm, cache, func(r *http.Request) *Actor {
+		switch r.Header.Get("Authorization") {
+		case "Bearer full":
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
+		case "Bearer ro":
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true, Scope: "read"}
+		}
+		return nil
+	})
+	call := func(token, name string, args map[string]any) string {
+		body := map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": args},
+		}
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://stache.example.com/mcp", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	if out := call("full", "write_file", map[string]any{"bucket": "main", "path": "/a.txt", "content": "hello"}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("full write failed: %s", out)
+	}
+	if out := call("ro", "write_file", map[string]any{"bucket": "main", "path": "/b.txt", "content": "nope"}); !strings.Contains(out, `"isError":true`) || !strings.Contains(out, "read-only") {
+		t.Fatalf("read-only write should be denied: %s", out)
+	}
+	if out := call("ro", "read_file", map[string]any{"bucket": "main", "path": "/a.txt"}); strings.Contains(out, `"isError":true`) || !strings.Contains(out, "hello") {
+		t.Fatalf("read-only read failed: %s", out)
+	}
+}

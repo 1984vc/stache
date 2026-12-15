@@ -38,7 +38,7 @@ func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, a
 		cfg:        cfg,
 		buckets:    bm,
 		stateCache: stateCache,
-		collab:     collab.NewManager(stateCache),
+		collab:     collab.NewManager(stateCache, cfg.PublicOrigin),
 		auth:       ah,
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
@@ -132,6 +132,7 @@ func (s *Server) registerRoutes() {
 			Email:   id.Email,
 			Name:    id.Name,
 			Roles:   id.Roles,
+			Scope:   id.Scope,
 			IsAdmin: s.isAdmin(id),
 			Via:     id.Via,
 		}
@@ -179,7 +180,24 @@ func (s *Server) registerRoutes() {
 	}
 }
 
+func limitRequestBody(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil {
+		return
+	}
+	var limit int64 = 8 << 20
+	switch {
+	case r.URL.Path == "/api/fs/file" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
+		limit = maxUploadBytes + 1
+	case r.URL.Path == "/mcp":
+		limit = 64 << 20
+	case r.URL.Path == "/api/fs/lua":
+		limit = 16 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	limitRequestBody(w, r)
 	if s.cfg.SeparateContentHost() {
 		if config.MatchHost(r.Host, s.cfg.PublicHost(), s.cfg.PublicScheme()) {
 			s.shellMux.ServeHTTP(w, r)
@@ -205,8 +223,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.shellMux.ServeHTTP(w, r)
 }
 
-func (s *Server) ShellHandler() http.Handler   { return s.shellMux }
-func (s *Server) ContentHandler() http.Handler { return s.contentMux }
+func (s *Server) ShellHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limitRequestBody(w, r)
+		s.shellMux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) ContentHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limitRequestBody(w, r)
+		s.contentMux.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) Close() {
 	if s.collab != nil {
@@ -227,7 +256,7 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if !s.canWriteShare(b, sh, id) {
+	if !s.canWriteShare(b, sh, id) || scopeIsReadOnly(id.Scope) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Write access required."})
 		return
 	}
@@ -260,13 +289,23 @@ func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
+	if id != nil && id.Via == "view" && !viewScopeAllows(b, id, rel) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
 	isAdmin := s.isBucketAdmin(b, id)
+	if id != nil && id.Via == "view" {
+		isAdmin = false
+	}
 	sh := b.Store.ShareForPath(rel)
-	canRead := isAdmin || (sh != nil && accessAllows(sh.Access, id))
-	canWrite := isAdmin || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id))
+	canRead := s.isBucketAdmin(b, id) || (sh != nil && accessAllows(sh.Access, id))
+	canWrite := s.isBucketAdmin(b, id) || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id))
+	if id != nil && scopeIsReadOnly(id.Scope) {
+		canWrite = false
+	}
 	var shareOut *shareSummary
 	if canRead && sh != nil {
-		sum := toShareSummary(b, *sh)
+		sum := toShareSummaryForViewer(b, *sh, isAdmin)
 		shareOut = &sum
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -311,7 +350,7 @@ func (s *Server) handleWorkspaceShell(w http.ResponseWriter, r *http.Request) {
 // view grant on the content origin.
 func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	next := r.URL.Query().Get("next")
-	if next == "" || !strings.HasPrefix(next, "/s/") || strings.HasPrefix(next, "//") {
+	if !validContentViewerNext(next) {
 		http.Error(w, "invalid next", http.StatusBadRequest)
 		return
 	}
@@ -345,10 +384,12 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grantSlug := "path"
+	grantPrefix := ""
 	if sh != nil {
 		grantSlug = sh.Slug
+		grantPrefix = sh.Path
 	}
-	grant, err := s.auth.Store().SignViewGrant(grantSlug, auth.Principal{
+	grant, err := s.auth.Store().SignViewGrant(grantSlug, b.Slug, grantPrefix, auth.Principal{
 		Email: id.Email,
 		Name:  id.Name,
 		Sub:   id.Sub,
@@ -360,6 +401,15 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	}
 	target := s.cfg.ContentOrigin + "/_open?grant=" + url.QueryEscape(grant) + "&next=" + url.QueryEscape(next)
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func validContentViewerNext(raw string) bool {
+	if raw == "" || !strings.HasPrefix(raw, "/s/") || strings.HasPrefix(raw, "//") ||
+		strings.HasPrefix(raw, "/\\") || strings.ContainsAny(raw, "\\\r\n") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/s/")
 }
 
 func (s *Server) parseViewerNext(raw string) (*buckets.Bucket, string, bool) {
@@ -404,11 +454,15 @@ func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	if next == "" {
 		next = publicPathURL(b.Slug, sh.Path)
 	}
+	if !validContentViewerNext(next) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_next"})
+		return
+	}
 	if id == nil {
 		http.Redirect(w, r, s.cfg.ContentOrigin+next, http.StatusFound)
 		return
 	}
-	grant, err := s.auth.Store().SignViewGrant(slug, auth.Principal{
+	grant, err := s.auth.Store().SignViewGrant(slug, b.Slug, sh.Path, auth.Principal{
 		Email: id.Email,
 		Name:  id.Name,
 		Sub:   id.Sub,

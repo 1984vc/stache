@@ -28,23 +28,25 @@ var (
 )
 
 type Principal struct {
-	Email string   `json:"email"`
-	Name  string   `json:"name"`
-	Sub   string   `json:"sub"`
-	Roles []string `json:"roles"`
-	Scope string   `json:"scope,omitempty"`
-	Via   string   `json:"via"`
+	Email      string   `json:"email"`
+	Name       string   `json:"name"`
+	Sub        string   `json:"sub"`
+	Roles      []string `json:"roles"`
+	Scope      string   `json:"scope,omitempty"`
+	Via        string   `json:"via"`
+	ViewBucket string   `json:"viewBucket,omitempty"`
+	ViewPath   string   `json:"viewPath,omitempty"`
 }
 
 type TokenRecord struct {
-	ID        string  `json:"id"`
-	Name      string  `json:"name"`
-	Prefix    string  `json:"prefix"`
-	Email     string  `json:"email"`
-	Scope     string  `json:"scope"`
-	CreatedAt int64   `json:"createdAt"`
-	ExpiresAt *int64  `json:"expiresAt,omitempty"`
-	RevokedAt *int64  `json:"revokedAt,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Prefix    string `json:"prefix"`
+	Email     string `json:"email"`
+	Scope     string `json:"scope"`
+	CreatedAt int64  `json:"createdAt"`
+	ExpiresAt *int64 `json:"expiresAt,omitempty"`
+	RevokedAt *int64 `json:"revokedAt,omitempty"`
 }
 
 type OAuthClient struct {
@@ -179,6 +181,12 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 		}
 	}
 
+	// Best-effort cleanup of expired auth artifacts.
+	now := time.Now().Unix()
+	_, _ = db.Exec("DELETE FROM web_sessions WHERE expires_at < ?", now)
+	_, _ = db.Exec("DELETE FROM device_codes WHERE expires_at < ?", now)
+	_, _ = db.Exec("DELETE FROM oauth_codes WHERE expires_at < ?", now)
+
 	return &Store{db: db, secret: secret}, nil
 }
 
@@ -192,36 +200,52 @@ func (s *Store) CreateSession(ctx context.Context, p Principal, ttl time.Duratio
 	exp := time.Now().Add(ttl).Unix()
 	_, err := s.db.ExecContext(ctx,
 		"INSERT INTO web_sessions (id, email, name, sub, roles_json, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-		id, strings.ToLower(p.Email), p.Name, p.Sub, string(rolesJSON), exp)
+		sha256Hex(id), strings.ToLower(p.Email), p.Name, p.Sub, string(rolesJSON), exp)
 	return id, err
+}
+
+func (s *Store) getSessionRow(ctx context.Context, key string) (*Principal, int64, error) {
+	var email, name, sub, rolesJSON string
+	var exp int64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT email, name, sub, roles_json, expires_at FROM web_sessions WHERE id = ?", key).
+		Scan(&email, &name, &sub, &rolesJSON, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var roles []string
+	_ = json.Unmarshal([]byte(rolesJSON), &roles)
+	return &Principal{Email: email, Name: name, Sub: sub, Roles: roles, Via: "cookie"}, exp, nil
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (*Principal, error) {
 	if id == "" {
 		return nil, ErrNotFound
 	}
-	var email, name, sub, rolesJSON string
-	var exp int64
-	err := s.db.QueryRowContext(ctx,
-		"SELECT email, name, sub, roles_json, expires_at FROM web_sessions WHERE id = ?", id).
-		Scan(&email, &name, &sub, &rolesJSON, &exp)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+	key := sha256Hex(id)
+	p, exp, err := s.getSessionRow(ctx, key)
+	if errors.Is(err, ErrNotFound) && key != id {
+		// Migrate legacy sessions stored in plaintext on first use.
+		p, exp, err = s.getSessionRow(ctx, id)
+		if err == nil {
+			_, _ = s.db.ExecContext(ctx, "UPDATE web_sessions SET id = ? WHERE id = ?", key, id)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	if time.Now().Unix() > exp {
-		_, _ = s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE id = ?", id)
+		_, _ = s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE id = ?", key)
 		return nil, ErrExpired
 	}
-	var roles []string
-	_ = json.Unmarshal([]byte(rolesJSON), &roles)
-	return &Principal{Email: email, Name: name, Sub: sub, Roles: roles, Via: "cookie"}, nil
+	return p, nil
 }
 
 func (s *Store) DeleteSession(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE id = ?", id)
+	_, err := s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE id = ? OR id = ?", sha256Hex(id), id)
 	return err
 }
 
@@ -439,6 +463,24 @@ func (s *Store) RegisterOAuthClient(ctx context.Context, name string, redirectUR
 	if len(redirectURIs) == 0 {
 		return OAuthClient{}, fmt.Errorf("%w: redirect_uris required", ErrBadRequest)
 	}
+	if len(redirectURIs) > 10 {
+		return OAuthClient{}, fmt.Errorf("%w: too many redirect_uris", ErrBadRequest)
+	}
+	for _, raw := range redirectURIs {
+		if err := validateRedirectURI(raw); err != nil {
+			return OAuthClient{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+	}
+	if len(name) > 200 {
+		name = name[:200]
+	}
+	var clientCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM oauth_clients").Scan(&clientCount); err != nil {
+		return OAuthClient{}, err
+	}
+	if clientCount >= 10000 {
+		return OAuthClient{}, fmt.Errorf("%w: OAuth client registry is full", ErrBadRequest)
+	}
 	id := "cli_" + randomHex(12)
 	now := time.Now().Unix()
 	rawURIs, _ := json.Marshal(redirectURIs)
@@ -446,6 +488,37 @@ func (s *Store) RegisterOAuthClient(ctx context.Context, name string, redirectUR
 		"INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)",
 		id, name, string(rawURIs), now)
 	return OAuthClient{ClientID: id, ClientName: name, RedirectURIs: redirectURIs, CreatedAt: now}, err
+}
+
+func validateRedirectURI(raw string) error {
+	if raw == "" || len(raw) > 2048 || strings.TrimSpace(raw) != raw {
+		return errors.New("invalid redirect_uri")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.User != nil || u.Fragment != "" {
+		return errors.New("invalid redirect_uri")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "javascript", "data", "vbscript", "file", "blob", "about":
+		return errors.New("unsupported redirect_uri scheme")
+	case "https":
+		if u.Host == "" {
+			return errors.New("https redirect_uri requires a host")
+		}
+	case "http":
+		if u.Host == "" {
+			return errors.New("http redirect_uri requires a host")
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			return errors.New("http redirect_uri is only allowed for loopback hosts")
+		}
+	default:
+		if len(u.Scheme) < 2 || (u.Host == "" && u.Path == "") {
+			return errors.New("invalid native redirect_uri")
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetOAuthClient(ctx context.Context, clientID string) (OAuthClient, error) {
@@ -575,12 +648,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // --- Signed payloads (view grants, content cookies, OAuth state) ---
 
 type ViewGrant struct {
-	Slug  string   `json:"slug"`
-	Email string   `json:"email"`
-	Name  string   `json:"name"`
-	Sub   string   `json:"sub"`
-	Roles []string `json:"roles"`
-	Exp   int64    `json:"exp"`
+	Slug       string   `json:"slug"`
+	Bucket     string   `json:"bucket"`
+	PathPrefix string   `json:"pathPrefix"`
+	Email      string   `json:"email"`
+	Name       string   `json:"name"`
+	Sub        string   `json:"sub"`
+	Roles      []string `json:"roles"`
+	Exp        int64    `json:"exp"`
 }
 
 func (s *Store) SignJSON(v any) (string, error) {
@@ -614,14 +689,16 @@ func (s *Store) VerifyJSON(token string, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-func (s *Store) SignViewGrant(slug string, p Principal, ttl time.Duration) (string, error) {
+func (s *Store) SignViewGrant(slug, bucket, pathPrefix string, p Principal, ttl time.Duration) (string, error) {
 	return s.SignJSON(ViewGrant{
-		Slug:  slug,
-		Email: p.Email,
-		Name:  p.Name,
-		Sub:   p.Sub,
-		Roles: nonNilRoles(p.Roles),
-		Exp:   time.Now().Add(ttl).Unix(),
+		Slug:       slug,
+		Bucket:     bucket,
+		PathPrefix: pathPrefix,
+		Email:      p.Email,
+		Name:       p.Name,
+		Sub:        p.Sub,
+		Roles:      nonNilRoles(p.Roles),
+		Exp:        time.Now().Add(ttl).Unix(),
 	})
 }
 

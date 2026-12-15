@@ -35,21 +35,29 @@ type User struct {
 }
 
 type Manager struct {
-	stateCache *state.StoreCache
-	upgrader   websocket.Upgrader
+	stateCache  *state.StoreCache
+	upgrader    websocket.Upgrader
+	allowedHost string
 
 	mu    sync.Mutex
 	rooms map[string]*room
 }
 
-func NewManager(stateCache *state.StoreCache) *Manager {
-	return &Manager{
+func NewManager(stateCache *state.StoreCache, allowedOrigin string) *Manager {
+	m := &Manager{
 		stateCache: stateCache,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
-		rooms: map[string]*room{},
+		rooms:      map[string]*room{},
 	}
+	m.upgrader = websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool {
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			if origin == "" {
+				return true
+			}
+			return allowedOrigin != "" && strings.EqualFold(origin, allowedOrigin)
+		},
+	}
+	return m
 }
 
 func (m *Manager) Close() {

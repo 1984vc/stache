@@ -15,6 +15,22 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestCollabRejectsForeignKeyOrigin(t *testing.T) {
+	cache := state.NewCache()
+	defer cache.CloseAll()
+	mgr := NewManager(cache, "https://stache.example.com")
+
+	req := httptest.NewRequest(http.MethodGet, "https://stache.example.com/api/stashes/docs/collab", nil)
+	req.Header.Set("Origin", "https://staches.example.com")
+	if mgr.upgrader.CheckOrigin(req) {
+		t.Fatalf("foreign origin should be rejected")
+	}
+	req.Header.Set("Origin", "https://stache.example.com")
+	if !mgr.upgrader.CheckOrigin(req) {
+		t.Fatalf("matching origin should be allowed")
+	}
+}
+
 func TestCollabSeedSyncAndFlush(t *testing.T) {
 	st, err := store.New(t.TempDir())
 	if err != nil {
@@ -29,7 +45,7 @@ func TestCollabSeedSyncAndFlush(t *testing.T) {
 
 	cache := state.NewCache()
 	defer cache.CloseAll()
-	mgr := NewManager(cache)
+	mgr := NewManager(cache, "https://stache.example.com")
 	defer mgr.Close()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

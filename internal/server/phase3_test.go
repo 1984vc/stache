@@ -62,7 +62,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 
 	// /mcp accepts Bearer token and can call run_lua + share_directory
-	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"bucket":"main","code":"assert(fs.write('/priv/index.md', '# Secret'))"}}}`), map[string]string{
+	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"bucket":"main","code":"assert(fs.write('/priv/index.md', '# Secret')); assert(fs.write('/outside.md', '# Outside'))"}}}`), map[string]string{
 		"Authorization": "Bearer " + bearerTok,
 	})
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
@@ -110,6 +110,26 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	})
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Secret") {
 		t.Fatalf("expected private share content via stache_view cookie, got %d %s", rec.Code, rec.Body.String())
+	}
+	// The view grant is scoped to the share (/priv): it can read the shared
+	// file but cannot escape to sibling paths or .stache metadata even as admin.
+	rec = doReq(srv, "GET", "staches.example.com", "/api/fs/file?bucket=main&path=/priv/index.md", nil, map[string]string{
+		"Cookie": "stache_view=" + viewCookie,
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Secret") {
+		t.Fatalf("scoped view grant file read: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/api/fs/file?bucket=main&path=/outside.md", nil, map[string]string{
+		"Cookie": "stache_view=" + viewCookie,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for out-of-scope read via view grant, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/api/fs/file?bucket=main&path=/priv/.stache/share.json", nil, map[string]string{
+		"Cookie": "stache_view=" + viewCookie,
+	})
+	if rec.Code == 200 {
+		t.Fatalf("view grant leaked .stache metadata: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// /llms.txt and /cli work on shell host and 404 on content host

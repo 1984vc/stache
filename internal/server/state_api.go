@@ -81,6 +81,9 @@ func (s *Server) handleStatePut(w http.ResponseWriter, r *http.Request) {
 		s.writeAccessDenied(w, id)
 		return
 	}
+	if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
+		return
+	}
 	ifMatch, err := parseIfMatchVersion(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": err.Error()})
@@ -123,6 +126,9 @@ func (s *Server) handleStatePatch(w http.ResponseWriter, r *http.Request) {
 		s.writeAccessDenied(w, id)
 		return
 	}
+	if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
+		return
+	}
 	ifMatch, err := parseIfMatchVersion(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": err.Error()})
@@ -162,6 +168,9 @@ func (s *Server) handleStateDelete(w http.ResponseWriter, r *http.Request) {
 	id := s.authenticate(r)
 	if !s.canWriteState(b, sh, id) {
 		s.writeAccessDenied(w, id)
+		return
+	}
+	if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 		return
 	}
 	doc, err := st.Reset(r.Context(), actorEmail(id))
@@ -211,6 +220,9 @@ func (s *Server) handleCommentsCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeAccessDenied(w, id)
 		return
 	}
+	if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
+		return
+	}
 	var body struct {
 		File   string `json:"file"`
 		Anchor string `json:"anchor"`
@@ -254,6 +266,9 @@ func (s *Server) handleCommentPatch(w http.ResponseWriter, r *http.Request) {
 	id := s.authenticate(r)
 	if id == nil || !s.canReadShare(b, sh, id) {
 		s.writeAccessDenied(w, id)
+		return
+	}
+	if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 		return
 	}
 	var body struct {

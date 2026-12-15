@@ -1673,8 +1673,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
   // Handle link clicks inside the preview iframe cleanly!
   window.addEventListener("message", (ev: MessageEvent) => {
+    const ifr = document.querySelector("iframe.canvas-iframe") as HTMLIFrameElement | null;
+    if (!ifr || ev.source !== ifr.contentWindow) return;
     const payload = ev.data;
     if (!payload || typeof payload.path !== "string") return;
+    if (!payload.path.startsWith("/s/") || payload.path.startsWith("//")) return;
     if (payload.type === "stache:navigate") {
       const p = parseViewerPathname(payload.path);
       if (p) {
@@ -2090,14 +2093,17 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
   }
 
   window.addEventListener("message", (ev: MessageEvent) => {
+    if (ev.source !== iframe.contentWindow) return;
     const payload = ev.data;
     if (!payload || typeof payload.path !== "string") return;
+    if (!payload.path.startsWith("/s/") || payload.path.startsWith("//") || !parseViewerPathname(payload.path)) return;
     if (payload.type === "stache:navigate") {
-      void goTo(payload.path, typeof payload.search === "string" ? payload.search : "", true);
+      const search = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
+      void goTo(payload.path, search, true);
       return;
     }
     if (payload.type === "stache:location" && !editing) {
-      const nextSearch = typeof payload.search === "string" ? payload.search : "";
+      const nextSearch = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
       if (payload.path !== currentPathname || nextSearch !== currentSearch) {
         currentPathname = payload.path;
         currentSearch = nextSearch;

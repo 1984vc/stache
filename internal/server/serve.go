@@ -207,6 +207,10 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 
 	sh := b.Store.ShareForPath(cleanSub)
 	id := s.authenticate(r)
+	if id != nil && id.Via == "view" && !viewScopeAllows(b, id, cleanSub) {
+		s.writeWebAccessDenied(w, r, id, b, cleanSub)
+		return
+	}
 	if sh != nil {
 		if !s.canReadShare(b, sh, id) {
 			s.writeWebAccessDenied(w, r, id, b, cleanSub)
@@ -366,7 +370,7 @@ func serveShareLabel(sh *store.Share) string {
 	if sh == nil {
 		return ""
 	}
-	return describeAccess(sh.Access)
+	return describeAccessPublic(sh.Access)
 }
 
 func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {

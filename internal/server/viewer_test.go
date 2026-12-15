@@ -231,7 +231,7 @@ func TestShareReadOnlyAndWritePermissionsIncludingSQLite(t *testing.T) {
 	// 3. Content-origin HTML apps (staches.example.com) can call same-origin sqlite/query and sqlite/exec.
 	srvView := newTestServer(t, func(r *http.Request) *Identity {
 		if r.Header.Get("X-Test-User") == "member-view" {
-			return &Identity{Email: "member@1984.vc", Name: "Member", Via: "view"}
+			return &Identity{Email: "member@1984.vc", Name: "Member", Via: "view", ViewBucket: "main", ViewPath: "/app"}
 		}
 		if r.Header.Get("X-Test-User") == "admin" {
 			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}

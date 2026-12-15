@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/config"
@@ -27,6 +28,10 @@ type Handler struct {
 	cfg      config.Config
 	store    *Store
 	verifier *OIDCVerifier
+
+	regMu     sync.Mutex
+	regWindow time.Time
+	regCount  int
 }
 
 func NewHandler(cfg config.Config, store *Store) *Handler {
@@ -123,11 +128,13 @@ func (h *Handler) AuthenticateContent(r *http.Request) *Principal {
 	if c, err := r.Cookie(viewCookieName); err == nil && c.Value != "" {
 		if g, err := h.store.VerifyViewGrant(c.Value); err == nil {
 			return &Principal{
-				Email: g.Email,
-				Name:  g.Name,
-				Sub:   g.Sub,
-				Roles: g.Roles,
-				Via:   "view",
+				Email:      g.Email,
+				Name:       g.Name,
+				Sub:        g.Sub,
+				Roles:      g.Roles,
+				Via:        "view",
+				ViewBucket: g.Bucket,
+				ViewPath:   g.PathPrefix,
 			}
 		}
 	}
@@ -301,6 +308,10 @@ func (h *Handler) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if !h.originAllowed(r) || r.Header.Get("X-Stache-CSRF") != "1" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "csrf", "message": "Missing or invalid CSRF protection."})
+		return
+	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		_ = h.store.DeleteSession(r.Context(), c.Value)
 	}
@@ -334,11 +345,11 @@ func (h *Handler) handleContentOpen(w http.ResponseWriter, r *http.Request) {
 	grantTok := r.URL.Query().Get("grant")
 	next := sanitizeNext(r.URL.Query().Get("next"))
 	g, err := h.store.VerifyViewGrant(grantTok)
-	if err != nil {
+	if err != nil || g.Bucket == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_view_grant"})
 		return
 	}
-	cookieTok, err := h.store.SignViewGrant(g.Slug, Principal{
+	cookieTok, err := h.store.SignViewGrant(g.Slug, g.Bucket, g.PathPrefix, Principal{
 		Email: g.Email,
 		Name:  g.Name,
 		Sub:   g.Sub,
@@ -394,6 +405,13 @@ func (h *Handler) handleTokensCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	if !h.checkCookieCSRF(w, r, p) {
+		return
+	}
+	if isReadOnlyScope(p.Scope) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot create tokens."})
+		return
+	}
 	var body struct {
 		Name      string `json:"name"`
 		Scope     string `json:"scope"`
@@ -425,6 +443,13 @@ func (h *Handler) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	p := h.AuthenticateShell(r)
 	if p == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if !h.checkCookieCSRF(w, r, p) {
+		return
+	}
+	if isReadOnlyScope(p.Scope) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot revoke tokens."})
 		return
 	}
 	if err := h.store.RevokeToken(r.Context(), r.PathValue("id"), p.Email); errors.Is(err, ErrNotFound) {
@@ -462,6 +487,13 @@ func (h *Handler) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	p := h.AuthenticateShell(r)
 	if p == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if !h.checkCookieCSRF(w, r, p) {
+		return
+	}
+	if isReadOnlyScope(p.Scope) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot approve devices."})
 		return
 	}
 	var body struct {
@@ -536,7 +568,26 @@ func (h *Handler) handleOAuthASMetadata(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (h *Handler) allowOAuthRegister() bool {
+	h.regMu.Lock()
+	defer h.regMu.Unlock()
+	now := time.Now()
+	if h.regWindow.IsZero() || now.Sub(h.regWindow) > time.Minute {
+		h.regWindow = now
+		h.regCount = 0
+	}
+	if h.regCount >= 60 {
+		return false
+	}
+	h.regCount++
+	return true
+}
+
 func (h *Handler) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	if !h.allowOAuthRegister() {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down", "message": "Too many client registrations; try again later."})
+		return
+	}
 	var body struct {
 		ClientName   string   `json:"client_name"`
 		RedirectURIs []string `json:"redirect_uris"`
@@ -570,6 +621,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <h1>Authorize {{.ClientName}}</h1>
 <p>Signed in as <strong>{{.Email}}</strong>. Allow this application to access Stache on your behalf?</p>
 <form method="POST" action="/oauth/authorize">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <input type="hidden" name="client_id" value="{{.ClientID}}">
 <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
 <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
@@ -579,6 +631,18 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <button type="submit" name="decision" value="allow">Allow</button>
 <button type="submit" name="decision" value="deny" class="deny">Deny</button>
 </form></div></body></html>`))
+
+type consentState struct {
+	Email         string `json:"email"`
+	Sub           string `json:"sub"`
+	ClientID      string `json:"clientId"`
+	RedirectURI   string `json:"redirectUri"`
+	CodeChallenge string `json:"codeChallenge"`
+	State         string `json:"state"`
+	Scope         string `json:"scope"`
+	Resource      string `json:"resource"`
+	Exp           int64  `json:"exp"`
+}
 
 func (h *Handler) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 	p := h.AuthenticateShell(r)
@@ -599,7 +663,27 @@ func (h *Handler) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
 		return
 	}
+	consentTok, err := h.store.SignJSON(consentState{
+		Email:         strings.ToLower(p.Email),
+		Sub:           p.Sub,
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		CodeChallenge: challenge,
+		State:         q.Get("state"),
+		Scope:         q.Get("scope"),
+		Resource:      q.Get("resource"),
+		Exp:           time.Now().Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	_ = consentTmpl.Execute(w, map[string]string{
 		"ClientName":    cli.ClientName,
 		"Email":         p.Email,
@@ -609,6 +693,7 @@ func (h *Handler) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 		"State":         q.Get("state"),
 		"Scope":         q.Get("scope"),
 		"Resource":      q.Get("resource"),
+		"CSRFToken":     consentTok,
 	})
 }
 
@@ -618,10 +703,37 @@ func (h *Handler) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	if !h.originAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Cross-origin requests are not allowed."})
+		return
+	}
+	if isReadOnlyScope(p.Scope) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot authorize applications."})
+		return
+	}
 	_ = r.ParseForm()
 	clientID := r.FormValue("client_id")
 	redirectURI := r.FormValue("redirect_uri")
 	stateVal := r.FormValue("state")
+	challenge := r.FormValue("code_challenge")
+	scope := r.FormValue("scope")
+	resource := r.FormValue("resource")
+	var cs consentState
+	if err := h.store.VerifyJSON(r.FormValue("csrf_token"), &cs); err != nil || time.Now().Unix() > cs.Exp {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "csrf", "message": "Invalid or expired authorization form. Reload and try again."})
+		return
+	}
+	if !strings.EqualFold(cs.Email, p.Email) || cs.Sub != p.Sub ||
+		cs.ClientID != clientID || cs.RedirectURI != redirectURI ||
+		cs.CodeChallenge != challenge || cs.State != stateVal ||
+		cs.Scope != scope || cs.Resource != resource {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "csrf", "message": "Authorization form parameters do not match."})
+		return
+	}
+	if challenge == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
 	cli, err := h.store.GetOAuthClient(r.Context(), clientID)
 	if err != nil || !containsString(cli.RedirectURIs, redirectURI) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
@@ -642,7 +754,7 @@ func (h *Handler) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, target.String(), http.StatusFound)
 		return
 	}
-	code, err := h.store.CreateOAuthCode(r.Context(), clientID, redirectURI, r.FormValue("code_challenge"), r.FormValue("scope"), r.FormValue("resource"), *p)
+	code, err := h.store.CreateOAuthCode(r.Context(), clientID, redirectURI, challenge, scope, resource, *p)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
@@ -689,7 +801,13 @@ func (h *Handler) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func sanitizeNext(raw string) string {
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
+		strings.HasPrefix(raw, "/\\") || strings.ContainsAny(raw, "\\\r\n") {
+		return "/"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" {
 		return "/"
 	}
 	return raw
@@ -710,7 +828,36 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (h *Handler) checkCookieCSRF(w http.ResponseWriter, r *http.Request, p *Principal) bool {
+	if p == nil || p.Via != "cookie" {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" && !strings.EqualFold(origin, h.cfg.PublicOrigin) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Cross-origin requests are not allowed."})
+		return false
+	}
+	if r.Header.Get("X-Stache-CSRF") != "1" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "csrf", "message": "Missing X-Stache-CSRF header."})
+		return false
+	}
+	return true
+}
+
+func (h *Handler) originAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	return origin == "" || strings.EqualFold(origin, h.cfg.PublicOrigin)
+}
+
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func isReadOnlyScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "read", "readonly", "read-only", "read_only":
+		return true
+	}
+	return false
 }

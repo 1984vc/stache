@@ -27,6 +27,7 @@ type Actor struct {
 	Email   string
 	Name    string
 	Roles   []string
+	Scope   string
 	IsAdmin bool // instance-level admin (bucket management)
 	Via     string
 }
@@ -224,6 +225,38 @@ func (h *Handler) isInstanceAdmin(actor *Actor) bool {
 	return actor.IsAdmin || actor.Via == "admin-token"
 }
 
+func actorReadOnly(actor *Actor) bool {
+	if actor == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(actor.Scope)) {
+	case "read", "readonly", "read-only", "read_only":
+		return true
+	}
+	return false
+}
+
+var mutatingMCPTools = map[string]bool{
+	"create_bucket":     true,
+	"update_bucket":     true,
+	"mkdir":             true,
+	"mv":                true,
+	"cp":                true,
+	"rm":                true,
+	"write_file":        true,
+	"edit_file":         true,
+	"run_lua":           true,
+	"sqlite_exec":       true,
+	"share_directory":   true,
+	"update_share":      true,
+	"unshare_directory": true,
+	"put_state":         true,
+	"patch_state":       true,
+	"reset_state":       true,
+	"add_comment":       true,
+	"resolve_comment":   true,
+}
+
 func actorMatchesAccess(a store.Access, actor *Actor) bool {
 	if a.Public {
 		return true
@@ -357,6 +390,10 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			}, true
 		}
 		return map[string]any{"error": err.Error()}, true
+	}
+
+	if actorReadOnly(actor) && mutatingMCPTools[name] {
+		return map[string]any{"error": "forbidden: token is read-only"}, true
 	}
 
 	switch name {

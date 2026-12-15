@@ -54,6 +54,32 @@ func describeAccess(a store.Access) string {
 	return strings.Join(parts, "; ") + suffix
 }
 
+func describeAccessPublic(a store.Access) string {
+	suffix := ""
+	if a.Write {
+		suffix = " · write"
+	}
+	if a.Public {
+		return "Public" + suffix
+	}
+	if a.Members {
+		return "Signed-in members" + suffix
+	}
+	return "Restricted" + suffix
+}
+
+// toShareSummaryForViewer returns a share summary with ACL details (email
+// globs and roles) redacted for non-admin callers.
+func toShareSummaryForViewer(b *buckets.Bucket, sh store.Share, isAdmin bool) shareSummary {
+	sum := toShareSummary(b, sh)
+	if !isAdmin {
+		sum.Access.Emails = nil
+		sum.Access.Roles = nil
+		sum.AccessSummary = describeAccessPublic(sh.Access)
+	}
+	return sum
+}
+
 func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 	tags := sh.Tags
 	if tags == nil {

@@ -107,3 +107,54 @@ func TestSQLiteExecBeginCommitErrorHint(t *testing.T) {
 		t.Fatalf("expected helpful transaction hint, got: %v", err)
 	}
 }
+
+func TestSQLiteSandboxDeniesAttachPragmaAndEscapes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	if _, err := Exec(ctx, st, "app.sqlite", `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('ok')`, nil, true, nil); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	outside := dir + "/outside.db"
+	// Ensure DSN host-level ATTACH is denied in both query and exec, including
+	// transaction-breakout attempts and VACUUM INTO.
+	badQueries := []string{
+		`ATTACH DATABASE '` + outside + `' AS ext`,
+		`SELECT * FROM pragma_table_info('t')`, // allowed; checked separately
+	}
+	for _, q := range badQueries[:1] {
+		if _, err := Query(ctx, st, "app.sqlite", q, nil, 10); err == nil {
+			t.Fatalf("Query allowed %q", q)
+		}
+		if _, err := Exec(ctx, st, "app.sqlite", q, nil, false, nil); err == nil {
+			t.Fatalf("Exec allowed %q", q)
+		}
+	}
+	badExecs := []string{
+		`COMMIT; ATTACH DATABASE '` + outside + `' AS ext; BEGIN;`,
+		`VACUUM INTO '` + outside + `'`,
+		`PRAGMA writable_schema = ON`,
+		`PRAGMA load_extension = '/tmp/x'`,
+		`SELECT load_extension('/tmp/x')`,
+	}
+	for _, q := range badExecs {
+		if _, err := Exec(ctx, st, "app.sqlite", q, nil, false, nil); err == nil {
+			t.Fatalf("Exec allowed %q", q)
+		}
+	}
+	// Safe introspection pragmas still work.
+	if _, err := Query(ctx, st, "app.sqlite", `PRAGMA table_info(t)`, nil, 10); err != nil {
+		t.Fatalf("PRAGMA table_info denied: %v", err)
+	}
+	if _, err := Query(ctx, st, "app.sqlite", `SELECT * FROM pragma_table_info('t')`, nil, 10); err != nil {
+		t.Fatalf("pragma_table_info denied: %v", err)
+	}
+	// Normal data still intact.
+	q, err := Query(ctx, st, "app.sqlite", `SELECT v FROM t`, nil, 10)
+	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "ok" {
+		t.Fatalf("unexpected data after denied statements: %+v %v", q, err)
+	}
+}

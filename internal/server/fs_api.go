@@ -98,7 +98,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 	}
 	var sh *shareSummary
 	if found := b.Store.ShareAtPath(rel); found != nil {
-		sum := toShareSummary(b, *found)
+		sum := toShareSummaryForViewer(b, *found, isAdmin)
 		sh = &sum
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -135,7 +135,7 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 	var shareInfo *shareSummary
 	if st.Type == "dir" && st.Share != "" {
 		if found := b.Store.ResolveShare(st.Share); found != nil {
-			sum := toShareSummary(b, *found)
+			sum := toShareSummaryForViewer(b, *found, isAdmin)
 			shareInfo = &sum
 		}
 	}

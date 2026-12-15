@@ -2,6 +2,9 @@ package search
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/1984vc/1984-stache/internal/store"
@@ -37,5 +40,40 @@ func TestGlobAndGrep(t *testing.T) {
 	}
 	if truncated || len(matches) != 2 {
 		t.Fatalf("expected 2 matches, got %+v (truncated=%v)", matches, truncated)
+	}
+}
+
+func TestGrepCannotBypassHiddenExclusionsViaInclude(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	_, _ = st.WriteFile("docs/a.md", []byte("needle in docs\n"), "")
+	if err := os.MkdirAll(filepath.Join(st.Root(), "docs", ".stache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st.Root(), "docs", ".stache", "share.json"), []byte("needle secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st.Root(), "docs", ".env"), []byte("needle=secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, include := range []string{".stache/**", "**/.stache/share.json", ".env", "**/.env", "*.json"} {
+		matches, _, err := Grep(context.Background(), st, GrepOptions{
+			Pattern:  "needle",
+			BasePath: "/",
+			Include:  include,
+			Literal:  true,
+			Limit:    50,
+		})
+		if err != nil {
+			t.Fatalf("Grep include %q: %v", include, err)
+		}
+		for _, m := range matches {
+			if strings.Contains(m.Path, ".stache") || strings.HasSuffix(m.Path, ".env") {
+				t.Fatalf("include %q leaked hidden path: %+v", include, m)
+			}
+		}
 	}
 }

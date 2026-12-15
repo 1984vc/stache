@@ -65,7 +65,7 @@ func Glob(st *store.Store, basePath, pattern string, limit int) ([]string, error
 			return nil
 		}
 		name := d.Name()
-		if abs != startDir && (name == ".stache" || name == ".git" || name == ".gitignore") {
+		if isBlockedName(name) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -83,6 +83,9 @@ func Glob(st *store.Store, basePath, pattern string, limit int) ([]string, error
 			fullRel := relFromBase
 			if baseRel != "" {
 				fullRel = baseRel + "/" + relFromBase
+			}
+			if _, err := store.CleanPath(fullRel, false); err != nil {
+				return nil
 			}
 			matches = append(matches, "/"+fullRel)
 			if len(matches) >= limit {
@@ -123,26 +126,52 @@ func Grep(ctx context.Context, st *store.Store, opts GrepOptions) ([]GrepMatch, 
 	return grepFallback(ctx, st.Root(), startDir, opts)
 }
 
+func isBlockedName(name string) bool {
+	switch name {
+	case ".stache", ".git", ".gitignore", ".env", ".dev.vars", ".npmrc":
+		return true
+	}
+	return strings.HasPrefix(name, ".stache-tmp-")
+}
+
+func validIncludePattern(include string) bool {
+	trimmed := strings.TrimSpace(include)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "\\\x00") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return !strings.Contains(lower, ".stache") && !strings.Contains(lower, ".git") && !strings.Contains(lower, "..")
+}
+
 func grepWithRG(ctx context.Context, rgPath, root, startDir string, opts GrepOptions) ([]GrepMatch, bool, error) {
 	args := []string{
 		"--json",
 		"--no-config",
 		"--hidden",
 		"--no-ignore",
+	}
+	if opts.Include != "" && validIncludePattern(opts.Include) {
+		args = append(args, "--glob", opts.Include)
+	}
+	// Negative globs must come after the user include so exclusions always win.
+	args = append(args,
 		"--glob", "!.git",
 		"--glob", "!.git/**",
 		"--glob", "!.stache",
 		"--glob", "!.stache/**",
 		"--glob", "!.gitignore",
-	}
+		"--glob", "!**/.env",
+		"--glob", "!**/.dev.vars",
+		"--glob", "!**/.npmrc",
+	)
 	if !opts.CaseSensitive {
 		args = append(args, "--ignore-case")
 	}
 	if opts.Literal {
 		args = append(args, "--fixed-strings")
-	}
-	if opts.Include != "" {
-		args = append(args, "--glob", opts.Include)
 	}
 	args = append(args, "--", opts.Pattern, startDir)
 
@@ -182,6 +211,9 @@ func grepWithRG(ctx context.Context, rgPath, root, startDir string, opts GrepOpt
 		}
 		rel = filepath.ToSlash(rel)
 		if strings.HasPrefix(rel, "..") {
+			continue
+		}
+		if _, err := store.CleanPath(rel, false); err != nil {
 			continue
 		}
 		if len(matches) >= opts.Limit {
@@ -238,7 +270,7 @@ func grepFallback(ctx context.Context, root, startDir string, opts GrepOptions) 
 			return nil
 		}
 		name := d.Name()
-		if abs != startDir && (name == ".stache" || name == ".git" || name == ".gitignore") {
+		if isBlockedName(name) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -248,6 +280,9 @@ func grepFallback(ctx context.Context, root, startDir string, opts GrepOptions) 
 			return nil
 		}
 		if opts.Include != "" {
+			if !validIncludePattern(opts.Include) {
+				return nil
+			}
 			if ok, _ := path.Match(opts.Include, name); !ok {
 				return nil
 			}
@@ -265,6 +300,9 @@ func grepFallback(ctx context.Context, root, startDir string, opts GrepOptions) 
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
+		if _, err := store.CleanPath(rel, false); err != nil {
+			return nil
+		}
 		sc := bufio.NewScanner(bytes.NewReader(data))
 		lineNo := 0
 		for sc.Scan() {

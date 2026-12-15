@@ -12,11 +12,14 @@ import (
 )
 
 type Identity struct {
-	Email string   `json:"email"`
-	Name  string   `json:"name"`
-	Sub   string   `json:"sub"`
-	Roles []string `json:"roles"`
-	Via   string   `json:"via"` // "cookie", "bearer", "dev", "view", "admin-token"
+	Email      string   `json:"email"`
+	Name       string   `json:"name"`
+	Sub        string   `json:"sub"`
+	Roles      []string `json:"roles"`
+	Scope      string   `json:"scope,omitempty"`
+	Via        string   `json:"via"` // "cookie", "bearer", "dev", "view", "admin-token"
+	ViewBucket string   `json:"viewBucket,omitempty"`
+	ViewPath   string   `json:"viewPath,omitempty"`
 }
 
 type Authenticator func(r *http.Request) *Identity
@@ -43,12 +46,41 @@ func principalToIdentity(p *auth.Principal) *Identity {
 		return nil
 	}
 	return &Identity{
-		Email: p.Email,
-		Name:  p.Name,
-		Sub:   p.Sub,
-		Roles: p.Roles,
-		Via:   p.Via,
+		Email:      p.Email,
+		Name:       p.Name,
+		Sub:        p.Sub,
+		Roles:      p.Roles,
+		Scope:      p.Scope,
+		Via:        p.Via,
+		ViewBucket: p.ViewBucket,
+		ViewPath:   p.ViewPath,
 	}
+}
+
+// viewScopeAllows enforces the signed bucket/path boundary carried by a
+// content-origin stache_view grant. View identities may only touch paths
+// inside their granted share (or previewed directory), regardless of whether
+// their email is a bucket admin.
+func viewScopeAllows(b *buckets.Bucket, id *Identity, rel string) bool {
+	if id == nil || id.Via != "view" {
+		return true
+	}
+	if b == nil || id.ViewBucket == "" || b.Slug != id.ViewBucket {
+		return false
+	}
+	prefix := strings.TrimPrefix(id.ViewPath, "/")
+	if prefix == "" {
+		return true
+	}
+	return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+}
+
+func scopeIsReadOnly(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "read", "readonly", "read-only", "read_only":
+		return true
+	}
+	return false
 }
 
 // isAdmin reports instance-level administration: creating buckets and managing
@@ -176,6 +208,23 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 		return nil, nil, "", false, false
 	}
 	id := s.authenticate(r)
+	if id != nil && id.Via == "view" {
+		rel, err := store.CleanPath(rawPath, allowRoot)
+		if err != nil {
+			writeStoreError(w, err)
+			return nil, nil, "", false, false
+		}
+		if !viewScopeAllows(b, id, rel) {
+			s.writeAccessDenied(w, id)
+			return nil, nil, "", false, false
+		}
+		sh := b.Store.ShareForPath(rel)
+		if s.isBucketAdmin(b, id) || (sh != nil && accessAllows(sh.Access, id)) {
+			return b, id, rel, false, true
+		}
+		s.writeAccessDenied(w, id)
+		return nil, nil, "", false, false
+	}
 	if s.isBucketAdmin(b, id) {
 		rel, err := store.CleanPathMeta(rawPath, allowRoot)
 		if err != nil {
@@ -205,6 +254,26 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 		return nil, nil, "", false, false
 	}
 	id := s.authenticate(r)
+	if id != nil && id.Via == "view" {
+		if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
+			return nil, nil, "", false, false
+		}
+		rel, err := store.CleanPath(rawPath, allowRoot)
+		if err != nil {
+			writeStoreError(w, err)
+			return nil, nil, "", false, false
+		}
+		if !viewScopeAllows(b, id, rel) {
+			s.writeAccessDenied(w, id)
+			return nil, nil, "", false, false
+		}
+		sh := b.Store.ShareForPath(rel)
+		if s.isBucketAdmin(b, id) || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id)) {
+			return b, id, rel, false, true
+		}
+		s.writeAccessDenied(w, id)
+		return nil, nil, "", false, false
+	}
 	if s.isBucketAdmin(b, id) {
 		if !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 			return nil, nil, "", false, false
@@ -252,6 +321,16 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity
 }
 
 func checkMutationAllowed(w http.ResponseWriter, r *http.Request, id *Identity, expectedOrigin string) bool {
+	if id == nil {
+		return true
+	}
+	if scopeIsReadOnly(id.Scope) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":   "forbidden",
+			"message": "This token is read-only.",
+		})
+		return false
+	}
 	if id.Via == "cookie" || id.Via == "dev" || id.Via == "view" {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" && !strings.EqualFold(origin, expectedOrigin) {

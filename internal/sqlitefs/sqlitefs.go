@@ -20,7 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/1984vc/1984-stache/internal/store"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 const (
@@ -51,7 +51,108 @@ type ExecResult struct {
 var (
 	locksMu   sync.Mutex
 	pathLocks = map[string]*sync.Mutex{}
+
+	sqliteDriverOnce sync.Once
 )
+
+const sqliteDriverName = "stache-sqlite"
+
+// ensureSQLiteDriver registers an isolated SQLite driver whose connections
+// always install an authorizer policy selected by the DSN's _stache_authz
+// parameter ("ro" or "rw"). This prevents user SQL from attaching external
+// database files, escaping transactions, or running dangerous pragmas.
+func ensureSQLiteDriver() {
+	sqliteDriverOnce.Do(func() {
+		drv := &sqlite.Driver{}
+		drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+			u, err := url.Parse(dsn)
+			if err != nil {
+				return fmt.Errorf("invalid sqlite dsn: %w", err)
+			}
+			policy := u.Query().Get("_stache_authz")
+			if policy != "ro" && policy != "rw" {
+				return errors.New("sqlite connection missing authorizer policy")
+			}
+			reg, ok := conn.(sqlite.AuthorizerRegisterer)
+			if !ok {
+				return errors.New("sqlite driver does not support authorizers")
+			}
+			return reg.RegisterAuthorizer(authorizerFor(policy == "ro", false))
+		})
+		sql.Register(sqliteDriverName, drv)
+	})
+}
+
+// readOnlyPragmas are introspection pragmas safe to allow for SQLite apps.
+var readOnlyPragmas = map[string]bool{
+	"collation_list":    true,
+	"compile_options":   true,
+	"database_list":     true,
+	"foreign_key_list":  true,
+	"foreign_key_check": true,
+	"freelist_count":    true,
+	"function_list":     true,
+	"index_info":        true,
+	"index_list":        true,
+	"index_xinfo":       true,
+	"integrity_check":   true,
+	"module_list":       true,
+	"page_count":        true,
+	"page_size":         true,
+	"pragma_list":       true,
+	"quick_check":       true,
+	"table_info":        true,
+	"table_list":        true,
+	"table_xinfo":       true,
+}
+
+func pragmaAllowed(searchAll bool, arg1, arg2 string) bool {
+	name := strings.ToLower(strings.TrimSpace(arg1))
+	if readOnlyPragmas[name] {
+		return true
+	}
+	switch name {
+	case "encoding", "journal_mode", "synchronous", "foreign_keys", "busy_timeout", "schema_version":
+		return arg2 == ""
+	case "user_version":
+		return searchAll || arg2 == ""
+	}
+	return false
+}
+
+func authorizerFor(readOnly, allowTx bool) sqlite.AuthorizerFn {
+	return func(action sqlite.AuthorizerActionCode, arg1, arg2, databaseName, triggerOrView string) sqlite.AuthorizerReturnCode {
+		switch action {
+		case sqlite.AuthAttach, sqlite.AuthDetach:
+			return sqlite.AuthorizerDeny
+		case sqlite.AuthFunction:
+			if strings.EqualFold(strings.TrimSpace(arg1), "load_extension") ||
+				strings.EqualFold(strings.TrimSpace(arg2), "load_extension") {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		case sqlite.AuthPragma:
+			if !pragmaAllowed(!readOnly, arg1, arg2) {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		case sqlite.AuthTransaction, sqlite.AuthSavepoint:
+			if !allowTx {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		}
+		if readOnly {
+			switch action {
+			case sqlite.AuthSelect, sqlite.AuthRead, sqlite.AuthRecursive:
+				return sqlite.AuthorizerOK
+			default:
+				return sqlite.AuthorizerDeny
+			}
+		}
+		return sqlite.AuthorizerOK
+	}
+}
 
 func lockPath(abs string) func() {
 	locksMu.Lock()
@@ -254,20 +355,20 @@ func openDSN(abs string, params url.Values) string {
 }
 
 func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows int) (QueryResult, error) {
+	ensureSQLiteDriver()
 	q := url.Values{}
 	q.Set("mode", "ro")
-	db, err := sql.Open("sqlite", openDSN(abs, q))
+	q.Set("_busy_timeout", "5000")
+	q.Set("_query_only", "1")
+	q.Set("_defensive", "1")
+	q.Set("_pragma", "trusted_schema = OFF")
+	q.Set("_stache_authz", "ro")
+	db, err := sql.Open(sqliteDriverName, openDSN(abs, q))
 	if err != nil {
 		return QueryResult{}, err
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
-		return QueryResult{}, err
-	}
-	if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
-		return QueryResult{}, err
-	}
 	rows, err := db.QueryContext(ctx, sqlText, params...)
 	if err != nil {
 		return QueryResult{}, err
@@ -304,13 +405,19 @@ func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows i
 }
 
 func execAbs(ctx context.Context, abs string, exists bool, sqlText string, params []any) (ExecResult, error) {
+	ensureSQLiteDriver()
 	q := url.Values{}
 	if exists {
 		q.Set("mode", "rw")
 	} else {
 		q.Set("mode", "rwc")
 	}
-	db, err := sql.Open("sqlite", openDSN(abs, q))
+	q.Set("_busy_timeout", "5000")
+	q.Set("_defensive", "1")
+	q.Set("_journal_mode", "DELETE")
+	q.Set("_pragma", "trusted_schema = OFF")
+	q.Set("_stache_authz", "rw")
+	db, err := sql.Open(sqliteDriverName, openDSN(abs, q))
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -321,26 +428,53 @@ func execAbs(ctx context.Context, abs string, exists bool, sqlText string, param
 		}
 	}()
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
-		return ExecResult{}, err
-	}
-	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode = DELETE").Scan(&mode); err != nil {
-		return ExecResult{}, err
-	}
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return ExecResult{}, err
 	}
-	res, err := tx.ExecContext(ctx, sqlText, params...)
+	defer conn.Close()
+
+	setPolicy := func(allowTx bool) error {
+		return conn.Raw(func(driverConn any) error {
+			reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+			if !ok {
+				return errors.New("sqlite driver does not support authorizers")
+			}
+			return reg.RegisterAuthorizer(authorizerFor(false, allowTx))
+		})
+	}
+
+	// Begin the transaction with a policy that permits our own transaction
+	// statements, then switch to a policy that denies transaction control and
+	// dangerous operations while user SQL runs.
+	if err := setPolicy(true); err != nil {
+		return ExecResult{}, err
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return ExecResult{}, err
+	}
+	if err := setPolicy(false); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return ExecResult{}, err
+	}
+	res, err := conn.ExecContext(ctx, sqlText, params...)
 	if err != nil {
-		_ = tx.Rollback()
+		_ = setPolicy(true)
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return ExecResult{}, wrapExecError(err)
 	}
 	rowsAffected, _ := res.RowsAffected()
 	lastID, _ := res.LastInsertId()
-	if err := tx.Commit(); err != nil {
+	if err := setPolicy(true); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return ExecResult{}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return ExecResult{}, wrapExecError(err)
+	}
+	if err := conn.Close(); err != nil {
+		return ExecResult{}, err
 	}
 	if err := db.Close(); err != nil {
 		return ExecResult{}, err
@@ -369,8 +503,9 @@ func wrapExecError(err error) error {
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "cannot start a transaction within a transaction") ||
 		strings.Contains(msg, "cannot commit - no transaction is active") ||
-		strings.Contains(msg, "cannot rollback - no transaction is active") {
-		return fmt.Errorf("%w (sqlite_exec already runs your SQL inside an automatic transaction; remove BEGIN/COMMIT/ROLLBACK and send the statements directly)", err)
+		strings.Contains(msg, "cannot rollback - no transaction is active") ||
+		strings.Contains(msg, "not authorized") {
+		return fmt.Errorf("%w (sqlite_exec already runs your SQL inside an automatic transaction; remove BEGIN/COMMIT/ROLLBACK and send statements directly; ATTACH/DETACH, unsafe PRAGMAs, and load_extension are not allowed)", err)
 	}
 	return err
 }

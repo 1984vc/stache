@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -322,5 +324,206 @@ func TestBrokerES256LoginFlow(t *testing.T) {
 	p := h.AuthenticateShell(req)
 	if p == nil || p.Email != "alice@1984.vc" || p.Name != "Alice" {
 		t.Fatalf("unexpected principal from session: %+v", p)
+	}
+}
+
+func TestOAuthRedirectURIValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	bad := []string{
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"file:///etc/passwd",
+		"vbscript:msgbox(1)",
+		"https://evil.com/cb#frag",
+		"https://user@evil.com/cb",
+		"http://evil.com/cb",
+		"not a uri",
+	}
+	for _, uri := range bad {
+		if _, err := st.RegisterOAuthClient(ctx, "Bad", []string{uri}); err == nil {
+			t.Fatalf("expected redirect_uri %q to be rejected", uri)
+		}
+	}
+	good := []string{
+		"http://localhost:9999/cb",
+		"http://127.0.0.1:8080/cb",
+		"http://[::1]:8080/cb",
+		"https://app.example.com/oauth/cb",
+		"cursor://anysphere.cursor-retrieval/oauth/callback",
+	}
+	for _, uri := range good {
+		if _, err := st.RegisterOAuthClient(ctx, "Good", []string{uri}); err != nil {
+			t.Fatalf("expected redirect_uri %q to be accepted: %v", uri, err)
+		}
+	}
+}
+
+func TestSessionsHashedAtRestAndLegacyMigration(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	p := Principal{Email: "alice@1984.vc", Name: "Alice", Sub: "sub-1"}
+	sid, err := st.CreateSession(ctx, p, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	var n int
+	if err := st.db.QueryRow("SELECT COUNT(*) FROM web_sessions WHERE id = ?", sid).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("plaintext session id stored: n=%d err=%v", n, err)
+	}
+	if err := st.db.QueryRow("SELECT COUNT(*) FROM web_sessions WHERE id = ?", sha256Hex(sid)).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("hashed session id missing: n=%d err=%v", n, err)
+	}
+	if got, err := st.GetSession(ctx, sid); err != nil || got.Email != "alice@1984.vc" {
+		t.Fatalf("GetSession: %+v %v", got, err)
+	}
+
+	// Legacy plaintext session rows migrate on first use.
+	legacyID := "legacy-session-id"
+	_, err = st.db.Exec("INSERT INTO web_sessions (id, email, name, sub, roles_json, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+		legacyID, "bob@1984.vc", "Bob", "sub-2", "[]", time.Now().Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetSession(ctx, legacyID); err != nil || got.Email != "bob@1984.vc" {
+		t.Fatalf("legacy GetSession: %+v %v", got, err)
+	}
+	if err := st.db.QueryRow("SELECT COUNT(*) FROM web_sessions WHERE id = ?", legacyID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("legacy row not migrated: n=%d err=%v", n, err)
+	}
+}
+
+func TestAuthMutationsAndConsentCSRF(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+		AdminEmails:  []string{"alice@1984.vc"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	h := NewHandler(cfg, st)
+	mux := http.NewServeMux()
+	h.RegisterShellRoutes(mux)
+
+	p := Principal{Email: "alice@1984.vc", Name: "Alice", Sub: "sub-1"}
+	sid, err := st.CreateSession(ctx, p, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	do := func(req *http.Request) *httptest.ResponseRecorder {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Token creation requires CSRF and same-origin.
+	req := httptest.NewRequest("POST", "https://stache.example.com/api/tokens", strings.NewReader(`{"name":"laptop"}`))
+	if rec := do(req); rec.Code != http.StatusForbidden {
+		t.Fatalf("token create without CSRF: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest("POST", "https://stache.example.com/api/tokens", strings.NewReader(`{"name":"laptop"}`))
+	req.Header.Set("Origin", "https://staches.example.com")
+	req.Header.Set("X-Stache-CSRF", "1")
+	if rec := do(req); rec.Code != http.StatusForbidden {
+		t.Fatalf("token create with foreign origin: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest("POST", "https://stache.example.com/api/tokens", strings.NewReader(`{"name":"laptop"}`))
+	req.Header.Set("Origin", "https://stache.example.com")
+	req.Header.Set("X-Stache-CSRF", "1")
+	if rec := do(req); rec.Code != http.StatusCreated {
+		t.Fatalf("token create with CSRF: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Logout requires CSRF.
+	req = httptest.NewRequest("POST", "https://stache.example.com/auth/logout", nil)
+	if rec := httptest.NewRecorder(); func() bool { mux.ServeHTTP(rec, req); return rec.Code == http.StatusForbidden }() {
+		// expected
+	} else {
+		t.Fatalf("logout without CSRF: %d", rec.Code)
+	}
+
+	// OAuth authorize GET has clickjacking headers and a signed consent token.
+	cli, err := st.RegisterOAuthClient(ctx, "Claude", []string{"http://localhost:9999/cb"})
+	if err != nil {
+		t.Fatalf("RegisterOAuthClient: %v", err)
+	}
+	verifier := "test-pkce-verifier-string-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	authURL := "https://stache.example.com/oauth/authorize?client_id=" + url.QueryEscape(cli.ClientID) +
+		"&redirect_uri=" + url.QueryEscape("http://localhost:9999/cb") +
+		"&response_type=code&code_challenge=" + url.QueryEscape(challenge) +
+		"&code_challenge_method=S256&state=xyz&scope=mcp&resource=" + url.QueryEscape("https://stache.example.com/mcp")
+	req = httptest.NewRequest("GET", authURL, nil)
+	rec := do(req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorize GET: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("missing clickjacking headers: %q %q", rec.Header().Get("X-Frame-Options"), rec.Header().Get("Content-Security-Policy"))
+	}
+	m := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`).FindStringSubmatch(rec.Body.String())
+	if len(m) != 2 {
+		t.Fatalf("missing consent csrf_token in %s", rec.Body.String())
+	}
+	token := m[1]
+	form := url.Values{
+		"csrf_token":     {token},
+		"client_id":      {cli.ClientID},
+		"redirect_uri":   {"http://localhost:9999/cb"},
+		"code_challenge": {challenge},
+		"state":          {"xyz"},
+		"scope":          {"mcp"},
+		"resource":       {"https://stache.example.com/mcp"},
+		"decision":       {"allow"},
+	}
+	// Missing token -> 403.
+	badForm := url.Values{}
+	for k, v := range form {
+		if k != "csrf_token" {
+			badForm[k] = v
+		}
+	}
+	req = httptest.NewRequest("POST", "https://stache.example.com/oauth/authorize", strings.NewReader(badForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if rec := do(req); rec.Code != http.StatusForbidden {
+		t.Fatalf("authorize POST without token: %d %s", rec.Code, rec.Body.String())
+	}
+	// Foreign origin with valid token -> 403.
+	req = httptest.NewRequest("POST", "https://stache.example.com/oauth/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://staches.example.com")
+	if rec := do(req); rec.Code != http.StatusForbidden {
+		t.Fatalf("authorize POST with foreign origin: %d %s", rec.Code, rec.Body.String())
+	}
+	// Valid same-origin POST -> redirect with code.
+	req = httptest.NewRequest("POST", "https://stache.example.com/oauth/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://stache.example.com")
+	rec = do(req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("authorize POST with token: %d %s", rec.Code, rec.Body.String())
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || loc.Query().Get("code") == "" || loc.Query().Get("state") != "xyz" {
+		t.Fatalf("unexpected authorize redirect: %q %v", rec.Header().Get("Location"), err)
 	}
 }
