@@ -20,7 +20,7 @@ interface Share {
   title: string;
   url: string;
   accessSummary: string;
-  access: { public: boolean };
+  access: { public: boolean; members?: boolean; emails?: string[]; roles?: string[] };
 }
 
 interface Bucket {
@@ -80,6 +80,259 @@ function formatSize(bytes?: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function encodeFsPath(p: string): string {
+  return p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+}
+
+function viewerUrl(bucket: string, rel: string, isDir = false): string {
+  const enc = encodeFsPath(rel);
+  return `/s/${encodeURIComponent(bucket)}${enc ? "/" + enc : ""}${isDir ? "/" : ""}`;
+}
+
+function mountModal(card: HTMLElement, onDismiss?: () => void): { close: () => void; card: HTMLElement } {
+  const backdrop = el("div", { class: "modal-backdrop" });
+  backdrop.append(card);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKey);
+    backdrop.remove();
+    onDismiss?.();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") close();
+  };
+  document.addEventListener("keydown", onKey);
+  backdrop.addEventListener("mousedown", (e) => {
+    if (e.target === backdrop) close();
+  });
+  document.body.append(backdrop);
+  return { close, card };
+}
+
+function confirmModal(title: string, message: string, confirmLabel: string, danger = false): Promise<boolean> {
+  return new Promise((resolve) => {
+    let result = false;
+    const yes = () => {
+      result = true;
+      m.close();
+    };
+    const cancel = el("button", { class: "btn", type: "button", onClick: () => m.close() }, "Cancel");
+    const card = el(
+      "div",
+      { class: "modal-card modal-sm" },
+      el("div", { class: "modal-head" }, el("h3", {}, title)),
+      el("div", { class: "modal-body" }, el("p", { class: "modal-text" }, message)),
+      el("div", { class: "modal-foot" }, cancel, el("button", { class: `btn ${danger ? "danger-fill" : "primary"}`, type: "button", onClick: yes }, confirmLabel)),
+    );
+    const m = mountModal(card, () => resolve(result));
+    cancel.focus();
+  });
+}
+
+function promptModal(title: string, placeholder: string, initial = "", submitLabel = "Save"): Promise<string | null> {
+  return new Promise((resolve) => {
+    let result: string | null = null;
+    const input = el("input", { class: "input modal-input", placeholder }) as HTMLInputElement;
+    input.value = initial;
+    const submit = (e?: Event) => {
+      e?.preventDefault();
+      const v = input.value.trim();
+      if (!v) return;
+      result = v;
+      m.close();
+    };
+    const form = el(
+      "form",
+      { class: "modal-card modal-sm", onSubmit: submit },
+      el("div", { class: "modal-head" }, el("h3", {}, title)),
+      el("div", { class: "modal-body" }, input),
+      el(
+        "div",
+        { class: "modal-foot" },
+        el("button", { class: "btn", type: "button", onClick: () => m.close() }, "Cancel"),
+        el("button", { class: "btn primary", type: "submit" }, submitLabel),
+      ),
+    );
+    const m = mountModal(form, () => resolve(result));
+    input.focus();
+    input.select();
+  });
+}
+
+function shareModal(
+  bucket: Bucket,
+  relPath: string,
+  existing: Share | null,
+  user: User | null,
+  onChanged: () => void,
+) {
+  const cleanPath = relPath === "/" ? "" : relPath;
+  const url = `${location.origin}${viewerUrl(bucket.slug, cleanPath, true)}`;
+  const existingAccess = existing?.access;
+  const initialPublic = existingAccess?.public ?? false;
+  const initialMembers = existingAccess?.members ?? false;
+  const initialEmails = (existingAccess?.emails || []).join(", ");
+  const defaultDomain = user?.email?.includes("@") ? user.email.split("@")[1] : "1984.vc";
+  const emailValue = initialEmails || (existing ? "" : `*@${defaultDomain}`);
+  const rolesValue = (existingAccess?.roles || []).join(", ");
+
+  const modePublic = el("input", { type: "radio", name: "share-mode", value: "public" }) as HTMLInputElement;
+  const modeRestricted = el("input", { type: "radio", name: "share-mode", value: "restricted" }) as HTMLInputElement;
+  modePublic.checked = initialPublic;
+  modeRestricted.checked = !initialPublic;
+
+  const membersBox = el("input", { type: "checkbox" }) as HTMLInputElement;
+  membersBox.checked = initialMembers;
+  const emailsInput = el("input", { class: "input modal-input", placeholder: "*@1984.vc, alice@1984.vc" }) as HTMLInputElement;
+  emailsInput.value = emailValue;
+  const rolesInput = el("input", { class: "input modal-input", placeholder: "Optional broker roles (comma separated)" }) as HTMLInputElement;
+  rolesInput.value = rolesValue;
+  const restrictedPanel = el(
+    "div",
+    { class: "share-restricted" },
+    el("label", { class: "check-row" }, membersBox, el("span", {}, "Allow any signed-in user")),
+    el("label", { class: "field-label" }, "Allowed emails or globs"),
+    emailsInput,
+    el("div", { class: "field-hint" }, "Comma or newline separated, e.g. *@1984.vc, person@example.org"),
+    el("label", { class: "field-label" }, "Allowed roles (optional)"),
+    rolesInput,
+  );
+  const syncMode = () => {
+    restrictedPanel.classList.toggle("hidden", !modeRestricted.checked);
+  };
+  modePublic.addEventListener("change", syncMode);
+  modeRestricted.addEventListener("change", syncMode);
+  syncMode();
+
+  const copyBtn = el(
+    "button",
+    {
+      class: "btn",
+      type: "button",
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+        } catch {
+          const tmp = document.createElement("input");
+          tmp.value = url;
+          document.body.append(tmp);
+          tmp.select();
+          document.execCommand("copy");
+          tmp.remove();
+        }
+        copyBtn.textContent = "Copied";
+        setTimeout(() => (copyBtn.textContent = "Copy link"), 1500);
+      },
+    },
+    "Copy link",
+  );
+
+  const errorBox = el("div", { class: "form-error hidden" });
+  const showErr = (msg: string) => {
+    errorBox.textContent = msg;
+    errorBox.classList.remove("hidden");
+  };
+
+  const saveBtn = el("button", { class: "btn primary", type: "button" }, "Save share");
+  saveBtn.addEventListener("click", async () => {
+    errorBox.classList.add("hidden");
+    const isPublic = modePublic.checked;
+    const parseList = (raw: string) => raw.split(/[,\n\s]+/).map((x) => x.trim()).filter(Boolean);
+    const access = isPublic
+      ? { public: true, members: false, emails: [] as string[], roles: [] as string[] }
+      : {
+          public: false,
+          members: membersBox.checked,
+          emails: parseList(emailsInput.value),
+          roles: parseList(rolesInput.value),
+        };
+    if (!isPublic && !access.members && access.emails.length === 0 && access.roles.length === 0) {
+      showErr("Add an email pattern, a role, or allow any signed-in user.");
+      return;
+    }
+    saveBtn.disabled = true;
+    try {
+      await api("/api/shares", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bucket: bucket.slug, path: cleanPath ? "/" + cleanPath : "/", access }),
+      });
+      modal.close();
+      onChanged();
+    } catch (err: any) {
+      showErr(err.message);
+      saveBtn.disabled = false;
+    }
+  });
+
+  const removeBtn = el(
+    "button",
+    {
+      class: "btn danger",
+      type: "button",
+      onClick: async () => {
+        if (!existing) return;
+        const ok = await confirmModal("Remove share?", "The link will stop working. Files stay in the bucket.", "Remove share", true);
+        if (!ok) return;
+        try {
+          await api(`/api/shares/${encodeURIComponent(existing.slug)}`, { method: "DELETE" });
+          modal.close();
+          onChanged();
+        } catch (err: any) {
+          showErr(err.message);
+        }
+      },
+    },
+    "Remove share",
+  );
+
+  const card = el(
+    "div",
+    { class: "modal-card" },
+    el(
+      "div",
+      { class: "modal-head" },
+      el("div", {}, el("h3", {}, existing ? "Share settings" : "Share this folder"), el("div", { class: "modal-sub mono" }, `/${bucket.slug}/${cleanPath}`)),
+      el("button", { class: "modal-x", type: "button", "aria-label": "Close", onClick: () => modal.close() }, "×"),
+    ),
+    el(
+      "div",
+      { class: "modal-body" },
+      el("label", { class: "field-label" }, "Web link"),
+      el("div", { class: "share-url-row" }, el("input", { class: "input modal-input mono", readOnly: true, value: url }), copyBtn),
+      el("div", { class: "share-options" },
+        el(
+          "label",
+          { class: "share-option" },
+          modePublic,
+          el("span", {}, el("strong", {}, "Public"), el("small", {}, "Anyone with the link can view this folder and its files.")),
+        ),
+        el(
+          "label",
+          { class: "share-option" },
+          modeRestricted,
+          el("span", {}, el("strong", {}, "Restricted"), el("small", {}, "Only matching signed-in users can view.")),
+        ),
+      ),
+      restrictedPanel,
+      errorBox,
+    ),
+    el(
+      "div",
+      { class: "modal-foot" },
+      existing ? removeBtn : el("span"),
+      el("div", { class: "row" },
+        el("button", { class: "btn", type: "button", onClick: () => modal.close() }, "Cancel"),
+        saveBtn,
+      ),
+    ),
+  );
+  const modal = mountModal(card);
+  return modal;
 }
 
 function topbar(user: User | null): HTMLElement {
@@ -298,7 +551,7 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
       {
         class: "btn",
         onClick: async () => {
-          const name = prompt("New folder name:");
+          const name = await promptModal("New folder", "Folder name", "", "Create folder");
           if (!name) return;
           const dest = data.path === "/" ? `/${name}` : `${data.path}/${name}`;
           try {
@@ -318,47 +571,21 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
     el("button", { class: "btn primary", onClick: () => fileInput.click() }, "Upload"),
     fileInput,
   );
-
-  if (data.share) {
+  if (data.path !== "/") {
     actions.append(
-      el(
-        "button",
-        {
-          class: "btn danger",
-          onClick: async () => {
-            if (!confirm(`Unshare ${data.path}? Files remain on disk.`)) return;
-            await api(`/api/shares/${encodeURIComponent(data.share!.slug)}`, { method: "DELETE" });
-            location.reload();
-          },
-        },
-        "Unshare",
-      ),
-    );
-  } else {
-    actions.append(
-      el(
-        "button",
-        {
-          class: "btn",
-          onClick: async () => {
-            const slug = prompt("Share slug (leave blank for auto):", "") || undefined;
-            const pub = confirm("Make this share public (anyone with the link)? Cancel = signed-in members only.");
-            try {
-              await api("/api/shares", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ bucket: bucket.slug, path: data.path, slug, public: pub }),
-              });
-              location.reload();
-            } catch (err: any) {
-              showError(err.message);
-            }
-          },
-        },
-        "Share directory",
-      ),
+      el("a", { class: "btn", href: viewerUrl(bucket.slug, data.path, true), target: "_blank", rel: "noopener" }, "Web view"),
     );
   }
+  actions.append(
+    el(
+      "button",
+      {
+        class: data.share ? "btn" : "btn",
+        onClick: () => shareModal(bucket, data.path, data.share, user, () => location.reload()),
+      },
+      data.share ? "Share settings" : "Share",
+    ),
+  );
 
   wrap.append(el("div", { class: "toolbar" }, searchInput, actions), searchResults);
 
@@ -381,15 +608,23 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
     const isDir = entry.type === "dir";
     const href = isDir
       ? `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}`
-      : `/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}`;
+      : viewerUrl(bucket.slug, entry.path, false);
     const badge = entry.share
-      ? el("a", { class: "badge pub", href: `/s/${encodeURIComponent(entry.share)}/`, style: "margin-left:8px" }, `/s/${entry.share}/`)
+      ? el("a", { class: "badge pub", href: viewerUrl(bucket.slug, entry.path, true), style: "margin-left:8px", target: "_blank", rel: "noopener" }, "shared")
       : null;
     tbody.append(
       el(
         "tr",
         {},
-        el("td", {}, el("a", { class: "mono", href }, isDir ? `${entry.name}/` : entry.name), badge),
+        el(
+          "td",
+          {},
+          el("a", { class: "mono", href, target: isDir ? undefined : "_blank", rel: isDir ? undefined : "noopener" }, isDir ? `${entry.name}/` : entry.name),
+          badge,
+          isDir
+            ? null
+            : el("a", { class: "muted", href: `/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}`, style: "margin-left:10px;font-size:11.5px", target: "_blank", rel: "noopener" }, "raw"),
+        ),
         el("td", { class: "mono muted" }, isDir ? "dir" : formatSize(entry.size)),
         el(
           "td",
@@ -399,7 +634,8 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
             {
               class: "btn danger",
               onClick: async () => {
-                if (!confirm(`Delete ${entry.path}?`)) return;
+                const ok = await confirmModal("Delete item?", `Delete ${entry.path}? This cannot be undone.`, "Delete", true);
+                if (!ok) return;
                 try {
                   await api(`/api/fs?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(entry.path)}&recursive=1`, { method: "DELETE" });
                   location.reload();
@@ -542,11 +778,13 @@ async function renderActivate(root: HTMLElement, user: User | null) {
 }
 
 function renderShareFrame(root: HTMLElement, user: User | null) {
-  const parts = location.pathname.replace(/^\/+|\/+$/g, "").split("/");
-  const slug = parts[1] || "";
-  const sub = "/" + parts.slice(2).join("/");
-  const next = `/s/${encodeURIComponent(slug)}${sub === "/" ? "/" : sub}${location.search}`;
-  const iframeSrc = `/api/stashes/${encodeURIComponent(slug)}/open?next=${encodeURIComponent(next)}`;
+  const rawParts = location.pathname.replace(/^\/+|\/+$/g, "").split("/");
+  const bucketSeg = decodeURIComponent(rawParts[1] || "");
+  const rest = rawParts.slice(2).join("/");
+  const next = location.pathname + location.search;
+  const iframeSrc = `/api/open?next=${encodeURIComponent(next)}`;
+  const dirPath = location.pathname.endsWith("/") ? location.pathname : location.pathname.replace(/[^/]+$/, "");
+  const filesHref = `${dirPath}?view=files`;
 
   const bar = el(
     "header",
@@ -556,14 +794,14 @@ function renderShareFrame(root: HTMLElement, user: User | null) {
       { class: "row" },
       el("a", { class: "brand", href: "/" }, el("span", { class: "dot" }), "stache"),
       el("span", { class: "muted" }, "/"),
-      el("span", { class: "mono" }, slug),
+      el("span", { class: "mono" }, [bucketSeg, rest].filter(Boolean).join(" / ")),
     ),
     el(
       "div",
       { class: "row" },
-      el("a", { class: "btn", href: `/s/${encodeURIComponent(slug)}/?view=files` }, "Files"),
+      el("a", { class: "btn", href: filesHref }, "Files"),
       el("a", { class: "btn", href: iframeSrc, target: "_blank", rel: "noopener" }, "Direct"),
-      user ? el("span", { class: "muted", style: "font-size:12.5px" }, user.email) : el("a", { class: "btn primary", href: `/auth/login?next=${encodeURIComponent(location.pathname)}` }, "Sign in"),
+      user ? el("span", { class: "muted", style: "font-size:12.5px" }, user.email) : el("a", { class: "btn primary", href: `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}` }, "Sign in"),
     ),
   );
   const iframe = el("iframe", { class: "frame-body", src: iframeSrc });

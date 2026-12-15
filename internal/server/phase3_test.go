@@ -77,8 +77,8 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 		t.Fatalf("share /priv failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Shell session cookie mints content-origin view grant via /api/stashes/priv/open
-	rec = doReq(srv, "GET", "stache.example.com", "/api/stashes/priv/open", nil, map[string]string{
+	// Shell session cookie mints content-origin view grant via /api/open?next=/s/main/priv/
+	rec = doReq(srv, "GET", "stache.example.com", "/api/open?next="+url.QueryEscape("/s/main/priv/"), nil, map[string]string{
 		"Cookie": "stache_session=" + sessID,
 	})
 	if rec.Code != http.StatusFound {
@@ -105,7 +105,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 
 	// Content host serves private share using stache_view cookie
-	rec = doReq(srv, "GET", "staches.example.com", "/s/priv/", nil, map[string]string{
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/priv/", nil, map[string]string{
 		"Cookie": "stache_view=" + viewCookie,
 	})
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Secret") {

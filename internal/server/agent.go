@@ -28,7 +28,8 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 - Each bucket is its own filesystem root, its own git repository, and its own list of bucket admins (email globs and/or roles in '.stache/bucket.json').
 - Bucket admins have full read/write access inside their bucket. A user who administers two buckets can move or copy files between them; all other tools are scoped to one bucket.
 - Every filesystem, SQLite, Lua, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
-- Sharing a directory creates one stache at '/s/<slug>/' exposing its entire subtree. Share slugs are globally unique across buckets; shares cannot be nested.
+- Sharing a directory attaches an access rule to that bucket path. The canonical web view URL is path-based: '/s/<bucket>/<path>/...' (for example '/s/team/content/substack/foo.md'). There is no share slug in URLs; shares cannot be nested.
+- '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket. Use '/api/fs/file?bucket=...&path=...' for raw file bytes.
 - Every shared directory has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, access control, write rules, CSP) and 'state.db'. Bucket admins can list/stat/read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
 - Instance admins (ADMIN_EMAILS) create buckets and manage bucket metadata; bucket content requires being in that bucket's admins.
 - '.git/' is hidden everywhere; each bucket's git history captures its files including '.stache/share.json' and '.stache/bucket.json' (runtime SQLite DBs are gitignored).
@@ -53,7 +54,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
 - Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_lua
 - SQLite files: sqlite_query, sqlite_exec
-- Shares: share_directory (takes bucket), update_share, get_share, list_shares (takes bucket), unshare_directory
+- Shares: share_directory (takes bucket + path + access; returns path-based URL), update_share, get_share, list_shares (takes bucket), unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
 
 ## HTTP API (Bucket scoped)
@@ -69,7 +70,8 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - POST /api/fs/lua   {"bucket": "team", "code": "...", "dry_run": false}
 - POST /api/fs/sqlite/query {"bucket": "team", "path": "...", "sql": "SELECT ...", "params": []}
 - POST /api/fs/sqlite/exec  {"bucket": "team", "path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
-- GET|POST /api/shares (list/create with "bucket"), GET|PATCH|DELETE /api/shares/:slug
+- GET|POST /api/shares (list/create with {"bucket":"team","path":"/dir","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}), GET|PATCH|DELETE /api/shares/:slug
+- GET /s/:bucket/:path  rendered web viewer (markdown/directory/index); ?raw=1 raw markdown; ?view=files force directory listing
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
 - GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}

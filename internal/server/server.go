@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/auth"
@@ -12,6 +13,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/mcp"
 	"github.com/1984vc/1984-stache/internal/state"
+	"github.com/1984vc/1984-stache/internal/store"
 	"github.com/1984vc/1984-stache/internal/ui"
 )
 
@@ -86,6 +88,9 @@ func (s *Server) registerRoutes() {
 	if s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /s/", ui.ServeShellHTML)
 	}
+
+	// Path-based viewer content-open handshake (shell host only)
+	s.shellMux.HandleFunc("GET /api/open", s.handleOpenContent)
 
 	// Agent surfaces (shell host only)
 	s.shellMux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
@@ -218,6 +223,89 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleOpenContent is the shell-origin entry point used by the frame UI for
+// path-based viewer URLs (/s/<bucket>/<path>). It authorizes the viewer,
+// then redirects either directly to public content or through a short-lived
+// view grant on the content origin.
+func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
+	next := r.URL.Query().Get("next")
+	if next == "" || !strings.HasPrefix(next, "/s/") || strings.HasPrefix(next, "//") {
+		http.Error(w, "invalid next", http.StatusBadRequest)
+		return
+	}
+	b, cleanSub, ok := s.parseViewerNext(next)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	sh := b.Store.ShareForPath(cleanSub)
+	id := s.authenticate(r)
+	allowed := false
+	if sh != nil {
+		allowed = s.canReadShare(b, sh, id)
+	} else {
+		allowed = s.isBucketAdmin(b, id)
+	}
+	if !allowed {
+		if id == nil {
+			http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(next), http.StatusFound)
+			return
+		}
+		s.writeAccessDenied(w, id)
+		return
+	}
+	if !s.cfg.SeparateContentHost() || id == nil {
+		http.Redirect(w, r, next, http.StatusFound)
+		return
+	}
+	if s.auth == nil {
+		http.Redirect(w, r, s.cfg.ContentOrigin+next, http.StatusFound)
+		return
+	}
+	grantSlug := "path"
+	if sh != nil {
+		grantSlug = sh.Slug
+	}
+	grant, err := s.auth.Store().SignViewGrant(grantSlug, auth.Principal{
+		Email: id.Email,
+		Name:  id.Name,
+		Sub:   id.Sub,
+		Roles: id.Roles,
+	}, 2*time.Minute)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "grant_failed"})
+		return
+	}
+	target := s.cfg.ContentOrigin + "/_open?grant=" + url.QueryEscape(grant) + "&next=" + url.QueryEscape(next)
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (s *Server) parseViewerNext(raw string) (*buckets.Bucket, string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.HasPrefix(u.Path, "/s/") {
+		return nil, "", false
+	}
+	rest := strings.TrimPrefix(u.Path, "/s/")
+	if rest == "" {
+		return nil, "", false
+	}
+	bucketSeg := rest
+	sub := ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		bucketSeg = rest[:i]
+		sub = rest[i+1:]
+	}
+	b := s.findBucketBySegment(bucketSeg)
+	if b == nil {
+		return nil, "", false
+	}
+	cleanSub, err := store.CleanPath(sub, true)
+	if err != nil {
+		return nil, "", false
+	}
+	return b, cleanSub, true
+}
+
 func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	b, sh := s.resolveShare(slug)
@@ -232,7 +320,7 @@ func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	next := r.URL.Query().Get("next")
 	if next == "" {
-		next = "/s/" + url.PathEscape(slug) + "/"
+		next = publicPathURL(b.Slug, sh.Path)
 	}
 	if id == nil {
 		http.Redirect(w, r, s.cfg.ContentOrigin+next, http.StatusFound)

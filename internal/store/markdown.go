@@ -103,19 +103,70 @@ var markdownPage = template.Must(template.New("md").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
-<style>body{max-width:860px;margin:0 auto;padding:42px 24px;font:16px/1.65 system-ui,-apple-system,sans-serif;color:#1a1a22;background:#fff}pre{background:#f5f5f8;padding:14px;border-radius:8px;overflow:auto}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}img{max-width:100%}table{border-collapse:collapse}th,td{border:1px solid #ddd;padding:6px 10px}</style>
+<style>
+:root{color-scheme:light dark;--bg:#f6f6fa;--panel:#ffffff;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9;--code:#f2f2f7;--quote:#f7f7fb}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff;--code:#181821;--quote:#15151d}}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.top{max-width:860px;margin:0 auto;padding:20px 24px 0;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.crumbs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted)}
+.crumbs a{color:var(--muted);text-decoration:none;padding:2px 6px;border-radius:6px}
+.crumbs a:hover{color:var(--accent);background:var(--quote)}
+.crumbs .sep{opacity:.45}
+.crumbs .here{color:var(--text);padding:2px 6px}
+.actions{display:flex;align-items:center;gap:8px;font-size:13px}
+.actions a{color:var(--text);text-decoration:none;border:1px solid var(--line);background:var(--panel);padding:5px 10px;border-radius:7px}
+.actions a:hover{border-color:var(--accent);color:var(--accent)}
+main{max-width:860px;margin:18px auto 64px;padding:0 24px}
+article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:40px 44px;box-shadow:0 1px 2px rgba(0,0,0,.03),0 12px 32px rgba(20,20,50,.05);font-size:16.5px;line-height:1.72}
+article>:first-child{margin-top:0}
+article>:last-child{margin-bottom:0}
+h1,h2,h3,h4,h5,h6{line-height:1.25;letter-spacing:-.015em;margin:1.7em 0 .55em;font-weight:650}
+h1{font-size:2.05em;margin-top:0;letter-spacing:-.025em}
+h2{font-size:1.45em;padding-bottom:.28em;border-bottom:1px solid var(--line)}
+h3{font-size:1.18em}
+p{margin:0 0 1.05em}
+a{color:var(--accent);text-decoration:none;text-underline-offset:2px}
+a:hover{text-decoration:underline}
+ul,ol{padding-left:1.35em;margin:0 0 1.05em}
+li{margin:.28em 0}
+li>ul,li>ol{margin:.2em 0}
+blockquote{margin:1.2em 0;padding:.65em 1.1em;border-left:3px solid var(--accent);background:var(--quote);border-radius:0 8px 8px 0;color:var(--muted)}
+blockquote p:last-child{margin-bottom:0}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;background:var(--code);padding:.16em .38em;border-radius:5px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow:auto;line-height:1.55}
+pre code{background:transparent;padding:0;font-size:.86em}
+img{max-width:100%;height:auto;border-radius:10px}
+hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+table{width:100%;border-collapse:collapse;margin:1.2em 0;font-size:.94em;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
+th{background:var(--quote);font-weight:600}
+tr:nth-child(even) td{background:color-mix(in srgb,var(--quote) 55%,transparent)}
+input[type=checkbox]{margin-right:.4em}
+@media (max-width:720px){main{padding:0 14px}.top{padding:14px 14px 0}article{padding:24px 20px;border-radius:12px;font-size:16px}h1{font-size:1.7em}}
+</style>
 </head>
 <body>
+{{if .Nav}}<div class="top"><nav class="crumbs">{{.Nav}}</nav><div class="actions">{{.Actions}}</div></div>{{end}}
+<main>
 <article>
 {{.Body}}
 </article>
+</main>
 </body>
 </html>
 `))
 
 func RenderMarkdownHTML(fallbackTitle, source string) (string, error) {
+	return RenderMarkdownHTMLWithNav(fallbackTitle, source, "", "")
+}
+
+// RenderMarkdownHTMLWithNav renders markdown with optional trusted header
+// breadcrumb/action HTML supplied by the viewer.
+func RenderMarkdownHTMLWithNav(fallbackTitle, source, navHTML, actionsHTML string) (string, error) {
 	body := source
 	title := strings.TrimSuffix(fallbackTitle, filepathExt(fallbackTitle))
 	if strings.HasPrefix(source, "---") {
@@ -137,8 +188,10 @@ func RenderMarkdownHTML(fallbackTitle, source string) (string, error) {
 	}
 	var out bytes.Buffer
 	err := markdownPage.Execute(&out, map[string]any{
-		"Title": title,
-		"Body":  template.HTML(htmlBody.String()), //nolint:gosec // goldmark sanitized rendering
+		"Title":   title,
+		"Body":    template.HTML(htmlBody.String()), //nolint:gosec // goldmark sanitized rendering
+		"Nav":     template.HTML(navHTML),           //nolint:gosec // escaped by caller
+		"Actions": template.HTML(actionsHTML),       //nolint:gosec // escaped by caller
 	})
 	return out.String(), err
 }

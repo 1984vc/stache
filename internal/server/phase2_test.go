@@ -100,6 +100,8 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
 		case "member":
 			return &Identity{Email: "member@1984.vc", Name: "Member", Via: "bearer"}
+		case "outsider":
+			return &Identity{Email: "other@example.org", Name: "Outsider", Via: "bearer"}
 		default:
 			return nil
 		}
@@ -124,15 +126,18 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 		t.Fatalf("share: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Redirect /s/q4 -> /s/q4/
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/q4", nil, nil); rec.Code != 302 || rec.Header().Get("Location") != "/s/q4/" {
-		t.Fatalf("expected 302 to /s/q4/, got %d %q", rec.Code, rec.Header().Get("Location"))
+	// Path-based web view URL: /s/<bucket>/<path>. Trailing slash redirects.
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main", nil, nil); rec.Code != 302 || rec.Header().Get("Location") != "/s/main/" {
+		t.Fatalf("expected 302 to /s/main/, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4", nil, nil); rec.Code != 302 || rec.Header().Get("Location") != "/s/main/docs/q4/" {
+		t.Fatalf("expected 302 to /s/main/docs/q4/, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
-	// Public markdown rendered on the fly with CSP frame-ancestors.
-	rec := doReq(srv, "GET", "staches.example.com", "/s/q4/", nil, nil)
+	// Public markdown index rendered on the fly with CSP frame-ancestors.
+	rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/", nil, nil)
 	if rec.Code != 200 {
-		t.Fatalf("serve /s/q4/: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("serve /s/main/docs/q4/: %d %s", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "<title>Q4 Notes</title>") || !strings.Contains(rec.Body.String(), "Hello Q4") {
 		t.Fatalf("unexpected rendered markdown: %s", rec.Body.String())
@@ -140,38 +145,45 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors https://stache.example.com") {
 		t.Fatalf("unexpected CSP: %q", csp)
 	}
+	// Bucket segment matching is case-insensitive (e.g. /s/Main/...).
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/Main/docs/q4/", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Hello Q4") {
+		t.Fatalf("expected case-insensitive bucket view, got %d", rec.Code)
+	}
 
-	// ?raw=1 returns raw markdown.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/q4/index.md?raw=1", nil, nil)
+	// ?raw=1 returns raw markdown (raw file views also remain on /api/fs/file).
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/index.md?raw=1", nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Hello Q4") {
 		t.Fatalf("raw markdown failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Range request on data.txt.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/q4/data.txt", nil, map[string]string{"Range": "bytes=2-5"})
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/data.txt", nil, map[string]string{"Range": "bytes=2-5"})
 	if rec.Code != 206 || rec.Body.String() != "2345" {
 		t.Fatalf("range request failed: %d %q", rec.Code, rec.Body.String())
 	}
 
 	// ?view=files lists files and hides .stache.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/q4/?view=files", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/?view=files", nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "index.md") || strings.Contains(rec.Body.String(), ".stache") {
 		t.Fatalf("listing failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// .stache internal metadata must return 404.
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/q4/.stache/share.json", nil, nil); rec.Code != 404 {
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/.stache/share.json", nil, nil); rec.Code != 404 {
 		t.Fatalf("expected 404 for .stache/share.json, got %d", rec.Code)
 	}
 
-	// Make share private (members only) and verify anonymous -> 401, member -> 200.
-	if rec := doReq(srv, "PATCH", "stache.example.com", "/api/shares/q4", []byte(`{"public":false}`), adminHdr); rec.Code != 200 {
+	// Make share restricted to a domain glob and verify public/member/outsider.
+	if rec := doReq(srv, "PATCH", "stache.example.com", "/api/shares/q4", []byte(`{"access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}`), adminHdr); rec.Code != 200 {
 		t.Fatalf("patch share: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/q4/", nil, nil); rec.Code != 401 {
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/", nil, nil); rec.Code != 401 {
 		t.Fatalf("expected 401 for anonymous on private share, got %d", rec.Code)
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/q4/", nil, map[string]string{"X-Test-User": "member"}); rec.Code != 200 {
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/", nil, map[string]string{"X-Test-User": "outsider"}); rec.Code != 403 {
+		t.Fatalf("expected 403 for outsider on restricted share, got %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/", nil, map[string]string{"X-Test-User": "member"}); rec.Code != 200 {
 		t.Fatalf("expected 200 for member on private share, got %d", rec.Code)
 	}
 

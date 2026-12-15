@@ -87,11 +87,11 @@ func TestSQLiteAPIAndAdminMetadataFS(t *testing.T) {
 		t.Fatalf("expected 400 writing .stache via FS API, got %d %s", rec.Code, rec.Body.String())
 	}
 	// Public content cannot read metadata or sqlite file renders as download content type.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/crm/.stache/share.json", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/crm/.stache/share.json", nil, nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for public .stache, got %d", rec.Code)
 	}
-	rec = doReq(srv, "GET", "staches.example.com", "/s/crm/contacts.sqlite", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/crm/contacts.sqlite", nil, nil)
 	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/vnd.sqlite3" {
 		t.Fatalf("public sqlite file: %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}

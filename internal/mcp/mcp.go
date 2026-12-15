@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -636,10 +637,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if a.Path == nil {
 			return fail(errors.New("path is required"))
 		}
-		if a.Slug != nil && strings.TrimSpace(*a.Slug) != "" {
-			if other, existing := h.buckets.FindShare(strings.TrimSpace(*a.Slug)); existing != nil && other != nil && other.Slug != b.Slug {
-				return fail(fmt.Errorf("share slug %q already exists in bucket %q", *a.Slug, other.Slug))
+		if a.Slug == nil || strings.TrimSpace(*a.Slug) == "" {
+			cleanPath, err := store.CleanPath(*a.Path, true)
+			if err != nil {
+				return fail(err)
 			}
+			slug := h.shareSlugFor(b, cleanPath)
+			a.Slug = &slug
+		} else if other, existing := h.buckets.FindShare(strings.TrimSpace(*a.Slug)); existing != nil && other != nil && other.Slug != b.Slug {
+			return fail(fmt.Errorf("share slug %q already exists in bucket %q", *a.Slug, other.Slug))
 		}
 		sh, created, err := b.Store.ShareDirectory(*a.Path, a.ShareInput, actor.Email)
 		if err != nil {
@@ -649,7 +655,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			_, _ = b.Store.Unshare(sh.Slug)
 			return fail(fmt.Errorf("share slug %q already exists in bucket %q", sh.Slug, other.Slug))
 		}
-		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + "/s/" + sh.Slug + "/", "created": created}, false
+		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + publicViewerURL(b.Slug, sh.Path), "created": created}, false
 
 	case "update_share":
 		var a struct {
@@ -665,7 +671,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"share": updated, "bucket": b.Slug, "path": apiPath(updated.Path), "url": h.cfg.PublicOrigin + "/s/" + updated.Slug + "/"}, false
+		return map[string]any{"share": updated, "bucket": b.Slug, "path": apiPath(updated.Path), "url": h.cfg.PublicOrigin + publicViewerURL(b.Slug, updated.Path)}, false
 
 	case "get_share":
 		var a struct {
@@ -676,7 +682,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + "/s/" + sh.Slug + "/"}, false
+		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + publicViewerURL(b.Slug, sh.Path)}, false
 
 	case "list_shares":
 		var a struct {
@@ -695,7 +701,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 				"path":   apiPath(sh.Path),
 				"title":  sh.Title,
 				"public": sh.Access.Public,
-				"url":    h.cfg.PublicOrigin + "/s/" + sh.Slug + "/",
+				"url":    h.cfg.PublicOrigin + publicViewerURL(b.Slug, sh.Path),
 			})
 		}
 		return map[string]any{"bucket": b.Slug, "shares": out}, false
@@ -829,6 +835,38 @@ func (h *Handler) resolveMoveCopy(actor *Actor, bucket, fromBucket, toBucket str
 		return nil, nil, err
 	}
 	return src, dst, nil
+}
+
+func publicViewerURL(bucketSlug, rel string) string {
+	out := "/s/" + url.PathEscape(bucketSlug) + "/"
+	if rel != "" {
+		parts := strings.Split(rel, "/")
+		for i, p := range parts {
+			parts[i] = url.PathEscape(p)
+		}
+		out += strings.Join(parts, "/") + "/"
+	}
+	return out
+}
+
+func (h *Handler) shareSlugFor(b *buckets.Bucket, cleanPath string) string {
+	base := store.Slugify(b.Slug + "-" + cleanPath)
+	if cleanPath == "" {
+		base = store.Slugify(b.Slug + "-root")
+	}
+	if existing := b.Store.ResolveShare(base); existing != nil && existing.Path == cleanPath {
+		return base
+	}
+	if !h.buckets.SlugInUse(base) {
+		return base
+	}
+	for i := 0; i < 10; i++ {
+		cand := base + "-" + newID()[:4]
+		if !h.buckets.SlugInUse(cand) {
+			return cand
+		}
+	}
+	return base + "-" + newID()
 }
 
 func bucketMap(b *buckets.Bucket) map[string]any {

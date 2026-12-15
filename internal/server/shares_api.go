@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/1984vc/1984-stache/internal/buckets"
@@ -72,10 +73,40 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 		AccessSummary: describeAccess(sh.Access),
 		State:         sh.State,
 		CSP:           sh.CSP,
-		URL:           "/s/" + sh.Slug + "/",
+		URL:           publicPathURL(bucketSlug, sh.Path),
 		CreatedAt:     sh.CreatedAt,
 		UpdatedAt:     sh.UpdatedAt,
 	}
+}
+
+// publicPathURL builds the canonical web view URL for a bucket path.
+// Bucket slugs and paths are used directly; there is no share slug in URLs.
+func publicPathURL(bucketSlug, rel string) string {
+	out := "/s/" + url.PathEscape(bucketSlug) + "/"
+	if rel != "" {
+		out += encodePathSegments(rel) + "/"
+	}
+	return out
+}
+
+func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {
+	base := store.Slugify(b.Slug + "-" + cleanPath)
+	if cleanPath == "" {
+		base = store.Slugify(b.Slug + "-root")
+	}
+	if existing := b.Store.ResolveShare(base); existing != nil && existing.Path == cleanPath {
+		return base
+	}
+	if !s.buckets.SlugInUse(base) {
+		return base
+	}
+	for i := 0; i < 10; i++ {
+		cand := base + "-" + newRandomID(2)
+		if !s.buckets.SlugInUse(cand) {
+			return cand
+		}
+	}
+	return base + "-" + newRandomID(6)
 }
 
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
@@ -109,11 +140,17 @@ func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "path is required"})
 		return
 	}
-	if body.Slug != nil && strings.TrimSpace(*body.Slug) != "" {
-		if otherBucket, existing := s.resolveShare(strings.TrimSpace(*body.Slug)); existing != nil && otherBucket != nil && otherBucket.Slug != b.Slug {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", *body.Slug, otherBucket.Slug)})
+	if body.Slug == nil || strings.TrimSpace(*body.Slug) == "" {
+		cleanPath, err := store.CleanPath(*body.Path, true)
+		if err != nil {
+			writeStoreError(w, err)
 			return
 		}
+		slug := s.slugForShare(b, cleanPath)
+		body.Slug = &slug
+	} else if otherBucket, existing := s.resolveShare(strings.TrimSpace(*body.Slug)); existing != nil && otherBucket != nil && otherBucket.Slug != b.Slug {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", *body.Slug, otherBucket.Slug)})
+		return
 	}
 	sh, created, err := b.Store.ShareDirectory(*body.Path, body.ShareInput, id.Email)
 	if err != nil {

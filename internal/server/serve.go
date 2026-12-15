@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"fmt"
+	stdhtml "html"
 	"html/template"
 	"net/http"
 	"net/url"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/store"
@@ -16,47 +18,126 @@ import (
 
 const locationJS = `(function(){var l=false;try{var s=document.getElementsByTagName("script");for(var i=0;i<s.length;i++){if(/[?&]listing=1(&|$)/.test(s[i].src||"")){l=true;break;}}}catch(e){}function send(){try{parent.postMessage({type:"stache:location",path:location.pathname,listing:l},"*");}catch(e){}}function end(){if(!l)return;try{parent.postMessage({type:"stache:listing-end"},"*");}catch(e){}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",send);}else{send();}window.addEventListener("pageshow",send);window.addEventListener("pagehide",end);window.addEventListener("message",function(e){if(e.data&&e.data.type==="stache:request-location")send();});})();`
 
+type listingRow struct {
+	Name    string
+	Href    string
+	IsDir   bool
+	Meta    string
+	Ext     string
+	ModTime string
+}
+
 var listingTmpl = template.Must(template.New("listing").Parse(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
 <style>
-:root{color-scheme:dark;--bg:#08080b;--panel:#101015;--line:#26262f;--text:#ececf1;--muted:#9a9aa8;--accent:#7c7bf7;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:ui-sans-serif,system-ui,-apple-system,sans-serif}
+:root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--panel2:#fbfbfe;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9;--hover:#f4f4fb}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--panel2:#15151d;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff;--hover:#191923}}
 *{box-sizing:border-box}
-body{margin:0;padding:32px 24px;background:var(--bg);color:var(--text);font-family:var(--sans)}
-main{max-width:860px;margin:0 auto}
-h1{font-size:20px;margin:0 0 6px}
-.path{font-family:var(--mono);font-size:13px;color:var(--muted);margin-bottom:20px}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);font-size:14px}
-th{color:var(--muted);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-tr:last-child td{border-bottom:0}
-a{color:var(--text);text-decoration:none}
-a:hover{color:var(--accent);text-decoration:underline}
-.size{font-family:var(--mono);color:var(--muted);text-align:right;white-space:nowrap}
-.empty{padding:24px;color:var(--muted);text-align:center}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.top{max-width:920px;margin:0 auto;padding:20px 24px 0;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.crumbs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--muted)}
+.crumbs a{color:var(--muted);text-decoration:none;padding:2px 6px;border-radius:6px}
+.crumbs a:hover{color:var(--accent);background:var(--hover)}
+.crumbs .sep{opacity:.45}
+.crumbs .here{color:var(--text);padding:2px 6px}
+.actions{display:flex;align-items:center;gap:8px;font-size:13px}
+.actions a{color:var(--text);text-decoration:none;border:1px solid var(--line);background:var(--panel);padding:5px 10px;border-radius:7px}
+.actions a:hover{border-color:var(--accent);color:var(--accent)}
+main{max-width:920px;margin:18px auto 64px;padding:0 24px}
+.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:4px 4px 16px}
+.hero h1{margin:0;font-size:25px;letter-spacing:-.02em;font-weight:650}
+.hero .sub{color:var(--muted);font-size:13px;margin-top:4px}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;color:var(--muted);background:var(--panel)}
+.badge:before{content:"";width:6px;height:6px;border-radius:99px;background:var(--accent)}
+.list{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,.03),0 12px 28px rgba(20,20,50,.05)}
+.row{display:grid;grid-template-columns:36px minmax(0,1fr) auto auto;align-items:center;gap:12px;padding:11px 16px;border-bottom:1px solid var(--line);text-decoration:none;color:var(--text)}
+.row:last-child{border-bottom:0}
+.row:hover{background:var(--hover)}
+.row .icon{width:22px;height:22px;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.row.is-dir .icon{color:var(--accent)}
+.row .name{font-size:14px;font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .name .slash{color:var(--muted);opacity:.5}
+.row .ext{font:11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:4px 6px;background:var(--panel2)}
+.row .meta{font:12px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);text-align:right;white-space:nowrap}
+.row .meta small{display:block;font-size:11px;opacity:.75;margin-top:2px}
+.up .icon{color:var(--muted)}
+.empty{padding:48px 24px;text-align:center;color:var(--muted)}
+.empty strong{display:block;color:var(--text);font-size:15px;margin-bottom:4px}
+@media(max-width:640px){main{padding:0 14px}.top{padding:14px 14px 0}.row{grid-template-columns:28px minmax(0,1fr) auto;padding:10px 12px}.row .ext{display:none}.row .meta small{display:none}}
 </style>
 </head>
 <body>
+<div class="top">
+  <nav class="crumbs">{{.Nav}}</nav>
+  <div class="actions">{{.Actions}}</div>
+</div>
 <main>
-<h1>{{.Title}}</h1>
-<div class="path">{{.Subpath}}</div>
-<table>
-<thead><tr><th>Name</th><th style="text-align:right">Size</th></tr></thead>
-<tbody>
-{{if .ParentHref}}<tr><td><a href="{{.ParentHref}}">..</a></td><td class="size"></td></tr>{{end}}
-{{range .Entries}}
-<tr><td><a href="{{.Href}}">{{.Name}}{{if .IsDir}}/{{end}}</a></td><td class="size">{{.SizeText}}</td></tr>
-{{else}}
-<tr><td colspan="2" class="empty">Empty directory</td></tr>
-{{end}}
-</tbody>
-</table>
+  <div class="hero">
+    <div>
+      <h1>{{.BucketTitle}}</h1>
+      <div class="sub">{{if .Subpath}}{{.Subpath}}{{else}}/{{end}}</div>
+    </div>
+    {{if .AccessLabel}}<span class="badge">{{.AccessLabel}}</span>{{end}}
+  </div>
+  <div class="list" role="list">
+    {{if .ParentHref}}
+    <a class="row up" href="{{.ParentHref}}" role="listitem">
+      <span class="icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></span>
+      <span class="name">..</span><span></span><span class="meta"></span>
+    </a>
+    {{end}}
+    {{range .Entries}}
+    <a class="row {{if .IsDir}}is-dir{{end}}" href="{{.Href}}" role="listitem">
+      <span class="icon">{{if .IsDir}}<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>{{else}}<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/></svg>{{end}}</span>
+      <span class="name">{{.Name}}{{if .IsDir}}<span class="slash">/</span>{{end}}</span>
+      <span class="ext">{{if .Ext}}{{.Ext}}{{end}}</span>
+      <span class="meta">{{.Meta}}{{if .ModTime}}<small>{{.ModTime}}</small>{{end}}</span>
+    </a>
+    {{else}}
+    <div class="empty"><strong>This folder is empty</strong>No files have been added here yet.</div>
+    {{end}}
+  </div>
 </main>
 <script src="/_assets/location.js?listing=1"></script>
+</body>
+</html>
+`))
+
+var gateTmpl = template.Must(template.New("gate").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex,nofollow">
+<title>{{.Title}}</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff}}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{display:flex;align-items:center;justify-content:center;padding:24px}
+.card{max-width:430px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:30px;text-align:center;box-shadow:0 12px 32px rgba(20,20,50,.07)}
+.lock{width:44px;height:44px;border-radius:12px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}
+h1{font-size:20px;margin:0 0 8px;letter-spacing:-.02em}
+p{color:var(--muted);font-size:14px;line-height:1.6;margin:0 0 20px}
+a.btn{display:inline-flex;align-items:center;justify-content:center;background:var(--accent);color:#fff;text-decoration:none;padding:9px 16px;border-radius:9px;font-size:14px;font-weight:550}
+.path{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="lock"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+  <h1>{{.Title}}</h1>
+  <p>{{.Message}}</p>
+  {{if .LoginHref}}<a class="btn" href="{{.LoginHref}}">Sign in to continue</a>{{end}}
+  <div class="path">{{.Exposed}}</div>
+</div>
 </body>
 </html>
 `))
@@ -68,25 +149,39 @@ func (s *Server) handleLocationJS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(locationJS))
 }
 
+func (s *Server) findBucketBySegment(seg string) *buckets.Bucket {
+	seg = strings.TrimSpace(seg)
+	if seg == "" {
+		return nil
+	}
+	if b := s.buckets.Get(strings.ToLower(seg)); b != nil {
+		return b
+	}
+	for _, b := range s.buckets.List() {
+		if strings.EqualFold(b.Slug, seg) || strings.EqualFold(b.Title, seg) {
+			return b
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 		return
 	}
-
-	// Path format: /s/<slug> or /s/<slug>/<remainder...>
 	rest := strings.TrimPrefix(r.URL.Path, "/s/")
 	if rest == "" {
 		http.NotFound(w, r)
 		return
 	}
-	var slug, sub string
+	var bucketSeg, sub string
 	if i := strings.IndexByte(rest, '/'); i >= 0 {
-		slug = rest[:i]
+		bucketSeg = rest[:i]
 		sub = rest[i+1:]
 	} else {
-		// Redirect /s/<slug> -> /s/<slug>/
+		// /s/<bucket> -> /s/<bucket>/
 		target := "/s/" + rest + "/"
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
@@ -95,119 +190,182 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b, sh := s.resolveShare(slug)
-	if sh == nil {
+	b := s.findBucketBySegment(bucketSeg)
+	if b == nil {
 		http.NotFound(w, r)
 		return
 	}
-
-	id := s.authenticate(r)
-	if !s.canReadShare(b, sh, id) {
-		s.writeAccessDenied(w, id)
-		return
-	}
-
 	cleanSub, err := store.CleanPath(sub, true)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 
+	sh := b.Store.ShareForPath(cleanSub)
+	id := s.authenticate(r)
+	if sh != nil {
+		if !s.canReadShare(b, sh, id) {
+			s.writeWebAccessDenied(w, r, id, b, cleanSub)
+			return
+		}
+	} else if !s.isBucketAdmin(b, id) {
+		s.writeWebAccessDenied(w, r, id, b, cleanSub)
+		return
+	}
+
 	// Explicit folder listing view.
 	if r.URL.Query().Get("view") == "files" {
-		dirRel := joinShareRel(sh.Path, cleanSub)
-		if !b.Store.IsDir(dirRel) {
+		if !b.Store.IsDir(cleanSub) {
 			http.NotFound(w, r)
 			return
 		}
-		s.serveDirectoryListing(w, r, b, sh, cleanSub, dirRel)
-		return
-	}
-
-	// Resolve candidate file within the share subtree.
-	if targetRel, ok := s.resolveShareFile(b, sh, cleanSub); ok {
-		s.serveShareFile(w, r, b, sh, targetRel)
-		return
-	}
-
-	// Directory without an index file -> folder listing.
-	dirRel := joinShareRel(sh.Path, cleanSub)
-	if b.Store.IsDir(dirRel) {
-		if cleanSub != "" && !strings.HasSuffix(r.URL.Path, "/") {
-			http.Redirect(w, r, r.URL.Path+"/", http.StatusFound)
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			s.redirectDirSlash(w, r)
 			return
 		}
-		s.serveDirectoryListing(w, r, b, sh, cleanSub, dirRel)
+		s.serveDirectoryListing(w, r, b, sh, cleanSub)
 		return
 	}
 
-	// SPA fallback for app staches.
-	if sh.Kind == "app" {
-		idx := joinShareRel(sh.Path, "index.html")
-		if b.Store.Exists(idx) && !b.Store.IsDir(idx) {
-			s.serveShareFile(w, r, b, sh, idx)
+	// Directory: redirect to trailing slash, then render index.md/index.html if
+	// present, otherwise show a directory listing.
+	if b.Store.IsDir(cleanSub) {
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			s.redirectDirSlash(w, r)
 			return
 		}
-	}
-
-	// Custom 404.html if present at share root.
-	notFoundRel := joinShareRel(sh.Path, "404.html")
-	if b.Store.Exists(notFoundRel) && !b.Store.IsDir(notFoundRel) {
-		data, err := b.Store.ReadFile(notFoundRel)
-		if err == nil {
-			s.setDocHeaders(w, sh, "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusNotFound)
-			if r.Method != http.MethodHead {
-				_, _ = w.Write(data)
+		for _, idx := range []string{"index.html", "index.md", "index.markdown", "README.md"} {
+			rel := joinRel(cleanSub, idx)
+			if b.Store.Exists(rel) && !b.Store.IsDir(rel) {
+				s.serveViewerFile(w, r, b, sh, rel)
+				return
 			}
+		}
+		s.serveDirectoryListing(w, r, b, sh, cleanSub)
+		return
+	}
+
+	// Exact file.
+	if b.Store.Exists(cleanSub) && !b.Store.IsDir(cleanSub) {
+		s.serveViewerFile(w, r, b, sh, cleanSub)
+		return
+	}
+
+	// Extensionless convenience: /foo -> /foo.md or /foo.html inside a share.
+	if sh != nil && cleanSub != "" {
+		for _, candidate := range []string{cleanSub + ".html", cleanSub + ".md"} {
+			if b.Store.Exists(candidate) && !b.Store.IsDir(candidate) {
+				s.serveViewerFile(w, r, b, sh, candidate)
+				return
+			}
+		}
+	}
+
+	// SPA fallback for app shares.
+	if sh != nil && sh.Kind == "app" {
+		idx := joinRel(sh.Path, "index.html")
+		if b.Store.Exists(idx) && !b.Store.IsDir(idx) {
+			s.serveViewerFile(w, r, b, sh, idx)
 			return
 		}
 	}
 
+	// Custom 404.html inside a share root.
+	if sh != nil {
+		notFoundRel := joinRel(sh.Path, "404.html")
+		if b.Store.Exists(notFoundRel) && !b.Store.IsDir(notFoundRel) {
+			if data, err := b.Store.ReadFile(notFoundRel); err == nil {
+				s.setDocHeaders(w, sh, "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusNotFound)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(data)
+				}
+				return
+			}
+		}
+	}
 	http.NotFound(w, r)
 }
 
-func joinShareRel(sharePath, sub string) string {
-	if sharePath == "" {
-		return sub
+func (s *Server) redirectDirSlash(w http.ResponseWriter, r *http.Request) {
+	target := r.URL.Path + "/"
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
 	}
-	if sub == "" {
-		return sharePath
-	}
-	return sharePath + "/" + sub
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
-func (s *Server) resolveShareFile(b *buckets.Bucket, sh *store.Share, cleanSub string) (string, bool) {
-	var candidates []string
-	if cleanSub == "" {
-		if sh.Entry != "" {
-			if c, err := store.CleanPath(sh.Entry, false); err == nil {
-				candidates = append(candidates, c)
-			}
+func joinRel(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
+}
+
+func escapeHTML(v string) string { return stdhtml.EscapeString(v) }
+
+func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool) string {
+	var parts []string
+	if rel != "" {
+		parts = strings.Split(rel, "/")
+	}
+	var sb strings.Builder
+	rootLabel := b.Title
+	if rootLabel == "" {
+		rootLabel = b.Slug
+	}
+	rootHref := publicPathURL(b.Slug, "")
+	if len(parts) == 0 {
+		sb.WriteString(`<span class="here">` + escapeHTML(rootLabel) + `</span>`)
+		return sb.String()
+	}
+	sb.WriteString(`<a href="` + escapeHTML(rootHref) + `">` + escapeHTML(rootLabel) + `</a>`)
+	acc := ""
+	for i, part := range parts {
+		acc = joinRel(acc, part)
+		sb.WriteString(`<span class="sep">/</span>`)
+		last := i == len(parts)-1
+		if last {
+			sb.WriteString(`<span class="here">` + escapeHTML(part) + `</span>`)
+		} else {
+			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, acc)) + `">` + escapeHTML(part) + `</a>`)
 		}
-		if sh.EntryMode == "" || sh.EntryMode == "auto" {
-			candidates = append(candidates, "index.html", "index.md", "README.md", "readme.md")
+	}
+	return sb.String()
+}
+
+func (s *Server) viewerActions(b *buckets.Bucket, rel string, isFile bool) string {
+	var sb strings.Builder
+	if isFile {
+		parent := parentOf(rel)
+		if parent != "" {
+			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, parent)+"?view=files") + `">Folder</a>`)
+		} else {
+			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, "")+"?view=files") + `">Folder</a>`)
 		}
+		rawHref := "/s/" + url.PathEscape(b.Slug) + "/" + encodePathSegments(rel) + "?raw=1"
+		sb.WriteString(`<a href="` + escapeHTML(rawHref) + `">Raw</a>`)
 	} else {
-		candidates = []string{
-			cleanSub,
-			cleanSub + "/index.html",
-			cleanSub + "/index.md",
-			cleanSub + ".html",
-			cleanSub + ".md",
-		}
+		sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, rel)+"?view=files") + `">Files</a>`)
 	}
-
-	for _, c := range candidates {
-		rel := joinShareRel(sh.Path, c)
-		if b.Store.Exists(rel) && !b.Store.IsDir(rel) {
-			return rel, true
-		}
-	}
-	return "", false
+	return sb.String()
 }
 
-func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
+func parentOf(rel string) string {
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		return rel[:i]
+	}
+	return ""
+}
+
+func serveShareLabel(sh *store.Share) string {
+	if sh == nil {
+		return ""
+	}
+	return describeAccess(sh.Access)
+}
+
+func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
 	// Render markdown on the fly unless ?raw=1 is requested.
 	if store.IsMarkdown(rel) && r.URL.Query().Get("raw") != "1" {
 		data, err := b.Store.ReadFile(rel)
@@ -215,7 +373,12 @@ func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, b *bucke
 			http.NotFound(w, r)
 			return
 		}
-		rendered, err := store.RenderMarkdownHTML(filepath.Base(rel), string(data))
+		rendered, err := store.RenderMarkdownHTMLWithNav(
+			filepath.Base(rel),
+			string(data),
+			s.viewerCrumbs(b, rel, true),
+			s.viewerActions(b, rel, true),
+		)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "markdown_render_failed"})
 			return
@@ -250,53 +413,67 @@ func (s *Server) serveShareFile(w http.ResponseWriter, r *http.Request, b *bucke
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
-func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, cleanSub, dirRel string) {
-	entries, err := b.Store.List(dirRel)
+func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
+	entries, err := b.Store.List(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-
-	type row struct {
-		Name     string
-		Href     string
-		IsDir    bool
-		SizeText string
-	}
-	base := "/s/" + url.PathEscape(sh.Slug) + "/"
-	if cleanSub != "" {
-		base += encodePathSegments(cleanSub) + "/"
-	}
-	rows := make([]row, 0, len(entries))
+	base := publicPathURL(b.Slug, rel)
+	rows := make([]listingRow, 0, len(entries))
 	for _, e := range entries {
 		href := base + url.PathEscape(e.Name)
-		if e.Type == "dir" {
-			href += "/"
+		row := listingRow{
+			Name:    e.Name,
+			Href:    href,
+			IsDir:   e.Type == "dir",
+			ModTime: formatViewerTime(e.ModTime),
 		}
-		rows = append(rows, row{
-			Name:     e.Name,
-			Href:     href,
-			IsDir:    e.Type == "dir",
-			SizeText: formatBytes(e.Size, e.Type == "dir"),
-		})
+		if e.Type == "dir" {
+			row.Href += "/"
+			row.Meta = "Folder"
+		} else {
+			row.Meta = formatSize(e.Size)
+			row.Ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(e.Name)), ".")
+			if len(row.Ext) > 5 {
+				row.Ext = row.Ext[:5]
+			}
+		}
+		rows = append(rows, row)
 	}
 
 	var parentHref string
-	if cleanSub != "" {
-		parent := path.Dir(cleanSub)
-		if parent == "." || parent == "/" {
-			parentHref = "/s/" + url.PathEscape(sh.Slug) + "/?view=files"
-		} else {
-			parentHref = "/s/" + url.PathEscape(sh.Slug) + "/" + encodePathSegments(parent) + "/?view=files"
-		}
+	if rel != "" {
+		parent := parentOf(rel)
+		parentHref = publicPathURL(b.Slug, parent)
 	}
 
+	title := b.Title
+	if title == "" {
+		title = b.Slug
+	}
+	if rel != "" {
+		title = path.Base(rel) + " · " + title
+	}
 	var buf bytes.Buffer
-	_ = listingTmpl.Execute(&buf, map[string]any{
-		"Title":      sh.Title,
-		"Subpath":    "/" + cleanSub,
-		"ParentHref": parentHref,
-		"Entries":    rows,
+	_ = listingTmpl.Execute(&buf, struct {
+		Title       string
+		BucketTitle string
+		Subpath     string
+		Nav         template.HTML
+		Actions     template.HTML
+		ParentHref  string
+		Entries     []listingRow
+		AccessLabel string
+	}{
+		Title:       title,
+		BucketTitle: b.Title,
+		Subpath:     apiPath(rel),
+		Nav:         template.HTML(s.viewerCrumbs(b, rel, false)),  //nolint:gosec // escaped
+		Actions:     template.HTML(s.viewerActions(b, rel, false)), //nolint:gosec // escaped
+		ParentHref:  parentHref,
+		Entries:     rows,
+		AccessLabel: serveShareLabel(sh),
 	})
 
 	s.setDocHeaders(w, sh, "text/html; charset=utf-8")
@@ -304,6 +481,17 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(buf.Bytes())
 	}
+}
+
+func formatViewerTime(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return ""
+	}
+	return t.Local().Format("Jan 2, 2006 15:04")
 }
 
 func (s *Server) setDocHeaders(w http.ResponseWriter, sh *store.Share, contentType string) {
@@ -314,9 +502,52 @@ func (s *Server) setDocHeaders(w http.ResponseWriter, sh *store.Share, contentTy
 	if s.cfg.SeparateContentHost() {
 		ancestor = s.cfg.PublicOrigin
 	}
-	if csp := cspFor(sh.CSP, ancestor); csp != "" {
+	cspCfg := store.CSP{Mode: "artifact"}
+	if sh != nil {
+		cspCfg = sh.CSP
+	}
+	if csp := cspFor(cspCfg, ancestor); csp != "" {
 		w.Header().Set("Content-Security-Policy", csp)
 	}
+}
+
+func (s *Server) writeWebAccessDenied(w http.ResponseWriter, r *http.Request, id *Identity, b *buckets.Bucket, rel string) {
+	status := http.StatusUnauthorized
+	title := "Sign in required"
+	message := "This page is restricted. Sign in with an account that has access to view it."
+	loginHref := ""
+	if id != nil {
+		status = http.StatusForbidden
+		title = "You don't have access"
+		message = "Your account is signed in, but it does not match this page's access rules."
+	} else if s.loginConfigured() {
+		next := r.URL.RequestURI()
+		loginHref = s.cfg.PublicOrigin + "/auth/login?next=" + url.QueryEscape(next)
+	}
+	exposed := "/s/" + b.Slug + "/"
+	if rel != "" {
+		exposed += rel
+	}
+	var buf bytes.Buffer
+	_ = gateTmpl.Execute(&buf, map[string]any{
+		"Title":     title,
+		"Message":   message,
+		"LoginHref": loginHref,
+		"Exposed":   exposed,
+	})
+	s.setDocHeaders(w, nil, "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(buf.Bytes())
+	}
+}
+
+func (s *Server) loginConfigured() bool {
+	if s.auth == nil {
+		return s.cfg.DevMode || s.cfg.AuthBrokerURL != "" || (s.cfg.GoogleClientID != "" && s.cfg.GoogleClientSecret != "")
+	}
+	return s.cfg.DevMode || s.cfg.AuthBrokerURL != "" || (s.cfg.GoogleClientID != "" && s.cfg.GoogleClientSecret != "")
 }
 
 func isDocContentType(ct string) bool {
@@ -333,10 +564,7 @@ func encodePathSegments(rel string) string {
 	return strings.Join(parts, "/")
 }
 
-func formatBytes(size int64, isDir bool) string {
-	if isDir {
-		return ""
-	}
+func formatSize(size int64) string {
 	if size < 1024 {
 		return fmt.Sprintf("%d B", size)
 	}

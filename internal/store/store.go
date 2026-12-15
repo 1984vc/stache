@@ -796,6 +796,21 @@ func (s *Store) ShareAtPath(path string) *Share {
 	return nil
 }
 
+// ShareForPath returns the share binding on rel or its nearest shared
+// ancestor directory, or nil when the path is not shared.
+func (s *Store) ShareForPath(rel string) *Share {
+	cur := rel
+	for {
+		if sh := s.ShareAtPath(cur); sh != nil {
+			return sh
+		}
+		if cur == "" {
+			return nil
+		}
+		cur = parentPath(cur)
+	}
+}
+
 func (s *Store) ResolveShare(pathOrSlug string) *Share {
 	value := strings.TrimSpace(pathOrSlug)
 	if value == "" {

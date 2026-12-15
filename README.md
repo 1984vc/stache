@@ -39,9 +39,17 @@ browser / CLI / agent ──> shell origin / MCP / admin API
   `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`,
   `edit_file`, `glob_files`, `grep_files`. Files are plain files on disk — back
   them up, sync them, or inspect them with normal tools.
-- **Share a directory, get a stache.** Sharing a directory creates one stache at
-  `/s/<slug>/` exposing its entire subtree. There are no nested shares; moving a
-  shared directory keeps its slug and moves its `.stache/` metadata with it.
+- **Share a directory by bucket + path.** Sharing attaches an access rule to a
+  bucket path and exposes its whole subtree at the canonical web URL
+  `/s/<bucket>/<path>/...` — no share slugs to invent. The share dialog lets you
+  choose **Public**, **any signed-in user**, **email globs** such as
+  `*@1984.vc`, or broker roles. There are no nested shares; moving a shared
+  directory carries its `.stache/` metadata with it.
+- **Beautiful web viewer at `/s/<bucket>/<path>`.** Markdown files render on the
+  fly with a clean typographic layout; directories show a tidy file browser, and
+  `index.md` / `index.html` render automatically when present (with a `Files`
+  link to browse the folder). `?raw=1` returns raw Markdown, and
+  `/api/fs/file?bucket=...&path=...` is the raw file API.
 - **Private per-stache metadata.** Every shared directory has a hidden
   `.stache/` directory containing `share.json` (title, entry, access control,
   write grants, CSP) and `state.db`. Admins can list/read `.stache/` through the
@@ -264,9 +272,12 @@ access rules mean nobody can read the share.
 - Share access rules are OR'd: `public`, `members` (any signed-in user), email
   globs (`*@example.com`), and broker roles. Share `state.write` controls
   per-stache JSON state and comments separately.
-- A shared directory's landing page is derived from its files: pinned entry,
-  else `index.html`, else the only document, else folder listing. `?view=files`
-  forces a listing; `?raw=1` returns raw Markdown instead of rendered HTML.
+- Web URLs mirror the filesystem: `/s/<bucket>/<path>` (bucket segment is
+  case-insensitive). A directory renders `index.html` or `index.md` when
+  present, else a styled directory listing; files render Markdown inline and
+  serve other assets directly. `?view=files` forces the directory listing and
+  `?raw=1` returns raw Markdown. Raw file bytes for agents live under
+  `/api/fs/file` and `/mcp`.
 
 ## SQLite, Lua, and agent tools
 
@@ -361,8 +372,9 @@ DELETE /api/fs?bucket=team&path=/x&recursive=1
 POST   /api/fs/sqlite/query, /api/fs/sqlite/exec  ({"bucket":"team",...})
        move/copy across buckets: {"from_bucket":"team","from":"/x","to_bucket":"mdp","to":"/y"}
 
-GET|POST /api/shares?bucket=team / {"bucket":"team",...}
+GET|POST /api/shares?bucket=team / {"bucket":"team","path":"/docs","access":{...}}
 GET|PATCH|DELETE /api/shares/{slug}
+GET  /s/<bucket>/<path>                rendered web viewer (Markdown, index, directory listing; ?raw=1 / ?view=files)
 GET|PUT|PATCH|DELETE /api/stashes/{slug}/state
 GET|POST /api/stashes/{slug}/comments, PATCH /api/stashes/{slug}/comments/{id}
 GET  /api/stashes/{slug}/collab        WebSocket (Yjs sync/awareness)
