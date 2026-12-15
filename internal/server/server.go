@@ -3,8 +3,12 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"time"
 
+	"github.com/1984vc/1984-stache/internal/auth"
 	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/mcp"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -13,17 +17,23 @@ type Server struct {
 	cfg        config.Config
 	store      *store.Store
 	stateCache *state.StoreCache
+	auth       *auth.Handler
 	authFn     Authenticator
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
 }
 
-func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache) *Server {
+func New(cfg config.Config, st *store.Store, stateCache *state.StoreCache, authHandlers ...*auth.Handler) *Server {
+	var ah *auth.Handler
+	if len(authHandlers) > 0 {
+		ah = authHandlers[0]
+	}
 	s := &Server{
 		cfg:        cfg,
 		store:      st,
 		stateCache: stateCache,
+		auth:       ah,
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
 	}
@@ -47,6 +57,42 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
+	s.shellMux.HandleFunc("POST /api/fs/lua", s.handleFSLua)
+
+	// Agent surfaces (shell host only)
+	s.shellMux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	s.shellMux.HandleFunc("GET /AGENTS.md", s.handleLLMsTxt)
+	s.shellMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+	s.shellMux.HandleFunc("GET /cli", s.handleCLIScript)
+	s.contentMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
+
+	// Auth & OAuth 2.1 routes
+	if s.auth != nil {
+		s.auth.RegisterShellRoutes(s.shellMux)
+		s.auth.RegisterContentRoutes(s.contentMux)
+		if !s.cfg.SeparateContentHost() {
+			s.auth.RegisterContentRoutes(s.shellMux)
+		}
+		s.shellMux.HandleFunc("GET /api/stashes/{slug}/open", s.handleMintContentOpen)
+	}
+
+	// MCP Streamable HTTP (shell host only, strictly Bearer-only)
+	mcpHandler := mcp.New(s.cfg, s.store, s.stateCache, func(r *http.Request) *mcp.Actor {
+		if s.auth == nil {
+			return nil
+		}
+		p := s.auth.AuthenticateBearer(r)
+		if p == nil {
+			return nil
+		}
+		id := principalToIdentity(p)
+		return &mcp.Actor{
+			Email:   id.Email,
+			Name:    id.Name,
+			IsAdmin: s.isAdmin(id),
+		}
+	})
+	s.shellMux.Handle("/mcp", mcpHandler)
 
 	// Shares API (shell host only)
 	s.shellMux.HandleFunc("GET /api/shares", s.handleSharesList)
@@ -107,6 +153,40 @@ func (s *Server) Close() {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	sh := s.store.ResolveShare(slug)
+	if sh == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	id := s.authenticate(r)
+	if !s.canReadShare(sh, id) {
+		s.writeAccessDenied(w, id)
+		return
+	}
+	next := r.URL.Query().Get("next")
+	if next == "" {
+		next = "/s/" + url.PathEscape(slug) + "/"
+	}
+	if id == nil {
+		http.Redirect(w, r, s.cfg.ContentOrigin+next, http.StatusFound)
+		return
+	}
+	grant, err := s.auth.Store().SignViewGrant(slug, auth.Principal{
+		Email: id.Email,
+		Name:  id.Name,
+		Sub:   id.Sub,
+		Roles: id.Roles,
+	}, 2*time.Minute)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "grant_failed"})
+		return
+	}
+	target := s.cfg.ContentOrigin + "/_open?grant=" + url.QueryEscape(grant) + "&next=" + url.QueryEscape(next)
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

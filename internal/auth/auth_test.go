@@ -1,0 +1,164 @@
+package auth
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestSessionsTokensDeviceAndOAuth21(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	p := Principal{Email: "alice@1984.vc", Name: "Alice", Sub: "sub-1", Roles: []string{"eng"}}
+
+	// Sessions
+	sid, err := st.CreateSession(ctx, p, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	got, err := st.GetSession(ctx, sid)
+	if err != nil || got.Email != "alice@1984.vc" || got.Via != "cookie" {
+		t.Fatalf("GetSession: %+v %v", got, err)
+	}
+	_ = st.DeleteSession(ctx, sid)
+	if _, err := st.GetSession(ctx, sid); err == nil {
+		t.Fatalf("expected error after DeleteSession")
+	}
+
+	// Personal tokens
+	rawTok, rec, err := st.CreateToken(ctx, "cli", p, "full", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	verified, err := st.VerifyBearerToken(ctx, rawTok)
+	if err != nil || verified.Email != "alice@1984.vc" || verified.Via != "bearer" {
+		t.Fatalf("VerifyBearerToken: %+v %v", verified, err)
+	}
+	if err := st.RevokeToken(ctx, rec.ID, p.Email); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if _, err := st.VerifyBearerToken(ctx, rawTok); err == nil {
+		t.Fatalf("revoked token should not verify")
+	}
+
+	// Device flow
+	dev, err := st.StartDeviceFlow(ctx, "laptop")
+	if err != nil {
+		t.Fatalf("StartDeviceFlow: %v", err)
+	}
+	if _, pending, err := st.PollDeviceFlow(ctx, dev.DeviceCode); err != nil || !pending {
+		t.Fatalf("expected pending before approval: pending=%v err=%v", pending, err)
+	}
+	if err := st.ApproveDeviceFlow(ctx, dev.UserCode, p); err != nil {
+		t.Fatalf("ApproveDeviceFlow: %v", err)
+	}
+	devTok, pending, err := st.PollDeviceFlow(ctx, dev.DeviceCode)
+	if err != nil || pending || devTok == "" {
+		t.Fatalf("PollDeviceFlow after approval: tok=%q pending=%v err=%v", devTok, pending, err)
+	}
+	if _, err := st.VerifyBearerToken(ctx, devTok); err != nil {
+		t.Fatalf("device token should verify: %v", err)
+	}
+
+	// OAuth 2.1 + PKCE + refresh rotation + reuse revocation
+	cli, err := st.RegisterOAuthClient(ctx, "Claude", []string{"http://localhost:9999/cb"})
+	if err != nil {
+		t.Fatalf("RegisterOAuthClient: %v", err)
+	}
+	verifier := "test-pkce-verifier-string-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	code, err := st.CreateOAuthCode(ctx, cli.ClientID, "http://localhost:9999/cb", challenge, "mcp", "https://stache.example.com/mcp", p)
+	if err != nil {
+		t.Fatalf("CreateOAuthCode: %v", err)
+	}
+	pair1, err := st.ExchangeOAuthCode(ctx, code, cli.ClientID, "http://localhost:9999/cb", verifier)
+	if err != nil || pair1.AccessToken == "" || pair1.RefreshToken == "" {
+		t.Fatalf("ExchangeOAuthCode: %+v %v", pair1, err)
+	}
+	if _, err := st.VerifyBearerToken(ctx, pair1.AccessToken); err != nil {
+		t.Fatalf("OAuth access token should verify: %v", err)
+	}
+	pair2, err := st.RotateOAuthRefreshToken(ctx, pair1.RefreshToken, cli.ClientID)
+	if err != nil || pair2.RefreshToken == pair1.RefreshToken {
+		t.Fatalf("RotateOAuthRefreshToken: %+v %v", pair2, err)
+	}
+	// Reusing old refresh token must fail and revoke family!
+	if _, err := st.RotateOAuthRefreshToken(ctx, pair1.RefreshToken, cli.ClientID); err == nil {
+		t.Fatalf("expected error on reused refresh token")
+	}
+	if _, err := st.VerifyBearerToken(ctx, pair2.AccessToken); err == nil {
+		t.Fatalf("expected family revocation to invalidate pair2 access token")
+	}
+}
+
+func TestGoogleOIDCWithFakeJWKS(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	kid := "test-key-1"
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kid": kid,
+				"kty": "RSA",
+				"n":   base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes()),
+			}},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	signJWT := func(claims IDTokenClaims) string {
+		h, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": kid})
+		c, _ := json.Marshal(claims)
+		body := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(c)
+		digest := sha256.Sum256([]byte(body))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatalf("rsa.SignPKCS1v15: %v", err)
+		}
+		return body + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	v := NewOIDCVerifier()
+	v.JWKSURL = jwksSrv.URL
+	tok := signJWT(IDTokenClaims{
+		Sub:           "google-123",
+		Aud:           "client-id",
+		Email:         "alice@1984.vc",
+		EmailVerified: true,
+		Name:          "Alice",
+		HD:            "1984.vc",
+		Exp:           time.Now().Add(time.Hour).Unix(),
+	})
+
+	claims, err := v.VerifyIDToken(context.Background(), tok, "client-id", "1984.vc")
+	if err != nil {
+		t.Fatalf("VerifyIDToken: %v", err)
+	}
+	if claims.Email != "alice@1984.vc" || claims.Sub != "google-123" {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+	if _, err := v.VerifyIDToken(context.Background(), tok, "wrong-aud", "1984.vc"); err == nil {
+		t.Fatalf("expected error for wrong aud")
+	}
+}

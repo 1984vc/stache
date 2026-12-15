@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/1984vc/1984-stache/internal/auth"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/server"
 	"github.com/1984vc/1984-stache/internal/state"
@@ -24,9 +27,14 @@ func main() {
 	}
 
 	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "token" {
+		runTokenCmd(cfg, args[1:])
+		return
+	}
 	if len(args) > 0 && args[0] == "serve" {
 		args = args[1:]
 	}
+
 	fs := flag.NewFlagSet("stache", flag.ExitOnError)
 	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "HTTP listen address (default loopback)")
 	fs.StringVar(&cfg.DataDir, "data", cfg.DataDir, "root data directory")
@@ -43,8 +51,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
+	authStore, err := auth.Open(filepath.Join(st.Root(), ".stache", "app.db"), cfg.SessionSecret)
+	if err != nil {
+		log.Fatalf("auth db: %v", err)
+	}
+	defer authStore.Close()
+
 	stateCache := state.NewCache()
-	srv := server.New(cfg, st, stateCache)
+	srv := server.New(cfg, st, stateCache, auth.NewHandler(cfg, authStore))
 	defer srv.Close()
 
 	httpServer := &http.Server{
@@ -71,4 +85,36 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown error: %v", err)
 	}
+}
+
+func runTokenCmd(cfg config.Config, args []string) {
+	if len(args) == 0 || args[0] != "create" {
+		log.Fatalf("usage: stache token create --email <email> [--name <name>] [--data <dir>]")
+	}
+	fs := flag.NewFlagSet("token create", flag.ExitOnError)
+	email := fs.String("email", "", "token owner email")
+	name := fs.String("name", "bootstrap", "token label")
+	dataDir := fs.String("data", cfg.DataDir, "root data directory")
+	_ = fs.Parse(args[1:])
+	if *email == "" {
+		log.Fatalf("--email is required")
+	}
+	abs, err := filepath.Abs(*dataDir)
+	if err != nil {
+		log.Fatalf("data dir: %v", err)
+	}
+	authStore, err := auth.Open(filepath.Join(abs, ".stache", "app.db"), cfg.SessionSecret)
+	if err != nil {
+		log.Fatalf("auth db: %v", err)
+	}
+	defer authStore.Close()
+	raw, _, err := authStore.CreateToken(context.Background(), *name, auth.Principal{
+		Email: *email,
+		Name:  *email,
+		Sub:   "cli:" + *email,
+	}, "full", 0)
+	if err != nil {
+		log.Fatalf("create token: %v", err)
+	}
+	fmt.Println(raw)
 }

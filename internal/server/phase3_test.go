@@ -1,0 +1,119 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/state"
+	"github.com/1984vc/1984-stache/internal/store"
+)
+
+func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{
+		Listen:        "127.0.0.1:8080",
+		DataDir:       dir,
+		PublicOrigin:  "https://stache.example.com",
+		ContentOrigin: "https://staches.example.com",
+		AdminEmails:   []string{"admin@1984.vc"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	authStore, err := auth.Open(filepath.Join(dir, ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("auth.Open: %v", err)
+	}
+	defer authStore.Close()
+
+	srv := New(cfg, st, state.NewCache(), auth.NewHandler(cfg, authStore))
+	defer srv.Close()
+
+	adminPrincipal := auth.Principal{Email: "admin@1984.vc", Name: "Admin", Sub: "sub-1"}
+	sessID, err := authStore.CreateSession(context.Background(), adminPrincipal, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	bearerTok, _, err := authStore.CreateToken(context.Background(), "mcp", adminPrincipal, "full", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	// /mcp rejects shell session cookie (Bearer-only!)
+	rec := doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), map[string]string{
+		"Cookie": "stache_session=" + sessID,
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected /mcp to reject cookie with 401, got %d", rec.Code)
+	}
+
+	// /mcp accepts Bearer token and can call run_lua + share_directory
+	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"code":"assert(fs.write('/priv/index.md', '# Secret'))"}}}`), map[string]string{
+		"Authorization": "Bearer " + bearerTok,
+	})
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+		t.Fatalf("MCP run_lua failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Share /priv privately (members/admin only)
+	rec = doReq(srv, "POST", "stache.example.com", "/api/shares", []byte(`{"path":"/priv","slug":"priv","public":false}`), map[string]string{
+		"Authorization": "Bearer " + bearerTok,
+	})
+	if rec.Code != 201 {
+		t.Fatalf("share /priv failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Shell session cookie mints content-origin view grant via /api/stashes/priv/open
+	rec = doReq(srv, "GET", "stache.example.com", "/api/stashes/priv/open", nil, map[string]string{
+		"Cookie": "stache_session=" + sessID,
+	})
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from /open, got %d %s", rec.Code, rec.Body.String())
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || loc.Host != "staches.example.com" || loc.Path != "/_open" {
+		t.Fatalf("unexpected /open redirect: %q", rec.Header().Get("Location"))
+	}
+
+	// Content host /_open verifies grant and sets stache_view cookie
+	rec = doReq(srv, "GET", "staches.example.com", loc.RequestURI(), nil, nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302 from content /_open, got %d %s", rec.Code, rec.Body.String())
+	}
+	var viewCookie string
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "stache_view" {
+			viewCookie = c.Value
+		}
+	}
+	if viewCookie == "" {
+		t.Fatalf("expected stache_view cookie from /_open")
+	}
+
+	// Content host serves private share using stache_view cookie
+	rec = doReq(srv, "GET", "staches.example.com", "/s/priv/", nil, map[string]string{
+		"Cookie": "stache_view=" + viewCookie,
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Secret") {
+		t.Fatalf("expected private share content via stache_view cookie, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// /llms.txt and /cli work on shell host and 404 on content host
+	if rec := doReq(srv, "GET", "stache.example.com", "/llms.txt", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "run_lua") {
+		t.Fatalf("/llms.txt failed: %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/llms.txt", nil, nil); rec.Code != 404 {
+		t.Fatalf("expected 404 on content host for /llms.txt, got %d", rec.Code)
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"path"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/auth"
+	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
@@ -26,7 +28,26 @@ func (s *Server) authenticate(r *http.Request) *Identity {
 	if s.authFn != nil {
 		return s.authFn(r)
 	}
-	return nil
+	if s.auth == nil {
+		return nil
+	}
+	if s.cfg.SeparateContentHost() && config.MatchHost(r.Host, s.cfg.ContentHost(), s.cfg.ContentScheme()) {
+		return principalToIdentity(s.auth.AuthenticateContent(r))
+	}
+	return principalToIdentity(s.auth.AuthenticateShell(r))
+}
+
+func principalToIdentity(p *auth.Principal) *Identity {
+	if p == nil {
+		return nil
+	}
+	return &Identity{
+		Email: p.Email,
+		Name:  p.Name,
+		Sub:   p.Sub,
+		Roles: p.Roles,
+		Via:   p.Via,
+	}
 }
 
 func (s *Server) isAdmin(id *Identity) bool {
