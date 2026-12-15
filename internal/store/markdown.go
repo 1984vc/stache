@@ -156,6 +156,7 @@ input[type=checkbox]{margin-right:.4em}
 {{.Body}}
 </article>
 </main>
+<script src="/_assets/location.js"></script>
 </body>
 </html>
 `))

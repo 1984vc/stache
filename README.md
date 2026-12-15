@@ -45,6 +45,7 @@ browser / CLI / agent ──> shell origin / MCP / admin API
   choose **Public**, **any signed-in user**, **email globs** such as
   `*@1984.vc`, or broker roles. There are no nested shares; moving a shared
   directory carries its `.stache/` metadata with it.
+- **The admin browser uses the same default views.** Opening a bucket/path in the UI renders the same Markdown/directory/index view as `/s/<bucket>/<path>` (with admin actions for upload, new folder, share, and a **Manage files** table for deletes/raw links).
 - **Beautiful web viewer at `/s/<bucket>/<path>`.** Markdown files render on the
   fly with a clean typographic layout; directories show a tidy file browser, and
   `index.md` / `index.html` render automatically when present (with a `Files`

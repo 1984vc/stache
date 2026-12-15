@@ -364,6 +364,56 @@ function topbar(user: User | null): HTMLElement {
   );
 }
 
+function normalizeFsPath(p: string): string {
+  const clean = p.replace(/^\/+|\/+$/g, "");
+  return clean ? "/" + clean : "/";
+}
+
+function parentFsPath(p: string): string {
+  const parts = normalizeFsPath(p).split("/").filter(Boolean);
+  if (parts.length <= 1) return "/";
+  return "/" + parts.slice(0, -1).join("/");
+}
+
+function joinFsPath(dir: string, name: string): string {
+  const base = dir === "/" ? "" : dir.replace(/\/+$/, "");
+  return `${base}/${name}`;
+}
+
+function parseViewerPathname(pathname: string): { bucket: string; rel: string; isDir: boolean } | null {
+  const raw = pathname.replace(/^\/+/, "");
+  const parts = raw.split("/");
+  if (parts[0] !== "s" || !parts[1]) return null;
+  let bucket = "";
+  try {
+    bucket = decodeURIComponent(parts[1]);
+  } catch {
+    return null;
+  }
+  const rest = parts.slice(2).filter((x, i, arr) => !(i === arr.length - 1 && x === ""));
+  let relParts: string[];
+  try {
+    relParts = rest.map(decodeURIComponent);
+  } catch {
+    return null;
+  }
+  return {
+    bucket,
+    rel: relParts.length ? "/" + relParts.join("/") : "/",
+    isDir: pathname.endsWith("/"),
+  };
+}
+
+async function fetchShareForPath(bucketSlug: string, rel: string): Promise<Share | null> {
+  try {
+    const res = await api<{ shares: Share[] }>(`/api/shares?bucket=${encodeURIComponent(bucketSlug)}`);
+    const want = normalizeFsPath(rel);
+    return (res.shares || []).find((s) => normalizeFsPath(s.path) === want) || null;
+  } catch {
+    return null;
+  }
+}
+
 async function renderFilesystem(root: HTMLElement, user: User | null) {
   const params = new URLSearchParams(location.search);
   const bucketSlug = params.get("bucket") || "";
@@ -450,15 +500,185 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
 
   const bucket = buckets.find((b) => b.slug === bucketSlug)!;
 
-  let data: { bucket: string; path: string; parent: string | null; share: Share | null; entries: Entry[] };
+  const manage = params.get("manage") === "1";
+  let currentViewPath = normalizeFsPath(currentPath);
+  let currentIsDir = true;
+  let browseDir = currentViewPath;
+  let data: { bucket: string; path: string; parent: string | null; share: Share | null; entries: Entry[] } | null = null;
+  let listError: any = null;
   try {
-    data = await api(`/api/fs/list?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(currentPath)}`);
-  } catch (err: any) {
-    showError(err.message);
+    data = await api(`/api/fs/list?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(currentViewPath)}`);
+  } catch (err) {
+    listError = err;
+  }
+  if (!data) {
+    try {
+      const st = await api<{ type: string }>(`/api/fs/stat?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(currentViewPath)}`);
+      if (st.type === "file") {
+        currentIsDir = false;
+        browseDir = parentFsPath(currentViewPath);
+        let parentData: any = null;
+        try {
+          parentData = await api(`/api/fs/list?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(browseDir)}`);
+        } catch {}
+        data = { bucket: bucket.slug, path: currentViewPath, parent: browseDir, share: parentData?.share ?? null, entries: [] };
+      } else {
+        throw listError || new Error("Path not found");
+      }
+    } catch (err: any) {
+      showError(err?.message || listError?.message || "Path not found");
+      return;
+    }
+  }
+
+  if (!manage) {
+    const crumbs = el("div", { class: "crumbs" });
+    let webLink: HTMLAnchorElement;
+    let manageLink: HTMLAnchorElement;
+    const refreshCrumbs = () => {
+      crumbs.replaceChildren(el("a", { href: `/?bucket=${encodeURIComponent(bucket.slug)}` }, bucket.title || bucket.slug));
+      const parts = currentViewPath === "/" ? [] : currentViewPath.replace(/^\/+|\/+$/g, "").split("/");
+      let acc = "";
+      for (const part of parts) {
+        acc += "/" + part;
+        const href = `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(acc)}`;
+        crumbs.append(el("span", { class: "muted" }, "/"), el("a", { href }, part));
+      }
+    };
+    refreshCrumbs();
+    if (data && data.share && currentIsDir) {
+      crumbs.append(
+        el(
+          "a",
+          { class: `badge ${data.share.access.public ? "pub" : "priv"}`, href: data.share.url, style: "margin-left:8px" },
+          `shared: ${data.share.url}`,
+        ),
+      );
+    }
+    wrap.append(
+      el("div", { class: "row", style: "margin-bottom:12px" }, crumbs, el("a", { class: "btn", href: "/" }, "All buckets")),
+    );
+
+    const searchInput = el("input", { class: "input", placeholder: "Search in this folder...", style: "min-width:220px" });
+    const searchResults = el("div", { style: "margin-bottom:16px" });
+    searchInput.addEventListener("keydown", async (e) => {
+      if (e.key !== "Enter") return;
+      const q = searchInput.value.trim();
+      if (!q) {
+        searchResults.replaceChildren();
+        return;
+      }
+      try {
+        const res = await api<{ matches: { path: string; line: number; text: string }[] }>(
+          `/api/search?bucket=${encodeURIComponent(bucket.slug)}&q=${encodeURIComponent(q)}&path=${encodeURIComponent(browseDir)}`,
+        );
+        if (res.matches.length === 0) {
+          searchResults.replaceChildren(el("div", { class: "card" }, el("div", { class: "empty" }, `No matches for "${q}"`)));
+          return;
+        }
+        const tbody = el("tbody");
+        for (const m of res.matches) {
+          tbody.append(
+            el("tr", {}, el("td", { class: "mono" }, `${m.path}:${m.line}`), el("td", { class: "mono muted" }, m.text)),
+          );
+        }
+        searchResults.replaceChildren(el("div", { class: "card" }, el("table", {}, tbody)));
+      } catch (err: any) {
+        showError(err.message);
+      }
+    });
+
+    const fileInput = el("input", { type: "file", multiple: true, style: "display:none" });
+    fileInput.addEventListener("change", async () => {
+      const files = Array.from(fileInput.files || []);
+      for (const f of files) {
+        const dest = joinFsPath(browseDir, f.name);
+        try {
+          await api(`/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(dest)}`, {
+            method: "PUT",
+            headers: { "Content-Type": f.type || "application/octet-stream" },
+            body: await f.arrayBuffer(),
+          });
+        } catch (err: any) {
+          showError(`Upload ${f.name}: ${err.message}`);
+          return;
+        }
+      }
+      location.reload();
+    });
+
+    const actions = el(
+      "div",
+      { class: "row" },
+      el(
+        "button",
+        {
+          class: "btn",
+          onClick: async () => {
+            const name = await promptModal("New folder", "Folder name", "", "Create folder");
+            if (!name) return;
+            try {
+              await api("/api/fs/dir", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ bucket: bucket.slug, path: joinFsPath(browseDir, name) }),
+              });
+              location.reload();
+            } catch (err: any) {
+              showError(err.message);
+            }
+          },
+        },
+        "+ Folder",
+      ),
+      el("button", { class: "btn primary", onClick: () => fileInput.click() }, "Upload"),
+      fileInput,
+      el(
+        "button",
+        {
+          class: "btn",
+          onClick: async () => {
+            const existing = await fetchShareForPath(bucket.slug, browseDir);
+            shareModal(bucket, browseDir, existing, user, () => location.reload());
+          },
+        },
+        "Share",
+      ),
+    );
+    const viewerHref = viewerUrl(bucket.slug, currentViewPath === "/" ? "" : currentViewPath, currentIsDir);
+    webLink = el("a", { class: "btn", href: viewerHref, target: "_blank", rel: "noopener" }, "Web view");
+    manageLink = el("a", { class: "btn", href: `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(browseDir)}&manage=1` }, "Manage files");
+    actions.append(webLink, manageLink);
+
+    wrap.append(el("div", { class: "toolbar" }, searchInput, actions), searchResults);
+
+    const iframeSrc = `/api/open?next=${encodeURIComponent(viewerHref)}`;
+    const frame = el("iframe", { class: "admin-viewer-frame", src: iframeSrc, title: "Filesystem view" });
+    wrap.append(el("div", { class: "admin-viewer" }, frame));
+
+    window.addEventListener("message", (ev: MessageEvent) => {
+      const payload = ev.data;
+      if (!payload || payload.type !== "stache:location" || typeof payload.path !== "string") return;
+      const parsed = parseViewerPathname(payload.path);
+      if (!parsed || parsed.bucket.toLowerCase() !== bucket.slug.toLowerCase()) return;
+      currentViewPath = parsed.rel;
+      currentIsDir = parsed.isDir;
+      browseDir = parsed.isDir ? parsed.rel : parentFsPath(parsed.rel);
+      refreshCrumbs();
+      const nextViewerHref = viewerUrl(bucket.slug, currentViewPath === "/" ? "" : currentViewPath, currentIsDir);
+      webLink.setAttribute("href", nextViewerHref);
+      manageLink.setAttribute("href", `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(browseDir)}&manage=1`);
+      history.replaceState(null, "", `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(currentViewPath)}`);
+    });
     return;
   }
 
-  // Breadcrumbs scoped to this bucket.
+  if (!currentIsDir) {
+    location.replace(`/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(browseDir)}&manage=1`);
+    return;
+  }
+
+  // Breadcrumbs scoped to this bucket (manage files view).
   const crumbs = el("div", { class: "crumbs" }, el("a", { href: `/?bucket=${encodeURIComponent(bucket.slug)}` }, bucket.title || bucket.slug));
   const parts = data.path === "/" ? [] : data.path.replace(/^\/+|\/+$/g, "").split("/");
   let acc = "";
@@ -570,6 +790,9 @@ async function renderFilesystem(root: HTMLElement, user: User | null) {
     ),
     el("button", { class: "btn primary", onClick: () => fileInput.click() }, "Upload"),
     fileInput,
+  );
+  actions.append(
+    el("a", { class: "btn", href: `/?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(data.path)}` }, "Default view"),
   );
   if (data.path !== "/") {
     actions.append(
