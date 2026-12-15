@@ -32,6 +32,8 @@ const hashOf = async (name) =>
   createHash("sha256").update(await readFile(path.join(outDir, name))).digest("hex").slice(0, 10);
 const cssHash = await hashOf("app.css");
 const jsHash = await hashOf("app.js");
+const edCssHash = await hashOf("editor.css");
+const edJsHash = await hashOf("editor.js");
 
 const indexHTML = `<!doctype html>
 <html lang="en">
@@ -41,6 +43,7 @@ const indexHTML = `<!doctype html>
 <meta name="robots" content="noindex,nofollow">
 <title>stache</title>
 <link rel="stylesheet" href="/assets/app.css?v=${cssHash}">
+<script>window.__STACHE_EDITOR__={js:"/assets/editor.js?v=${edJsHash}",css:"/assets/editor.css?v=${edCssHash}"};</script>
 </head>
 <body>
 <div id="app"></div>

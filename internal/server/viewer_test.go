@@ -79,3 +79,44 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 		t.Fatalf("index.md should render: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCleanWorkspaceURLsAndFrameChrome(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/notes/post.md", []byte("# Post\n"), admin); rec.Code != 200 {
+		t.Fatalf("put markdown: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Clean workspace URLs serve the shell HTML for known buckets.
+	for _, p := range []string{"/main", "/main/notes", "/main/notes/post.md", "/Main/notes/post.md"} {
+		rec := doReq(srv, "GET", "stache.example.com", p, nil, nil)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<div id="app">`) || !strings.Contains(rec.Body.String(), "__STACHE_EDITOR__") {
+			t.Fatalf("expected shell HTML for %s, got %d", p, rec.Code)
+		}
+	}
+
+	// Unknown top-level path returns 404.
+	if rec := doReq(srv, "GET", "stache.example.com", "/nonexistent-bucket/foo", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown bucket path, got %d", rec.Code)
+	}
+	// Unknown /api/* path returns JSON 404.
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/does-not-exist", nil, nil); rec.Code != http.StatusNotFound || !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 404 for unknown /api path, got %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// Embedded frame chrome suppression is present in both markdown and directory templates.
+	rec := doReq(srv, "GET", "staches.example.com", "/s/main/notes/post.md", nil, admin)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), ".in-frame .top{display:none}") {
+		t.Fatalf("markdown missing in-frame rule: %d", rec.Code)
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/", nil, admin)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), ".in-frame .top{display:none}") {
+		t.Fatalf("listing missing in-frame rule: %d", rec.Code)
+	}
+}

@@ -55,11 +55,11 @@ const TOOLBAR: { label: string; title: string; run: (editor: Editor) => void; ac
   { label: "—", title: "Divider", run: (e) => e.chain().focus().setHorizontalRule().run() },
 ];
 
-function buildExtensions() {
+function buildExtensions(withHistory = false) {
   return [
     StarterKit.configure({
       // The collaboration extension owns history; StarterKit's would fork it.
-      undoRedo: false,
+      ...(withHistory ? {} : { undoRedo: false }),
       link: {
         openOnClick: false,
         autolink: true,
@@ -117,7 +117,7 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
   let lastMarkdown = "";
 
   const provider = new StacheCollabProvider({
-    url: `/api/staches/${encodeURIComponent(stash)}/collab?path=${encodeURIComponent(path)}`,
+    url: `/api/stashes/${encodeURIComponent(stash)}/collab?path=${encodeURIComponent(path)}`,
     doc,
     awareness,
     onStatus: (status, detail) => options.onStatus?.(status, detail),
@@ -270,6 +270,178 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
     },
     markdown() {
       return editor ? manager.serialize(editor.getJSON()) : "";
+    },
+  };
+}
+
+export interface StartLocalEditorOptions {
+  mount: HTMLElement;
+  toolbar: HTMLElement;
+  initialMarkdown: string;
+  onSave: (markdown: string) => Promise<void>;
+  onStatus?: (status: ProviderStatus, detail?: string) => void;
+}
+
+export async function startLocalMarkdownEditor(options: StartLocalEditorOptions): Promise<StacheEditorHandle> {
+  const { mount, toolbar, initialMarkdown, onSave } = options;
+  const extensions = buildExtensions(true);
+  const manager = new MarkdownManager({ extensions });
+
+  let lastSaved = initialMarkdown;
+  let pending: string | null = null;
+  let timer: number | null = null;
+  let saving = false;
+
+  const doSave = async (md: string) => {
+    if (md === lastSaved) {
+      options.onStatus?.("saved");
+      return;
+    }
+    saving = true;
+    options.onStatus?.("dirty", "Saving...");
+    try {
+      await onSave(md);
+      lastSaved = md;
+      options.onStatus?.("saved");
+    } catch (err: any) {
+      options.onStatus?.("error", err?.message || "Save failed");
+      throw err;
+    } finally {
+      saving = false;
+    }
+  };
+
+  const scheduleSave = (md: string) => {
+    pending = md;
+    options.onStatus?.("dirty");
+    if (timer !== null) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timer = null;
+      const toSave = pending;
+      pending = null;
+      if (toSave !== null && !saving) {
+        void doSave(toSave).catch(() => {});
+      }
+    }, 1200);
+  };
+
+  const editor = new Editor({
+    element: mount,
+    extensions,
+    content: manager.parse(initialMarkdown),
+    autofocus: "end",
+    editorProps: {
+      attributes: { class: "stache-editor", spellcheck: "true" },
+    },
+    onUpdate: ({ editor: instance }) => {
+      const md = manager.serialize(instance.getJSON());
+      if (md !== lastSaved) scheduleSave(md);
+    },
+  });
+
+  const buttons: { el: HTMLButtonElement; spec: (typeof TOOLBAR)[number] }[] = [];
+  for (const spec of TOOLBAR) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ed-btn";
+    btn.textContent = spec.label;
+    btn.title = spec.title;
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      spec.run(editor);
+      syncToolbar();
+    });
+    toolbar.appendChild(btn);
+    buttons.push({ el: btn, spec });
+  }
+
+  const sep = document.createElement("span");
+  sep.className = "ed-sep";
+  toolbar.appendChild(sep);
+
+  const undo = document.createElement("button");
+  undo.type = "button";
+  undo.className = "ed-btn";
+  undo.textContent = "undo";
+  undo.addEventListener("click", (e) => {
+    e.preventDefault();
+    editor.chain().focus().undo().run();
+  });
+  toolbar.appendChild(undo);
+
+  const redo = document.createElement("button");
+  redo.type = "button";
+  redo.className = "ed-btn";
+  redo.textContent = "redo";
+  redo.addEventListener("click", (e) => {
+    e.preventDefault();
+    editor.chain().focus().redo().run();
+  });
+  toolbar.appendChild(redo);
+
+  const raw = document.createElement("button");
+  raw.type = "button";
+  raw.className = "ed-btn ed-raw-toggle";
+  raw.textContent = "raw md";
+  raw.addEventListener("click", (event) => {
+    event.preventDefault();
+    const panel = document.getElementById("ed-raw");
+    if (!panel) return;
+    const ta = panel.querySelector("textarea")!;
+    if (panel.hidden) {
+      ta.value = manager.serialize(editor.getJSON());
+      panel.hidden = false;
+      const scroll = document.querySelector(".ed-scroll");
+      if (scroll instanceof HTMLElement) scroll.hidden = true;
+      raw.classList.add("on");
+    } else {
+      const edited = ta.value;
+      if (edited !== manager.serialize(editor.getJSON())) {
+        editor.commands.setContent(manager.parse(edited));
+        scheduleSave(edited);
+      }
+      panel.hidden = true;
+      const scroll = document.querySelector(".ed-scroll");
+      if (scroll instanceof HTMLElement) scroll.hidden = false;
+      raw.classList.remove("on");
+    }
+  });
+  toolbar.appendChild(raw);
+
+  function syncToolbar(): void {
+    for (const { el: btn, spec } of buttons) {
+      btn.classList.toggle("on", spec.active ? editor.isActive(spec.active) : false);
+    }
+  }
+  editor.on("selectionUpdate", syncToolbar);
+  editor.on("transaction", syncToolbar);
+  syncToolbar();
+  options.onStatus?.("saved");
+
+  return {
+    destroy() {
+      if (timer !== null) window.clearTimeout(timer);
+      editor.destroy();
+    },
+    async flush() {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      const panel = document.getElementById("ed-raw");
+      if (panel && !panel.hidden) {
+        const ta = panel.querySelector("textarea");
+        if (ta) {
+          await doSave(ta.value);
+          return;
+        }
+      }
+      const md = manager.serialize(editor.getJSON());
+      pending = null;
+      await doSave(md);
+    },
+    markdown() {
+      return manager.serialize(editor.getJSON());
     },
   };
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
-const locationJS = `(function(){var l=false;try{var s=document.getElementsByTagName("script");for(var i=0;i<s.length;i++){if(/[?&]listing=1(&|$)/.test(s[i].src||"")){l=true;break;}}}catch(e){}function send(){try{parent.postMessage({type:"stache:location",path:location.pathname,listing:l},"*");}catch(e){}}function end(){if(!l)return;try{parent.postMessage({type:"stache:listing-end"},"*");}catch(e){}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",send);}else{send();}window.addEventListener("pageshow",send);window.addEventListener("pagehide",end);window.addEventListener("message",function(e){if(e.data&&e.data.type==="stache:request-location")send();});})();`
+const locationJS = `(function(){var l=false;try{var s=document.getElementsByTagName("script");for(var i=0;i<s.length;i++){if(/[?&]listing=1(&|$)/.test(s[i].src||"")){l=true;break;}}}catch(e){}function send(){try{parent.postMessage({type:"stache:location",path:location.pathname,search:location.search,listing:l},"*");}catch(e){}}function end(){if(!l)return;try{parent.postMessage({type:"stache:listing-end"},"*");}catch(e){}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",send);}else{send();}window.addEventListener("pageshow",send);window.addEventListener("pagehide",end);window.addEventListener("message",function(e){if(e.data&&e.data.type==="stache:request-location")send();});if(window!==window.top){document.addEventListener("click",function(e){if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;if(a.target&&a.target!=="_self")return;if(a.hasAttribute("download"))return;try{var u=new URL(a.href,location.href);if(u.origin===location.origin&&u.pathname.indexOf("/s/")===0){e.preventDefault();parent.postMessage({type:"stache:navigate",path:u.pathname,search:u.search},"*");}}catch(err){}});}})();`
 
 type listingRow struct {
 	Name    string
@@ -35,7 +35,9 @@ var listingTmpl = template.Must(template.New("listing").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+<script>if(window!==window.top)document.documentElement.classList.add("in-frame");</script>
 <style>
+.in-frame .top{display:none}
 :root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--panel2:#fbfbfe;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9;--hover:#f4f4fb}
 @media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--panel2:#15151d;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff;--hover:#191923}}
 *{box-sizing:border-box}

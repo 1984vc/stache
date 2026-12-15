@@ -88,6 +88,8 @@ func (s *Server) registerRoutes() {
 	if s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /s/", ui.ServeShellHTML)
 	}
+	// Clean workspace URLs: /<bucket> and /<bucket>/<path>
+	s.shellMux.HandleFunc("/", s.handleWorkspaceShell)
 
 	// Path-based viewer content-open handshake (shell host only)
 	s.shellMux.HandleFunc("GET /api/open", s.handleOpenContent)
@@ -221,6 +223,31 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleWorkspaceShell(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.NotFound(w, r)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	if trimmed == "" {
+		ui.ServeShellHTML(w, r)
+		return
+	}
+	seg := trimmed
+	if i := strings.IndexByte(trimmed, '/'); i >= 0 {
+		seg = trimmed[:i]
+	}
+	if s.findBucketBySegment(seg) != nil {
+		ui.ServeShellHTML(w, r)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 // handleOpenContent is the shell-origin entry point used by the frame UI for
