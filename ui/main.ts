@@ -1389,8 +1389,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
             ]
           : isMd
             ? [
-                { id: "edit", label: "Edit" },
                 { id: "preview", label: "Preview" },
+                { id: "edit", label: "Edit" },
                 { id: "raw", label: "Raw" },
               ]
             : [
@@ -1901,7 +1901,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       }
     }
     activeIsDir = isDir;
-    activeMode = mode ?? (!isDir && isMarkdownPath(activePath) ? "edit" : "preview");
+    activeMode = mode ?? "preview";
 
     const targetUrl = workspaceUrl(bucket.slug, activePath);
     if (push && location.pathname !== targetUrl) {
