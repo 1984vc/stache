@@ -1,26 +1,30 @@
 # syntax=docker/dockerfile:1
 ARG VERSION=dev
 
-# 1. Build the embedded TypeScript UI and TipTap/Yjs editor bundle.
-FROM node:22-alpine AS ui
+# 1. Build the embedded TypeScript UI and TipTap/Yjs editor bundle natively on the build host.
+FROM --platform=$BUILDPLATFORM node:22-alpine AS ui
 WORKDIR /src
 COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY ui ./ui
 COPY editor ./editor
 COPY scripts/build-ui.mjs ./scripts/build-ui.mjs
 RUN npm run build:ui
 
-# 2. Build the CGO-free Go binary with the UI embedded.
-FROM golang:1.27-alpine AS build
+# 2. Cross-compile the CGO-free Go binary natively on the build host (no QEMU needed).
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG VERSION
+ARG TARGETOS=linux
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY --from=ui /src/internal/ui/dist ./internal/ui/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
       -ldflags="-s -w -X github.com/1984vc/1984-stache/internal/version.Version=${VERSION}" \
       -o /out/stache ./cmd/stache
 
