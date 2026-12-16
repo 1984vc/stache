@@ -62,6 +62,8 @@ type OAuthClient struct {
 	CreatedAt    int64    `json:"created_at"`
 }
 
+const authDBPoolSize = 16
+
 type Store struct {
 	db     *sql.DB
 	secret []byte
@@ -81,7 +83,10 @@ func Open(dbPath, configuredSecret string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	// WAL + busy_timeout allow concurrent read-only token/session lookups to
+	// use a small connection pool; writes still serialize inside SQLite.
+	db.SetMaxOpenConns(authDBPoolSize)
+	db.SetMaxIdleConns(authDBPoolSize)
 	if _, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,

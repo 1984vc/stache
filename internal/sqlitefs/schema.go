@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/filehash"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
@@ -90,29 +91,23 @@ func Schema(ctx context.Context, st *store.Store, rawPath string) (SchemaResult,
 	if info.IsDir() {
 		return SchemaResult{}, fmt.Errorf("%w: path is a directory", store.ErrBadRequest)
 	}
-	data, err := os.ReadFile(abs)
+	res, err := schemaFile(ctx, abs)
 	if err != nil {
 		return SchemaResult{}, err
 	}
-	res, err := SchemaBytes(ctx, data)
-	if err != nil {
-		return SchemaResult{}, err
+	if sha, exists, err := filehash.FileSHA256(abs); err == nil && exists {
+		res.SHA256 = sha
 	}
 	res.Path = "/" + rel
 	return res, nil
 }
 
-// SchemaBytes returns structured schema metadata for database bytes.
+// SchemaBytes returns structured schema metadata for a SQLite snapshot supplied
+// as bytes (used by the transactional JavaScript runtime and historical reads).
 func SchemaBytes(ctx context.Context, data []byte) (SchemaResult, error) {
 	if len(data) == 0 {
 		return SchemaResult{}, store.ErrNotFound
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	sctx, cancel := context.WithTimeout(ctx, queryTimeout)
-	defer cancel()
-
 	dir, err := os.MkdirTemp("", "stache-sqlite-schema-*")
 	if err != nil {
 		return SchemaResult{}, err
@@ -122,6 +117,24 @@ func SchemaBytes(ctx context.Context, data []byte) (SchemaResult, error) {
 	if err := os.WriteFile(abs, data, 0o600); err != nil {
 		return SchemaResult{}, err
 	}
+	res, err := schemaFile(ctx, abs)
+	if err != nil {
+		return SchemaResult{}, err
+	}
+	sum := sha256.Sum256(data)
+	res.SHA256 = hex.EncodeToString(sum[:])
+	return res, nil
+}
+
+// schemaFile inspects an existing SQLite file directly (read-only) without
+// copying the whole database into memory or a temp file.
+func schemaFile(ctx context.Context, abs string) (SchemaResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
 	db, err := openInspectDB(abs)
 	if err != nil {
 		return SchemaResult{}, err
@@ -131,9 +144,7 @@ func SchemaBytes(ctx context.Context, data []byte) (SchemaResult, error) {
 	if _, err := queryRawRows(sctx, db, "SELECT count(*) FROM sqlite_master"); err != nil {
 		return SchemaResult{}, fmt.Errorf("invalid sqlite database: %w", err)
 	}
-	sum := sha256.Sum256(data)
 	res := SchemaResult{
-		SHA256:   hex.EncodeToString(sum[:]),
 		Tables:   []TableSchema{},
 		Views:    []ObjectSchema{},
 		Triggers: []ObjectSchema{},

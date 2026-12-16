@@ -9,6 +9,36 @@ requests, 0 request errors. If history is enabled the 60s auto-commit loop can
 add background git work in production; benchmark load phases ran with history
 off and a dedicated history phase ran with history on.
 
+## After fixes — 2026-12-16
+
+Report: [`results/bench-after-fixes-20261216.md`](results/bench-after-fixes-20261216.md)
+(raw JSON: [`results/bench-after-fixes-20261216.json`](results/bench-after-fixes-20261216.json))
+
+After implementing items 1-5: 66/66 probes pass (including writer during a
+6.5s read on the same DB, which now succeeds after waiting), 70 scenarios,
+94,013 requests, 0 request errors. Key before → after p50 / throughput / peak
+RSS changes on the same 4-vCPU sandbox:
+
+| Scenario | Before | After |
+| --- | --- | --- |
+| `sqlite/query point large` (30.7 MiB DB) | 36.8ms, 188 req/s | 0.73ms, 6.9k req/s |
+| `sqlite/query index range large` | 33.6ms, 197 req/s | 1.19ms, 5.8k req/s |
+| `sqlite/schema large` | 67.2ms, 51 req/s, 342 MiB RSS | 1.78ms, 2.2k req/s, 55 MiB RSS |
+| `sqlite/exec update large` 1w | 45.9ms, 20 req/s | 18.8ms, 53 req/s |
+| `sqlite/batch 50 updates large` | 58.6ms, 17 req/s | 19.8ms, 50 req/s |
+| `sqlite/concurrent writers medium 16w` | 138ms p50, 109 req/s | 61ms p50, 258 req/s |
+| `http/stat 16MB` | 23.6ms, 294 req/s, 265 MiB RSS | 0.22ms (cached; first hash once), 4.2k req/s, 36 MiB RSS |
+| `http/delete`/`move` 1KB in 7k-file bucket | 3.2ms / 1.9ms | 0.06ms / 0.11ms |
+| `mcp/tools/call sqlite_query point medium` | 10.7ms, 468 req/s | 0.80ms, 7.1k req/s |
+| `mixed fs+sqlite+mcp W=32` | 3.2k req/s, p50 8.1ms | 6.5k req/s, p50 3.5ms |
+| `writer during long read` probe | 400 `SQLITE_BUSY` after 5s | 200 after waiting (6.3s) |
+
+Residual items: personal-token auth at 64 workers improved p50 (1.6ms → 0.45ms)
+and 16-worker throughput (22k → 38k req/s) but still trails static admin tokens
+(56k req/s); MCP `read_file` of a 1 MiB binary is still ~45ms p50 (dominated by
+JSON response encoding, not the extra stat); semantic `sqlite_diff` on the
+30.7 MiB DB is still ~611ms with ~400 MiB peak RSS.
+
 ## Failure
 
 **A read that holds a SQLite shared lock for >5s makes a concurrent write fail

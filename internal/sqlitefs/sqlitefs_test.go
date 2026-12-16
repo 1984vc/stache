@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -156,5 +157,59 @@ func TestSQLiteSandboxDeniesAttachPragmaAndEscapes(t *testing.T) {
 	q, err := Query(ctx, st, "app.sqlite", `SELECT v FROM t`, nil, 10)
 	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "ok" {
 		t.Fatalf("unexpected data after denied statements: %+v %v", q, err)
+	}
+}
+
+func TestSchemaLiveDirectAndDigestCache(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	created, err := Exec(ctx, st, "crm/app.sqlite", `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('one');`, nil, true, nil)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	q, err := Query(ctx, st, "crm/app.sqlite", `SELECT count(*) FROM t`, nil, 10)
+	if err != nil || q.SHA256 != created.SHA256 {
+		t.Fatalf("query digest = %q want %q err=%v", q.SHA256, created.SHA256, err)
+	}
+	// A second query should hit the stat-keyed digest cache and still match.
+	q2, err := Query(ctx, st, "crm/app.sqlite", `SELECT count(*) FROM t`, nil, 10)
+	if err != nil || q2.SHA256 != created.SHA256 {
+		t.Fatalf("second query digest = %q err=%v", q2.SHA256, err)
+	}
+	// Live schema opens the file directly (no snapshot bytes) and reports the same digest.
+	schema, err := Schema(ctx, st, "crm/app.sqlite")
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	if schema.SHA256 != created.SHA256 || len(schema.Tables) != 1 || schema.Tables[0].RowCount != 1 {
+		t.Fatalf("unexpected schema: %+v", schema)
+	}
+	// Write invalidates the cached digest; both Query and Schema see the new state.
+	updated, err := Exec(ctx, st, "crm/app.sqlite", `INSERT INTO t(v) VALUES ('two')`, nil, false, nil)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	q3, err := Query(ctx, st, "crm/app.sqlite", `SELECT count(*) FROM t`, nil, 10)
+	if err != nil || q3.SHA256 != updated.SHA256 || q3.SHA256 == created.SHA256 {
+		t.Fatalf("post-write query digest = %q want %q err=%v", q3.SHA256, updated.SHA256, err)
+	}
+	schema2, err := Schema(ctx, st, "crm/app.sqlite")
+	if err != nil || schema2.SHA256 != updated.SHA256 || schema2.Tables[0].RowCount != 2 {
+		t.Fatalf("post-write schema: %+v err=%v", schema2, err)
+	}
+}
+
+func TestBusyTimeoutsCoverOperationDeadlines(t *testing.T) {
+	if writeBusyTimeoutMS <= int(queryTimeout/time.Millisecond) {
+		t.Fatalf("write busy timeout %dms must exceed query timeout %v", writeBusyTimeoutMS, queryTimeout)
+	}
+	if writeBusyTimeoutMS >= int(execTimeout/time.Millisecond) {
+		t.Fatalf("write busy timeout %dms must stay below exec timeout %v", writeBusyTimeoutMS, execTimeout)
+	}
+	if queryBusyTimeoutMS >= int(queryTimeout/time.Millisecond) {
+		t.Fatalf("query busy timeout %dms must stay below query timeout %v", queryBusyTimeoutMS, queryTimeout)
 	}
 }

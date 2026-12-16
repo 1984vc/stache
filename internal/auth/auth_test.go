@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -556,5 +558,51 @@ func TestScopedTokensAndMigration(t *testing.T) {
 	}
 	if _, _, err := st.CreateTokenScoped(ctx, "bad", p, "full", "team", "/.stache", 0); err == nil {
 		t.Fatalf("expected error for .stache prefix")
+	}
+}
+
+func TestConcurrentTokenVerificationAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	p := Principal{Email: "alice@1984.vc", Name: "Alice", Sub: "sub-1"}
+	raw, rec, err := st.CreateTokenScoped(ctx, "concurrent", p, "full", "team", "/crm", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateTokenScoped: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				got, err := st.VerifyBearerToken(ctx, raw)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if got.Email != p.Email || got.TokenBucket != "team" || got.TokenPath != "/crm" {
+					errCh <- ErrUnauthorized
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent verification: %v", err)
+		}
+	}
+	if err := st.RevokeToken(ctx, rec.ID, p.Email); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if _, err := st.VerifyBearerToken(ctx, raw); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked token verified: err=%v", err)
 	}
 }

@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -698,19 +700,30 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		var (
-			data []byte
-			st   store.Stat
-		)
+		var data []byte
 		if isAdmin {
 			data, err = b.Store.ReadFileAdmin(rel)
-			st, _ = b.Store.StatAdmin(rel)
 		} else {
 			data, err = b.Store.ReadFile(rel)
-			st, _ = b.Store.Stat(rel)
 		}
 		if err != nil {
 			return fail(err)
+		}
+		sum := sha256.Sum256(data)
+		sha := hex.EncodeToString(sum[:])
+		// Fast path for full-file reads: avoid splitting the file into lines
+		// and avoid a second full-file hash/stat pass.
+		if a.Offset <= 1 && a.Limit <= 0 {
+			total := bytes.Count(data, []byte("\n")) + 1
+			return map[string]any{
+				"bucket":     b.Slug,
+				"path":       "/" + rel,
+				"sha256":     sha,
+				"size":       len(data),
+				"totalLines": total,
+				"offset":     1,
+				"content":    string(data),
+			}, false
 		}
 		lines := strings.Split(string(data), "\n")
 		total := len(lines)
@@ -727,9 +740,9 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		return map[string]any{
 			"bucket":     b.Slug,
-			"path":       st.Path,
-			"sha256":     st.SHA256,
-			"size":       st.Size,
+			"path":       "/" + rel,
+			"sha256":     sha,
+			"size":       len(data),
 			"totalLines": total,
 			"offset":     start + 1,
 			"content":    strings.Join(lines[start:end], "\n"),

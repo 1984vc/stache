@@ -60,13 +60,17 @@ type UpdateInput struct {
 	Admins      *Admins `json:"admins"`
 }
 
+const refreshInterval = time.Second
+
 type Manager struct {
 	root          string
 	enableHistory bool
 
-	mu        sync.RWMutex
-	buckets   map[string]*Bucket
-	evictHook func(absPrefix string)
+	mu          sync.RWMutex
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+	buckets     map[string]*Bucket
+	evictHook   func(absPrefix string)
 }
 
 func New(root string, enableHistory bool) (*Manager, error) {
@@ -101,6 +105,32 @@ func (m *Manager) SetEvictHook(fn func(absPrefix string)) {
 
 // Refresh rescans the data root for bucket metadata directories.
 func (m *Manager) Refresh() error {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	return m.refresh()
+}
+
+// refreshIfStale avoids rescanning the data root on every request while still
+// discovering externally-created/edited buckets within refreshInterval.
+func (m *Manager) refreshIfStale() error {
+	m.mu.RLock()
+	fresh := !m.lastRefresh.IsZero() && time.Since(m.lastRefresh) < refreshInterval
+	m.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	m.mu.RLock()
+	fresh = !m.lastRefresh.IsZero() && time.Since(m.lastRefresh) < refreshInterval
+	m.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+	return m.refresh()
+}
+
+func (m *Manager) refresh() error {
 	entries, err := os.ReadDir(m.root)
 	if err != nil {
 		return err
@@ -152,6 +182,7 @@ func (m *Manager) Refresh() error {
 	}
 	// Keep already-loaded buckets whose metadata is temporarily unreadable? No: fail closed.
 	m.buckets = next
+	m.lastRefresh = time.Now()
 	return nil
 }
 
@@ -171,7 +202,7 @@ func normalizeAdmins(in Admins) Admins {
 }
 
 func (m *Manager) List() []*Bucket {
-	_ = m.Refresh()
+	_ = m.refreshIfStale()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*Bucket, 0, len(m.buckets))
@@ -188,7 +219,7 @@ func (m *Manager) Get(slug string) *Bucket {
 	if slug == "" {
 		return nil
 	}
-	_ = m.Refresh()
+	_ = m.refreshIfStale()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	b := m.buckets[slug]

@@ -3,6 +3,8 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -165,5 +167,35 @@ func TestMCPSQLiteDiffHistorical(t *testing.T) {
 	out = mcpCall(t, h, "good", "sqlite_schema", map[string]any{"bucket": "main", "path": "/crm/vc.sqlite", "sha": v1})
 	if strings.Contains(out, `"isError":true`) || !strings.Contains(out, "rowCount") {
 		t.Fatalf("historical mcp schema failed: %s", out)
+	}
+}
+
+func TestMCPReadFileFastPathAndPagination(t *testing.T) {
+	h, _ := newMCPTestHandler(t, false, func(r *http.Request) *Actor {
+		if r.Header.Get("Authorization") == "Bearer good" {
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
+		}
+		return nil
+	})
+	content := "line1\nline2\nline3"
+	if out := mcpCall(t, h, "good", "write_file", map[string]any{"bucket": "main", "path": "/lines.txt", "content": content}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("write: %s", out)
+	}
+	sum := sha256.Sum256([]byte(content))
+	sha := hex.EncodeToString(sum[:])
+	full := mcpCall(t, h, "good", "read_file", map[string]any{"bucket": "main", "path": "/lines.txt"})
+	for _, want := range []string{sha, "line1", "line2", "line3", `\"totalLines\": 3`, `\"size\": 17`} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("full read missing %q: %s", want, full)
+		}
+	}
+	paged := mcpCall(t, h, "good", "read_file", map[string]any{"bucket": "main", "path": "/lines.txt", "offset": 2, "limit": 1})
+	for _, want := range []string{"line2", `\"offset\": 2`, `\"totalLines\": 3`} {
+		if !strings.Contains(paged, want) {
+			t.Fatalf("paged read missing %q: %s", want, paged)
+		}
+	}
+	if strings.Contains(paged, "line1") || strings.Contains(paged, "line3") {
+		t.Fatalf("paged read returned unrequested lines: %s", paged)
 	}
 }

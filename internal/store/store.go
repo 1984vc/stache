@@ -2,8 +2,6 @@ package store
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -375,9 +373,8 @@ func (s *Store) stat(rel string, allowMeta bool) (Stat, error) {
 	out.Type = "file"
 	out.Size = info.Size()
 	out.ContentType = ContentTypeFor(info.Name())
-	if data, err := os.ReadFile(s.absPath(rel)); err == nil {
-		sum := sha256.Sum256(data)
-		out.SHA256 = hex.EncodeToString(sum[:])
+	if sha, exists, err := fileSHA256(s.absPath(rel)); err == nil && exists {
+		out.SHA256 = sha
 	}
 	return out, nil
 }
@@ -532,6 +529,10 @@ func (s *Store) Move(from, to string) error {
 	if _, err := s.resolveSafe(to); err != nil {
 		return err
 	}
+	info, err := os.Lstat(s.absPath(from))
+	if err != nil {
+		return err
+	}
 	// Reject moves that would nest a share inside another share.
 	if err := s.checkMoveShares(from, to); err != nil {
 		return err
@@ -542,6 +543,11 @@ func (s *Store) Move(from, to string) error {
 	s.evict(s.absPath(from))
 	if err := os.Rename(s.absPath(from), s.absPath(to)); err != nil {
 		return err
+	}
+	// Only directories can carry .stache/share.json; regular-file moves do not
+	// change the share index (avoid a full-bucket walk on every move).
+	if !info.IsDir() {
+		return nil
 	}
 	return s.RefreshShares()
 }
@@ -656,6 +662,9 @@ func (s *Store) Delete(rel string, recursive bool) error {
 		if err := os.Remove(s.absPath(rel)); err != nil {
 			return err
 		}
+	}
+	if !info.IsDir() {
+		return nil
 	}
 	return s.RefreshShares()
 }
@@ -1159,10 +1168,7 @@ func (s *Store) CopyFromStore(src *Store, from, to string, recursive bool) error
 		if err := s.ensureParentDir(to); err != nil {
 			return err
 		}
-		if err := copyFile(src.absPath(from), s.absPath(to)); err != nil {
-			return err
-		}
-		return s.RefreshShares()
+		return copyFile(src.absPath(from), s.absPath(to))
 	}
 	if !recursive {
 		entries, err := src.List(from)
@@ -1211,6 +1217,10 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 	if _, err := s.resolveSafe(to); err != nil {
 		return err
 	}
+	info, err := os.Lstat(src.absPath(from))
+	if err != nil {
+		return err
+	}
 	// Reject moves that would nest a moved share inside a destination share
 	// (or overlap an existing destination share).
 	var movedPaths []string
@@ -1236,6 +1246,9 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 	s.evict(s.absPath(to))
 	if err := os.Rename(src.absPath(from), s.absPath(to)); err != nil {
 		return err
+	}
+	if !info.IsDir() {
+		return nil
 	}
 	if err := src.RefreshShares(); err != nil {
 		return err

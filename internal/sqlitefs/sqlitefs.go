@@ -11,15 +11,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/1984vc/1984-stache/internal/filehash"
 	"github.com/1984vc/1984-stache/internal/fslock"
 	"github.com/1984vc/1984-stache/internal/store"
 	"modernc.org/sqlite"
@@ -32,6 +33,11 @@ const (
 	maxMaxRows         = 5000
 	queryTimeout       = 10 * time.Second
 	execTimeout        = 15 * time.Second
+	// Writers must wait for a concurrent read transaction (bounded by
+	// queryTimeout) instead of failing with SQLITE_BUSY after 5s. Keep the
+	// write busy wait below execTimeout, and the reader wait below queryTimeout.
+	queryBusyTimeoutMS = 9000
+	writeBusyTimeoutMS = 12000
 )
 
 type ExecOptions struct {
@@ -373,24 +379,28 @@ func Batch(ctx context.Context, st *store.Store, rawPath string, stmts []Stateme
 }
 
 func checkWriteTarget(abs string, create bool, expectedSHA *string, rel string) (bool, error) {
-	actual, exists, err := fileSHA(abs)
-	if err != nil {
+	info, err := os.Stat(abs)
+	exists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if exists {
-		info, err := os.Stat(abs)
-		if err != nil {
-			return false, err
-		}
-		if info.IsDir() {
-			return false, fmt.Errorf("%w: path is a directory", store.ErrBadRequest)
-		}
+	if exists && info.IsDir() {
+		return false, fmt.Errorf("%w: path is a directory", store.ErrBadRequest)
 	}
 	if !exists && !create {
 		return false, store.ErrNotFound
 	}
-	if expectedSHA != nil && actual != *expectedSHA {
-		return false, &store.ConflictError{Path: rel, Expected: *expectedSHA, Actual: actual}
+	if expectedSHA != nil {
+		actual := ""
+		if exists {
+			actual, _, err = fileSHA(abs)
+			if err != nil {
+				return false, err
+			}
+		}
+		if actual != *expectedSHA {
+			return false, &store.ConflictError{Path: rel, Expected: *expectedSHA, Actual: actual}
+		}
 	}
 	return exists, nil
 }
@@ -579,7 +589,7 @@ func openDSN(abs string, params url.Values) string {
 func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows int, actor Actor) (QueryResult, error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
-	q.Set("_busy_timeout", "5000")
+	q.Set("_busy_timeout", strconv.Itoa(queryBusyTimeoutMS))
 	q.Set("_query_only", "1")
 	q.Set("_defensive", "1")
 	q.Set("_pragma", "trusted_schema = OFF")
@@ -639,7 +649,7 @@ func execStatementsAbs(ctx context.Context, abs string, exists bool, actor Actor
 	} else {
 		q.Set("mode", "rwc")
 	}
-	q.Set("_busy_timeout", "5000")
+	q.Set("_busy_timeout", strconv.Itoa(writeBusyTimeoutMS))
 	q.Set("_defensive", "1")
 	q.Set("_journal_mode", "DELETE")
 	// trusted_schema stays enabled on write connections so triggers may call
@@ -897,17 +907,5 @@ func normalizeValue(v any) any {
 }
 
 func fileSHA(abs string) (string, bool, error) {
-	f, err := os.Open(abs)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", false, err
-	}
-	return hex.EncodeToString(h.Sum(nil)), true, nil
+	return filehash.FileSHA256(abs)
 }

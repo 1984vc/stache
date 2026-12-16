@@ -8,6 +8,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/1984vc/1984-stache/internal/filehash"
 )
 
 var ErrConflict = errors.New("conflict")
@@ -25,15 +27,7 @@ func (e *ConflictError) Error() string {
 func (e *ConflictError) Unwrap() error { return ErrConflict }
 
 func fileSHA256(abs string) (string, bool, error) {
-	data, err := os.ReadFile(abs)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), true, nil
+	return filehash.FileSHA256(abs)
 }
 
 // WriteFileCAS writes a single file with optional optimistic concurrency checks.
@@ -252,17 +246,23 @@ func (tx *Tx) Commit() ([]Stat, error) {
 			delPaths = append(delPaths, rel)
 		}
 		sort.Strings(delPaths)
+		removedDir := false
 		for _, rel := range delPaths {
 			if strings.HasPrefix(rel, metaDirName) {
 				continue
 			}
 			abs := tx.store.absPath(rel)
+			if info, err := os.Lstat(abs); err == nil && info.IsDir() {
+				removedDir = true
+			}
 			tx.store.evict(abs)
 			if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}
-		_ = tx.store.RefreshShares()
+		if removedDir {
+			_ = tx.store.RefreshShares()
+		}
 	}
 
 	return stats, nil

@@ -236,7 +236,7 @@ func DiffFiles(ctx context.Context, beforePath, afterPath string, opts DiffOptio
 func openInspectDB(abs string) (*sql.DB, error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
-	q.Set("_busy_timeout", "5000")
+	q.Set("_busy_timeout", strconv.Itoa(queryBusyTimeoutMS))
 	q.Set("_query_only", "1")
 	q.Set("_defensive", "1")
 	q.Set("_pragma", "trusted_schema = OFF")
