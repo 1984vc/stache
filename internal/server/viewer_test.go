@@ -315,10 +315,16 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 		if !strings.Contains(body, "name: stache-apps") || !strings.Contains(body, "X-Stache-CSRF") {
 			t.Fatalf("GET %s: missing expected skill content", p)
 		}
+		if !strings.Contains(body, "Raw file downloads") || !strings.Contains(body, "/api/fs/file?bucket=") {
+			t.Fatalf("GET %s: missing raw file download guidance", p)
+		}
 	}
 
 	rec := doReq(srv, "GET", "stache.example.com", "/llms.txt", nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/skills/stache-apps/SKILL.md") || !strings.Contains(rec.Body.String(), "stache://guides/apps") {
 		t.Fatalf("/llms.txt missing apps skill references: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Raw file downloads") || !strings.Contains(rec.Body.String(), "/api/fs/file?bucket=") {
+		t.Fatalf("/llms.txt missing raw file download guidance: %d %s", rec.Code, rec.Body.String())
 	}
 }

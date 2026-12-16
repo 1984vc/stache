@@ -81,7 +81,7 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/access?bucket=&path=` | path read | `{bucket,title,path,isAdmin,canRead,canWrite,share}` |
 | `GET` | `/api/fs/list` | path read | List directory entries |
 | `GET` | `/api/fs/stat` | path read | File/directory metadata incl. sha256 |
-| `GET`, `HEAD` | `/api/fs/file` | path read | Stream file bytes (Range, ETag) |
+| `GET`, `HEAD` | `/api/fs/file` | path read | Stream exact raw file bytes for download (Range, ETag, conditional requests) |
 | `PUT` | `/api/fs/file` | path write + CSRF | Write file (max 50 MiB, CAS headers) |
 | `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
@@ -409,7 +409,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `r
 | `ls`, `stat`, `mkdir`, `rm` | `bucket`, `path` (+ `recursive` for `rm`); `ls` returns `contextFiles` hint |
 | `get_context` | `bucket`, `path` — readable ancestor `AGENTS.md` files plus combined markdown |
 | `mv`, `cp` | `from`, `to`, optional `bucket` or `from_bucket`/`to_bucket`, `recursive` for `cp` |
-| `read_file`, `write_file`, `edit_file` | `bucket`, `path`; `write_file` supports `expected_sha256`, `create_only`; `edit_file` supports `old_text`, `new_text`, `replace_all`, `expected_sha256` |
+| `read_file`, `write_file`, `edit_file` | `bucket`, `path`; `read_file` returns JSON text (use raw `GET /api/fs/file` for large/binary downloads); `write_file` supports `expected_sha256`, `create_only`; `edit_file` supports `old_text`, `new_text`, `replace_all`, `expected_sha256` |
 | `glob_files`, `grep_files` | `bucket`, `pattern`, `path`, `include`, `case_sensitive`, `literal`, `limit` |
 | `run_js` | `bucket`, `code`, `dry_run`, `timeout_ms` |
 | `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256`, `foreign_keys`; `sqlite_query` accepts historical `sha` |
@@ -455,6 +455,7 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 - Paths are normalized segment by segment; `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected. `.stache` is blocked for non-admin reads and writes; bucket admins can read metadata but not write it via FS APIs.
 - `GET /s/<bucket>` redirects to `/s/<bucket>/`; directory paths redirect to a trailing slash.
 - Directory requests render `index.html`, `index.md`, `index.markdown`, or `README.md`, else a directory listing; `?view=files` forces the listing.
+- Files can be downloaded raw with `GET`/`HEAD /api/fs/file?bucket=<bucket>&path=<path>` (exact bytes, `Content-Type`, `ETag`, `Range`; Bearer token or viewer/session cookie). Prefer this over MCP `read_file` text JSON for large or binary files; `/s/<bucket>/<path>?raw=1` also returns raw viewer bytes.
 - Markdown is rendered per request with Goldmark GFM; `?raw=1` serves raw bytes.
 - HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.

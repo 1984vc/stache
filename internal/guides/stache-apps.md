@@ -21,7 +21,7 @@ Use this guide whenever you build a CRM, tracker, directory, dashboard, editoria
    - `POST /api/fs/sqlite/batch` — multiple parameterized statements in one atomic transaction (`{ bucket, path, statements: [{sql, params}], expected_sha256?, foreign_keys? }`); supports `RETURNING`
    - `GET /api/fs/sqlite/schema?bucket=<bucket>&path=<path>` — one-call schema metadata (tables, columns, PKs, FKs, indexes, row counts, `user_version`)
    - `GET /api/access?bucket=<bucket>&path=<dir>` — returns `{ canRead, canWrite, isAdmin }`
-   - `GET /api/fs/list`, `GET|PUT /api/fs/file`, `DELETE /api/fs` — optional file/asset helpers
+   - `GET /api/fs/list`, `GET|PUT /api/fs/file`, `DELETE /api/fs` — optional file/asset helpers (`GET /api/fs/file` streams exact raw bytes for downloads)
    - `GET /api/fs/watch?bucket=<bucket>&path=<dir>` — Server-Sent Events stream of file/SQLite changes under a path
 4. **Send `X-Stache-CSRF: 1` on every mutating request** (`sqlite/exec`, `sqlite/batch`, `PUT`, `POST` mutations, `DELETE`). Read-only `sqlite/query`, `sqlite/schema`, and `GET` calls do not need it.
 5. **Never send `BEGIN`, `COMMIT`, or `ROLLBACK` to `sqlite/exec` or `sqlite/batch`.** Stache already wraps every call in an automatic transaction.
@@ -29,6 +29,15 @@ Use this guide whenever you build a CRM, tracker, directory, dashboard, editoria
 7. **Degrade cleanly to read-only.** Call `/api/access` on boot. Hide add/edit/delete controls when `!state.canWrite` so read-only share viewers get a clean, polished experience with no broken buttons.
 8. **Never use `alert()`, `confirm()`, or `prompt()`.** Use custom inline modals and bottom-right toast notifications (included in the starter kit below).
 9. **Subscribe to live updates.** Open an `EventSource` on `/api/fs/watch` for your folder and refresh when an event's `sha256` differs from your local state (included in the starter kit below).
+
+### Raw file downloads
+
+Files stored in a bucket can be downloaded raw, byte-for-byte over HTTP—don't try to reconstruct binary/large downloads from rendered viewer HTML or from MCP `read_file` text JSON.
+
+- `GET /api/fs/file?bucket=<bucket>&path=<path>` (and `HEAD`) streams the exact file bytes with its `Content-Type`, `ETag`, `Range`, and conditional-request support. Include `Authorization: Bearer <token>` for private paths, or use the content-origin view/session cookie automatically inside a hosted app; public shares on the content origin need no auth.
+- `GET /s/<bucket>/<path>?raw=1` also serves raw bytes for shared viewer paths (read access rules apply).
+- For direct downloads in an app, link to `/api/fs/file?bucket=...&path=...` with an HTML `download` attribute (or `fetch()` it as a blob). URL-encode the path query parameter.
+- For agents, prefer raw HTTP downloads for large or binary files; MCP `read_file` returns file content as JSON text and works best for text files or line pagination.
 
 ---
 

@@ -55,7 +55,8 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 - Every filesystem, SQLite, JavaScript, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
 - Interactive HTML apps hosted at '/s/<bucket>/<dir>/index.html' can call same-origin '/api/fs/sqlite/query', '/api/fs/sqlite/exec', '/api/fs/list', '/api/fs/file', and '/api/access' directly (using the viewer's session cookie automatically; include 'X-Stache-CSRF: 1' on mutating requests like sqlite/exec or PUT/DELETE). Write operations require either bucket admin access or a share with 'access.write: true'.
 - Sharing a directory attaches an access rule to that bucket path. The canonical web view URL is path-based: '/s/<bucket>/<path>/...' (for example '/s/team/content/substack/foo.md'). There is no share slug in URLs; shares cannot be nested.
-- '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket. Use '/api/fs/file?bucket=...&path=...' for raw file bytes.
+- '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket.
+- Raw file downloads: GET or HEAD '/api/fs/file?bucket=team&path=/file' streams the exact bytes (Content-Type, ETag, Range, conditional requests) for direct download/streaming; send 'Authorization: Bearer <token>' for private paths, or use the content-origin viewer/session cookie (public shares need no auth on the content origin). '/s/<bucket>/<path>?raw=1' also returns raw bytes for viewer paths. In HTML use '<a href="/api/fs/file?bucket=...&path=..." download>'; prefer raw HTTP downloads over MCP 'read_file' for large or binary files.
 - Every shared directory has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, access control, write rules, CSP) and 'state.db'. Bucket admins can list/stat/read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
 - Instance admins (ADMIN_EMAILS) create buckets and manage bucket metadata; bucket content requires being in that bucket's admins.
 - '.git/' is hidden everywhere; each bucket's git history captures its files including '.stache/share.json' and '.stache/bucket.json' (runtime SQLite DBs are gitignored).
@@ -96,7 +97,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET|POST /api/buckets, GET|PATCH /api/buckets/:bucket
 - GET  /api/fs/list?bucket=team&path=/
 - GET  /api/fs/stat?bucket=team&path=/file
-- GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (supports Range, If-Match, If-None-Match: *)
+- GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (GET/HEAD stream exact raw bytes; supports Range, ETag, If-Match, If-None-Match: *)
 - POST /api/fs/dir   {"bucket": "team", "path": "/dir"}
 - POST /api/fs/move  {"bucket": "team", "from": "/a", "to": "/b"} or {"from_bucket": "team", "from": "/a", "to_bucket": "mdp", "to": "/b"}
 - POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket

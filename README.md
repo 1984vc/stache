@@ -122,6 +122,30 @@ go test -race ./...
 
 ---
 
+## Benchmarks
+
+An end-to-end black-box benchmark suite lives in [`bench/`](bench/README.md). It launches an isolated server, seeds buckets, 7k+ files, and 100k-row SQLite CRM databases, then runs 66 correctness/security probes and 70 HTTP, SQLite, JavaScript, MCP, SSE, mixed-load, and git-history scenarios, writing Markdown + JSON reports.
+
+```bash
+./bench/run.sh          # full profile (~1 minute on 4 vCPUs)
+./bench/run.sh -quick   # reduced iterations, skips slow probe cases
+```
+
+Latest run on the 4-vCPU / 7.8 GiB sandbox: **66/66 probes pass, 70 scenarios, 0 request errors across 94,013 requests**. Selected before → after results from the SQLite/request-path performance fixes:
+
+| Scenario | Before | After |
+| --- | --- | --- |
+| SQLite point query (30.7 MiB DB) | 36.8ms / 188 req/s | **0.73ms / 6.9k req/s** |
+| SQLite index range (30.7 MiB DB) | 33.6ms / 197 req/s | **1.19ms / 5.8k req/s** |
+| `sqlite_schema` (30.7 MiB DB) | 67.2ms / 342 MiB RSS | **1.78ms / 55 MiB RSS** |
+| `stat` 16 MiB file | 23.6ms / 265 MiB RSS | **0.22ms cached / 36 MiB RSS** |
+| Delete / move 1 KiB in 7k-file bucket | 3.2ms / 1.9ms | **0.06ms / 0.11ms** |
+| Mixed fs + SQLite + MCP (32 workers) | 3.2k req/s | **6.5k req/s** |
+
+See [`bench/FINDINGS.md`](bench/FINDINGS.md) for analysis and residual bottlenecks, plus the [after-fix report](bench/results/bench-after-fixes-20261216.md) and [baseline report](bench/results/bench-baseline-20261216.md).
+
+---
+
 ## Production Deployment
 
 ### Option A: Release Binary (Linux / macOS)
@@ -226,7 +250,8 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
 
 - **Plain files are the source of truth.** There is no separate index to synchronize; shares and metadata live in `.stache/` next to the files they describe.
 - **Hidden/protected paths:** `.stache/` is never exposed publicly or in non-admin listings; `.git/`, symlinks, `.env`, `.dev.vars`, and `.npmrc` are rejected everywhere.
-- **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw Markdown).
+- **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes).
+- **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
 - **Sharing:** a share covers a directory and its whole subtree; shares cannot overlap/nest. Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
 - **SQLite safety:** queries are read-only, writes run inside an automatic transaction, and the SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, embedded transaction statements, and `VACUUM INTO`.
 

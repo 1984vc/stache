@@ -116,7 +116,7 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 | `GET` | `/api/access?bucket=team&path=/crm` | `{ bucket, title, path, isAdmin, canRead, canWrite, share }` |
 | `GET` | `/api/fs/list?bucket=team&path=/dir` | List directory entries (`.stache` hidden unless bucket admin) |
 | `GET` | `/api/fs/stat?bucket=team&path=/file` | Name, type, size, contentType, sha256, updatedAt, share |
-| `GET`/`HEAD` | `/api/fs/file?bucket=team&path=/file` | Stream file bytes (Range supported, ETag = sha256) |
+| `GET`/`HEAD` | `/api/fs/file?bucket=team&path=/file` | Stream exact raw file bytes for download (Range supported, ETag = sha256) |
 | `PUT` | `/api/fs/file?bucket=team&path=/file` | Write up to 50 MiB with optional CAS headers |
 | `POST` | `/api/fs/dir` | Create directory `{ "bucket": "team", "path": "/dir" }` |
 | `POST` | `/api/fs/move` | Move file/dir; same or cross-bucket (admin on both) |
@@ -180,6 +180,7 @@ curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
 `GET /s/<bucket>/<path>` serves shared content (or bucket-admin previews of unshared content):
 
 - Markdown (`.md`/`.markdown`) is rendered on the fly with GFM tables/tasks/strikethrough and displayed in a responsive light/dark template. `?raw=1` returns raw bytes.
+- Raw file downloads: `GET`/`HEAD /api/fs/file?bucket=team&path=/file` streams exact bytes with Content-Type, ETag, Range, and conditional-request support (Bearer token or session/view cookie on the matching origin). Use it for large/binary downloads; MCP `read_file` returns file content as JSON text.
 - Directories redirect to a trailing slash, then render the first present entry of `index.html`, `index.md`, `index.markdown`, `README.md`; otherwise show a directory listing. `?view=files` forces the listing.
 - Extensionless paths inside a share try `<path>.html` then `<path>.md`.
 - Shares with `kind: "app"` fall back to `index.html` for unknown paths (SPA-style).
