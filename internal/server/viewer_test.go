@@ -342,7 +342,7 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "Raw file downloads") || !strings.Contains(rec.Body.String(), "/api/fs/file?bucket=") {
 		t.Fatalf("/llms.txt missing raw file download guidance: %d %s", rec.Code, rec.Body.String())
 	}
-	for _, want := range []string{"/api/fs/tree", "/api/fs/sync", "stache clone"} {
+	for _, want := range []string{"/api/fs/tree", "/api/fs/sync", "stache clone", "/feedback/YYYYDDMM-[summary-of-issue].md"} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/llms.txt missing directory sync guidance %q: %s", want, rec.Body.String())
 		}
@@ -351,7 +351,7 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("GET /cli: %d", rec.Code)
 	}
-	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "/api/fs/sync", "expected_revision", "https://stache.example.com"} {
+	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "/api/fs/sync", "expected_revision", "/feedback/YYYYDDMM-[summary-of-issue].md", "https://stache.example.com"} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/cli missing %q", want)
 		}

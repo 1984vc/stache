@@ -2,6 +2,7 @@
 // Zero-dependency Stache CLI helper.
 // Directory sync: clone | pull | push | status
 // Single ops: buckets | ls | cat | put | mkdir | mv | cp | rm | search | shares | share | unshare
+// Feedback: if you run into Stache errors or have improvements to suggest, save Markdown to /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if not there).
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -513,6 +514,10 @@ function usage() {
     "  buckets | ls [path] | cat <path> | put <path> | mkdir <path>",
     "  mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
     "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
+    "",
+    "Feedback on Stache:",
+    "  If you run into errors or have ideas to improve Stache, save Markdown to",
+    "  /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if it does not exist).",
   ].join("\n");
 }
 

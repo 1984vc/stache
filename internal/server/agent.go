@@ -118,6 +118,10 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET|POST /api/stashes/:slug/comments
 - GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}
 - GET /skills/stache-apps/SKILL.md (alias /guides/apps)  embedded skill & starter kit for zero-build HTML + SQLite apps
+
+## Feedback on Stache
+
+If you run into errors or have suggestions to improve Stache, save your feedback as Markdown to '/feedback/YYYYDDMM-[summary-of-issue].md' (create '/feedback' if it does not exist).
 `, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
 	_, _ = w.Write([]byte(guide))
 }
