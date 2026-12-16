@@ -527,3 +527,34 @@ func TestAuthMutationsAndConsentCSRF(t *testing.T) {
 		t.Fatalf("unexpected authorize redirect: %q %v", rec.Header().Get("Location"), err)
 	}
 }
+
+func TestScopedTokensAndMigration(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	p := Principal{Email: "alice@1984.vc", Name: "Alice", Sub: "sub-1"}
+	raw, rec, err := st.CreateTokenScoped(ctx, "crm bot", p, "write", "team", "/crm", 0)
+	if err != nil {
+		t.Fatalf("CreateTokenScoped: %v", err)
+	}
+	if rec.Bucket != "team" || rec.PathPrefix != "/crm" {
+		t.Fatalf("record scope mismatch: %+v", rec)
+	}
+	got, err := st.VerifyBearerToken(ctx, raw)
+	if err != nil || got.TokenBucket != "team" || got.TokenPath != "/crm" {
+		t.Fatalf("verified scope mismatch: %+v err=%v", got, err)
+	}
+	list, err := st.ListTokens(ctx, p.Email)
+	if err != nil || len(list) != 1 || list[0].Bucket != "team" || list[0].PathPrefix != "/crm" {
+		t.Fatalf("ListTokens: %+v err=%v", list, err)
+	}
+	if _, _, err := st.CreateTokenScoped(ctx, "bad", p, "full", "", "/crm", 0); err == nil {
+		t.Fatalf("expected error for path prefix without bucket")
+	}
+	if _, _, err := st.CreateTokenScoped(ctx, "bad", p, "full", "team", "/.stache", 0); err == nil {
+		t.Fatalf("expected error for .stache prefix")
+	}
+}

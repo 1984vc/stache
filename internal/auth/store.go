@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,25 +30,29 @@ var (
 )
 
 type Principal struct {
-	Email      string   `json:"email"`
-	Name       string   `json:"name"`
-	Sub        string   `json:"sub"`
-	Roles      []string `json:"roles"`
-	Scope      string   `json:"scope,omitempty"`
-	Via        string   `json:"via"`
-	ViewBucket string   `json:"viewBucket,omitempty"`
-	ViewPath   string   `json:"viewPath,omitempty"`
+	Email       string   `json:"email"`
+	Name        string   `json:"name"`
+	Sub         string   `json:"sub"`
+	Roles       []string `json:"roles"`
+	Scope       string   `json:"scope,omitempty"`
+	Via         string   `json:"via"`
+	ViewBucket  string   `json:"viewBucket,omitempty"`
+	ViewPath    string   `json:"viewPath,omitempty"`
+	TokenBucket string   `json:"tokenBucket,omitempty"`
+	TokenPath   string   `json:"tokenPath,omitempty"`
 }
 
 type TokenRecord struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Prefix    string `json:"prefix"`
-	Email     string `json:"email"`
-	Scope     string `json:"scope"`
-	CreatedAt int64  `json:"createdAt"`
-	ExpiresAt *int64 `json:"expiresAt,omitempty"`
-	RevokedAt *int64 `json:"revokedAt,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Prefix     string `json:"prefix"`
+	Email      string `json:"email"`
+	Scope      string `json:"scope"`
+	Bucket     string `json:"bucket,omitempty"`
+	PathPrefix string `json:"pathPrefix,omitempty"`
+	CreatedAt  int64  `json:"createdAt"`
+	ExpiresAt  *int64 `json:"expiresAt,omitempty"`
+	RevokedAt  *int64 `json:"revokedAt,omitempty"`
 }
 
 type OAuthClient struct {
@@ -152,6 +158,10 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 		db.Close()
 		return nil, fmt.Errorf("init auth db: %w", err)
 	}
+	if err := migrateTokenScopeColumns(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 
 	var secret []byte
 	if configuredSecret != "" {
@@ -252,6 +262,16 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 // --- Personal Tokens ---
 
 func (s *Store) CreateToken(ctx context.Context, name string, p Principal, scope string, ttl time.Duration) (string, TokenRecord, error) {
+	return s.CreateTokenScoped(ctx, name, p, scope, "", "", ttl)
+}
+
+// CreateTokenScoped creates a personal token optionally restricted to a bucket
+// and path prefix. Empty scope fields preserve legacy whole-account tokens.
+func (s *Store) CreateTokenScoped(ctx context.Context, name string, p Principal, scope, bucket, pathPrefix string, ttl time.Duration) (string, TokenRecord, error) {
+	bucket, pathPrefix, err := normalizeTokenScope(bucket, pathPrefix)
+	if err != nil {
+		return "", TokenRecord{}, err
+	}
 	id := randomHex(12)
 	raw := "stache_" + randomToken(32)
 	prefix := raw[:14]
@@ -263,27 +283,29 @@ func (s *Store) CreateToken(ctx context.Context, name string, p Principal, scope
 		v := now + int64(ttl.Seconds())
 		exp = &v
 	}
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO tokens (id, token_hash, name, prefix, email, name_claim, sub, roles_json, scope, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, hash, name, prefix, strings.ToLower(p.Email), p.Name, p.Sub, string(rolesJSON), scope, now, exp)
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO tokens (id, token_hash, name, prefix, email, name_claim, sub, roles_json, scope, bucket, path_prefix, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, hash, name, prefix, strings.ToLower(p.Email), p.Name, p.Sub, string(rolesJSON), scope, bucket, pathPrefix, now, exp)
 	if err != nil {
 		return "", TokenRecord{}, err
 	}
 	return raw, TokenRecord{
-		ID:        id,
-		Name:      name,
-		Prefix:    prefix,
-		Email:     strings.ToLower(p.Email),
-		Scope:     scope,
-		CreatedAt: now,
-		ExpiresAt: exp,
+		ID:         id,
+		Name:       name,
+		Prefix:     prefix,
+		Email:      strings.ToLower(p.Email),
+		Scope:      scope,
+		Bucket:     bucket,
+		PathPrefix: pathPrefix,
+		CreatedAt:  now,
+		ExpiresAt:  exp,
 	}, nil
 }
 
 func (s *Store) ListTokens(ctx context.Context, email string) ([]TokenRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, prefix, email, scope, created_at, expires_at, revoked_at
+SELECT id, name, prefix, email, scope, bucket, path_prefix, created_at, expires_at, revoked_at
 FROM tokens WHERE email = ? ORDER BY created_at DESC`, strings.ToLower(email))
 	if err != nil {
 		return nil, err
@@ -293,7 +315,7 @@ FROM tokens WHERE email = ? ORDER BY created_at DESC`, strings.ToLower(email))
 	for rows.Next() {
 		var r TokenRecord
 		var exp, rev sql.NullInt64
-		if err := rows.Scan(&r.ID, &r.Name, &r.Prefix, &r.Email, &r.Scope, &r.CreatedAt, &exp, &rev); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Prefix, &r.Email, &r.Scope, &r.Bucket, &r.PathPrefix, &r.CreatedAt, &exp, &rev); err != nil {
 			return nil, err
 		}
 		if exp.Valid {
@@ -332,11 +354,11 @@ func (s *Store) VerifyBearerToken(ctx context.Context, raw string) (*Principal, 
 	now := time.Now().Unix()
 
 	// 1. Personal tokens
-	var email, nameClaim, sub, rolesJSON, scope string
+	var email, nameClaim, sub, rolesJSON, scope, tokenBucket, tokenPath string
 	var exp, rev sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-SELECT email, name_claim, sub, roles_json, scope, expires_at, revoked_at
-FROM tokens WHERE token_hash = ?`, hash).Scan(&email, &nameClaim, &sub, &rolesJSON, &scope, &exp, &rev)
+SELECT email, name_claim, sub, roles_json, scope, bucket, path_prefix, expires_at, revoked_at
+FROM tokens WHERE token_hash = ?`, hash).Scan(&email, &nameClaim, &sub, &rolesJSON, &scope, &tokenBucket, &tokenPath, &exp, &rev)
 	if err == nil {
 		if rev.Valid {
 			return nil, ErrUnauthorized
@@ -346,7 +368,7 @@ FROM tokens WHERE token_hash = ?`, hash).Scan(&email, &nameClaim, &sub, &rolesJS
 		}
 		var roles []string
 		_ = json.Unmarshal([]byte(rolesJSON), &roles)
-		return &Principal{Email: email, Name: nameClaim, Sub: sub, Roles: roles, Scope: scope, Via: "bearer"}, nil
+		return &Principal{Email: email, Name: nameClaim, Sub: sub, Roles: roles, Scope: scope, TokenBucket: tokenBucket, TokenPath: tokenPath, Via: "bearer"}, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -711,6 +733,72 @@ func (s *Store) VerifyViewGrant(token string) (*ViewGrant, error) {
 		return nil, ErrExpired
 	}
 	return &g, nil
+}
+
+func migrateTokenScopeColumns(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(tokens)")
+	if err != nil {
+		return fmt.Errorf("inspect tokens table: %w", err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("inspect tokens table: %w", err)
+		}
+		have[strings.ToLower(name)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !have["bucket"] {
+		if _, err := db.Exec("ALTER TABLE tokens ADD COLUMN bucket TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate tokens.bucket: %w", err)
+		}
+	}
+	if !have["path_prefix"] {
+		if _, err := db.Exec("ALTER TABLE tokens ADD COLUMN path_prefix TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate tokens.path_prefix: %w", err)
+		}
+	}
+	return nil
+}
+
+var tokenBucketRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$`)
+
+func normalizeTokenScope(bucket, pathPrefix string) (string, string, error) {
+	bucket = strings.ToLower(strings.TrimSpace(bucket))
+	pathPrefix = strings.TrimSpace(pathPrefix)
+	if bucket != "" && !tokenBucketRe.MatchString(bucket) {
+		return "", "", fmt.Errorf("%w: invalid bucket slug", ErrBadRequest)
+	}
+	if pathPrefix == "" || pathPrefix == "/" {
+		pathPrefix = ""
+	} else {
+		if strings.ContainsRune(pathPrefix, 0) || strings.Contains(pathPrefix, "\\") {
+			return "", "", fmt.Errorf("%w: invalid path prefix", ErrBadRequest)
+		}
+		clean := path.Clean("/" + strings.TrimPrefix(pathPrefix, "/"))
+		if clean == "/" {
+			pathPrefix = ""
+		} else {
+			for _, seg := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
+				if seg == "" || seg == "." || seg == ".." || seg == ".stache" || seg == ".git" {
+					return "", "", fmt.Errorf("%w: invalid path prefix", ErrBadRequest)
+				}
+			}
+			pathPrefix = clean
+		}
+	}
+	if pathPrefix != "" && bucket == "" {
+		return "", "", fmt.Errorf("%w: bucket is required when path_prefix is set", ErrBadRequest)
+	}
+	return bucket, pathPrefix, nil
 }
 
 // --- Helpers ---

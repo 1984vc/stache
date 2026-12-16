@@ -9,6 +9,7 @@ import (
 
 	"github.com/1984vc/1984-stache/internal/guides"
 	"github.com/1984vc/1984-stache/internal/js"
+	"github.com/1984vc/1984-stache/internal/sqlitefs"
 )
 
 func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
@@ -62,23 +63,31 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 ## SQLite files in a bucket
 
 SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside a bucket. Agents can create, query, and update them in place:
-- Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"bucket": "team", "path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
-- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. All statements run inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Supports optimistic CAS on the database file sha256 and returns the new sha256.
-- In 'run_js' (MCP "bucket" argument), the 'sqlite' global provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. Host functions throw JS Error on failure; use try/catch if you need to handle errors in-script. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
+- Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"bucket": "team", "path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}. Add "sha": "<git commit SHA>" to query a historical snapshot (bucket admins only).
+- Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. All statements run inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Foreign keys are enforced by default (pass "foreign_keys": false only for table-rebuild migrations). Supports RETURNING clauses that return rows. Supports optimistic CAS on the database file sha256 and returns the new sha256.
+- Atomic batches: MCP 'sqlite_batch' or POST '/api/fs/sqlite/batch' with {"bucket":"team","path":"...","statements":[{"sql":"UPDATE ... RETURNING *","params":[...]}, ...]}. Every statement runs in one BEGIN IMMEDIATE transaction with optional CAS/create/foreign_keys. Prefer row-level optimistic locking (WHERE id=? AND version=?) inside a batch over whole-file CAS when concurrent people/agents edit different rows.
+- Schema introspection: MCP 'sqlite_schema' or GET '/api/fs/sqlite/schema?bucket=team&path=...' (add "&sha=<sha>" for history, bucket admins only) returns userVersion, tables (columns, PKs, foreign keys, indexes, row counts), views, and triggers in one call.
+- Semantic history diff: MCP 'sqlite_diff' or POST '/api/fs/sqlite/diff' with {"bucket":"team","path":"/crm/contacts.sqlite","to_sha":"...","from_sha":"...","tables":[],"max_changes":200}. Omit to_sha to diff against the working file; omit from_sha to diff against the parent commit (or latest commit touching the path for working-tree diffs). Returns schema changes plus per-table inserted/updated/deleted rows with exact column-level changes and full counts even when truncated. Bucket admins only; not exposed on the content origin.
+- Trusted actor attribution: every SQLite connection exposes read-only SQL functions stache_actor() (verified email or '') and stache_actor_via() ('cookie'|'bearer'|'view'|'dev'|'admin-token'). Use them in triggers for audit logs, for example: CREATE TRIGGER t_ai AFTER UPDATE ON t BEGIN INSERT INTO audit_log(actor, via, at) VALUES (stache_actor(), stache_actor_via(), datetime('now')); END;
+- In 'run_js' (MCP "bucket" argument), the 'sqlite' global provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?, opts?)' (supports RETURNING; opts {foreign_keys:false}), 'sqlite.batch(path, stmts, opts?)', and 'sqlite.tables(path)'. Host functions throw JS Error on failure; use try/catch if you need to handle errors in-script. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
 
 ## Concurrency & Scripting
 
 - File reads and stats return 'sha256' (and HTTP 'ETag').
 - Single-file writes ('write_file', 'edit_file', 'PUT /api/fs/file?bucket=team&path=/x') support optimistic CAS via 'expected_sha256' / 'If-Match' and 'create_only' / 'If-None-Match: *', returning '409 Conflict' with the current 'sha256' on mismatch.
-- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_js': a sandboxed JavaScript runtime (strict function body, synchronous APIs, native JSON) scoped to one bucket with 'fs' (read/write/delete/mkdir/exists/list/stat), 'csv' (parse/stringify), 'sqlite' (query/exec/tables), 'print', and 'console' globals running inside an optimistic transaction. Return a JSON-serializable value with 'return' (for example 'return rows.length;'); no Node APIs, modules, timers, or network are available.
+- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_js': a sandboxed JavaScript runtime (strict function body, synchronous APIs, native JSON) scoped to one bucket with 'fs' (read/write/delete/mkdir/exists/list/stat), 'csv' (parse/stringify), 'sqlite' (query/exec/batch/tables), 'print', and 'console' globals running inside an optimistic transaction. Return a JSON-serializable value with 'return' (for example 'return rows.length;'); no Node APIs, modules, timers, or network are available.
+- Live multiplayer sync: GET '/api/fs/watch?bucket=team&path=/crm' opens a Server-Sent Events stream (works on shell and content origins, respects share/view/token path scopes). Every mutation publishes {id, bucket, path, kind, sha256, updatedAt, actor}. Hosted HTML apps should listen with EventSource and refresh when sha256 differs.
 - Cross-bucket moves/copies require the caller to be an admin of both buckets: POST '/api/fs/move' or '/api/fs/copy' with {"from_bucket": "team", "from": "/x", "to_bucket": "mdp", "to": "/y"}. Moving a directory carries its share binding and SQLite state; copying skips bucket metadata.
+- Folder instructions: MCP 'get_context' loads every readable AGENTS.md from the bucket root down to a path (respecting token/share scopes); 'ls' includes a contextFiles hint.
+- Scoped tokens: personal tokens can be restricted to a bucket and/or path prefix when created. Scoped tokens cannot manage buckets/shares/tokens/OAuth, and path-scoped tokens cannot run scripts. Use least-privilege tokens for ingestion agents (for example bucket 'team', prefix '/crm').
 
 ## MCP Tools
 
 - Buckets & Guides: list_buckets, create_bucket, update_bucket, get_guide (returns the embedded stache-apps skill; also exposed as MCP resource stache://guides/apps)
+- Context: get_context(bucket, path)
 - Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
 - Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_js
-- SQLite files: sqlite_query, sqlite_exec
+- SQLite files: sqlite_query (live or historical sha), sqlite_exec (automatic transaction, FK enforcement, RETURNING), sqlite_batch, sqlite_diff (semantic commit/working-tree diff), sqlite_schema
 - Shares: share_directory (takes bucket + path + access; returns path-based URL), update_share, get_share, list_shares (takes bucket), unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
 
@@ -93,8 +102,12 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket
 - DELETE /api/fs?bucket=team&path=/x&recursive=1
 - POST /api/fs/js    {"bucket": "team", "code": "...", "dry_run": false}
-- POST /api/fs/sqlite/query {"bucket": "team", "path": "...", "sql": "SELECT ...", "params": []}
-- POST /api/fs/sqlite/exec  {"bucket": "team", "path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
+- POST /api/fs/sqlite/query {"bucket": "team", "path": "...", "sql": "SELECT ...", "params": [], "sha": "<optional commit>"}
+- POST /api/fs/sqlite/exec  {"bucket": "team", "path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "...", "foreign_keys": true}
+- POST /api/fs/sqlite/batch {"bucket": "team", "path": "...", "statements": [{"sql": "...", "params": []}], "create": false, "expected_sha256": "...", "foreign_keys": true}
+- POST /api/fs/sqlite/diff  {"bucket": "team", "path": "...", "from_sha": "...", "to_sha": "...", "tables": [], "max_changes": 200}  (shell origin, bucket admin)
+- GET  /api/fs/sqlite/schema?bucket=team&path=...&sha=... (live on shell/content; sha bucket-admin only)
+- GET  /api/fs/watch?bucket=team&path=/crm  (SSE change stream)
 - GET|POST /api/shares (list/create with {"bucket":"team","path":"/dir","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}), GET|PATCH|DELETE /api/shares/:slug
 - GET /s/:bucket/:path  rendered web viewer (markdown/directory/index); ?raw=1 raw markdown; ?view=files force directory listing
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
@@ -194,21 +207,31 @@ func (s *Server) handleFSJS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, id, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
 	if !ok {
+		return
+	}
+	if isScopedToken(id) && strings.TrimSpace(id.TokenPath) != "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Path-scoped tokens cannot run scripts."})
 		return
 	}
 	if strings.TrimSpace(body.Code) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "code is required"})
 		return
 	}
-	res, err := js.Run(r.Context(), b.Store, body.Code, js.Options{
+	ctx := sqlitefs.WithActor(r.Context(), sqlitefs.Actor{Email: id.Email, Name: id.Name, Via: id.Via})
+	res, err := js.Run(ctx, b.Store, body.Code, js.Options{
 		DryRun:  body.DryRun,
 		Timeout: time.Duration(body.TimeoutMS) * time.Millisecond,
 	})
 	if err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if !body.DryRun {
+		for _, st := range res.Written {
+			s.publishWatch(b.Slug, strings.TrimPrefix(st.Path, "/"), "js", st.SHA256, actorFromIdentity(id))
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }

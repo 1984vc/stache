@@ -17,14 +17,18 @@ Use this guide whenever you build a CRM, tracker, directory, dashboard, editoria
 2. **Self-discover `BUCKET` and `DIR` from `location.pathname`.** Never hardcode `/team/...` in JavaScript. Parse `/s/<bucket>/<dir>/` at runtime so the app keeps working if moved or copied to another folder or bucket.
 3. **Use Stache's same-origin APIs directly.** Pages hosted on Stache's content origin automatically send the viewer's auth cookie to:
    - `POST /api/fs/sqlite/query` — read-only SQL (`{ bucket, path, sql, params, max_rows }`)
-   - `POST /api/fs/sqlite/exec` — transactional writes (`{ bucket, path, sql, params, expected_sha256 }`)
+   - `POST /api/fs/sqlite/exec` — transactional writes (`{ bucket, path, sql, params, expected_sha256, foreign_keys? }`)
+   - `POST /api/fs/sqlite/batch` — multiple parameterized statements in one atomic transaction (`{ bucket, path, statements: [{sql, params}], expected_sha256?, foreign_keys? }`); supports `RETURNING`
+   - `GET /api/fs/sqlite/schema?bucket=<bucket>&path=<path>` — one-call schema metadata (tables, columns, PKs, FKs, indexes, row counts, `user_version`)
    - `GET /api/access?bucket=<bucket>&path=<dir>` — returns `{ canRead, canWrite, isAdmin }`
    - `GET /api/fs/list`, `GET|PUT /api/fs/file`, `DELETE /api/fs` — optional file/asset helpers
-4. **Send `X-Stache-CSRF: 1` on every mutating request** (`sqlite/exec`, `PUT`, `POST` mutations, `DELETE`). Read-only `sqlite/query` and `GET` calls do not need it.
-5. **Never send `BEGIN`, `COMMIT`, or `ROLLBACK` to `sqlite/exec`.** Stache already wraps every `sqlite/exec` call in an automatic transaction.
-6. **Use optimistic locking (`expected_sha256`).** Store the `sha256` returned by `sqlite/query` / `sqlite/exec`, pass it as `expected_sha256` on writes, and on `409 Conflict` reload fresh data and show a clear toast. Never silently clobber concurrent human or agent edits.
+   - `GET /api/fs/watch?bucket=<bucket>&path=<dir>` — Server-Sent Events stream of file/SQLite changes under a path
+4. **Send `X-Stache-CSRF: 1` on every mutating request** (`sqlite/exec`, `sqlite/batch`, `PUT`, `POST` mutations, `DELETE`). Read-only `sqlite/query`, `sqlite/schema`, and `GET` calls do not need it.
+5. **Never send `BEGIN`, `COMMIT`, or `ROLLBACK` to `sqlite/exec` or `sqlite/batch`.** Stache already wraps every call in an automatic transaction.
+6. **Use optimistic locking (`expected_sha256`) and prefer row-level locking with `sqlite/batch`.** Store the `sha256` returned by `sqlite/query` / `sqlite/exec` / `sqlite/batch`, pass it as `expected_sha256` on writes, and on `409 Conflict` reload fresh data and show a clear toast. For concurrent edits to different rows, prefer a batch with `UPDATE ... WHERE id = ? AND version = ? RETURNING *` and no whole-file `expected_sha256`: conflicting edits to the *same* row update 0 rows and can be surfaced cleanly without blocking unrelated edits.
 7. **Degrade cleanly to read-only.** Call `/api/access` on boot. Hide add/edit/delete controls when `!state.canWrite` so read-only share viewers get a clean, polished experience with no broken buttons.
 8. **Never use `alert()`, `confirm()`, or `prompt()`.** Use custom inline modals and bottom-right toast notifications (included in the starter kit below).
+9. **Subscribe to live updates.** Open an `EventSource` on `/api/fs/watch` for your folder and refresh when an event's `sha256` differs from your local state (included in the starter kit below).
 
 ---
 
@@ -34,6 +38,9 @@ Use this guide whenever you build a CRM, tracker, directory, dashboard, editoria
 - **No hardcoded domain lists in JS.** Put team members, statuses, or categories in a lookup table (e.g. `partners (name PRIMARY KEY, email, active INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0)`) so deactivating or adding someone never requires editing `index.html`.
 - **Separate provenance from human notes.** Keep bulk-import metadata in `import_notes TEXT` and keep `notes` / `context` strictly for real human/agent notes.
 - **Add SQL views and constraints.** Define clean `CREATE VIEW`s for common agent queries (automatically filtering `active = 1` where appropriate) and partial unique indexes (e.g. `CREATE UNIQUE INDEX ... ON contacts (org_id, lower(trim(email))) WHERE email IS NOT NULL AND trim(email) != ''`).
+- **Foreign keys are enforced by default.** Declare `REFERENCES` constraints and let SQLite reject orphans. Only pass `foreign_keys: false` for an explicit table-rebuild migration, then re-enable and run `PRAGMA foreign_key_check`.
+- **Audit actor attribution with triggers.** Stache exposes read-only SQL functions `stache_actor()` (verified email) and `stache_actor_via()` (`cookie`, `bearer`, `view`, `dev`) on every SQLite connection. Use an `AFTER INSERT/UPDATE/DELETE` trigger to write tamper-proof `audit_log` rows with the real human or agent identity.
+- **Version migrations.** Store the schema version in `PRAGMA user_version` and apply numbered migrations transactionally (for example via `sqlite/batch` or one `sqlite/exec` call).
 - **Load in parallel, filter in memory.** For apps with up to a few thousand rows, fetch the main tables in one `Promise.all([...])` and build `Map` indexes in memory so search, filter chips, sorting, and tab switches run at 0ms latency.
 
 ---
@@ -266,6 +273,23 @@ Adapt the schema, columns, tabs, and modals below to your domain. Keep the `:roo
     return data;
   }
 
+  async function sqlBatch(statements, expectedSha = state.sha256) {
+    const res = await fetch("/api/fs/sqlite/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Stache-CSRF": "1" },
+      body: JSON.stringify({ bucket: BUCKET, path: DB_PATH, statements, expected_sha256: expectedSha || undefined }),
+    });
+    const data = await res.json();
+    if (res.status === 409) {
+      toast("Data changed remotely — refreshing…");
+      await loadAll();
+      throw new Error("Conflict: database was updated elsewhere; refreshed.");
+    }
+    if (!res.ok) throw new Error(data.message || data.error || `Batch failed (${res.status})`);
+    if (data.sha256) state.sha256 = data.sha256;
+    return data;
+  }
+
   async function checkAccess() {
     try {
       const res = await fetch(`/api/access?bucket=${encodeURIComponent(BUCKET)}&path=${encodeURIComponent(DIR)}`);
@@ -317,6 +341,22 @@ Adapt the schema, columns, tabs, and modals below to your domain. Keep the `:roo
     if (e.key === "Escape") { $("modalBackdrop").classList.remove("open"); $("drawer").classList.add("hidden"); }
   });
 
+  // 5. Live multiplayer sync: refresh when a human or agent writes to this folder/DB
+  let refreshTimer = null;
+  const live = new EventSource(`/api/fs/watch?bucket=${encodeURIComponent(BUCKET)}&path=${encodeURIComponent(DIR)}`);
+  live.addEventListener("change", (ev) => {
+    try {
+      const change = JSON.parse(ev.data);
+      if (change.sha256 && change.sha256 === state.sha256) return;
+      if (document.querySelector(".modal-backdrop.open")) return;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(async () => {
+        await loadAll().catch(() => {});
+        toast("Updated live");
+      }, 120);
+    } catch {}
+  });
+
   (async () => {
     await checkAccess();
     await loadAll().catch((err) => toast(err.message));
@@ -331,7 +371,7 @@ Adapt the schema, columns, tabs, and modals below to your domain. Keep the `:roo
 
 ## 5. Verification Checklist Before Sharing
 
-1. Confirm the SQLite database exists at `<dir>/<name>.sqlite` and queries cleanly via `sqlite_query`.
+1. Confirm the SQLite database exists at `<dir>/<name>.sqlite` and queries cleanly via `sqlite_query` (inspect it with `sqlite_schema` if unsure).
 2. Confirm `index.html` contains **zero** hardcoded bucket/path strings, **zero** external CDN `<script>`/`<link>` tags, and **zero** `alert`/`confirm`/`prompt` calls.
-3. Confirm every write sends `X-Stache-CSRF: 1` and `expected_sha256`, and contains no `BEGIN`/`COMMIT`/`ROLLBACK`.
+3. Confirm every write sends `X-Stache-CSRF: 1` (plus `expected_sha256` for whole-file CAS or `WHERE version=?` row-level locking), contains no `BEGIN`/`COMMIT`/`ROLLBACK`, and listens to `/api/fs/watch` for live updates.
 4. Share the folder via `share_directory` (setting `access.write: true` if non-admin viewers should edit) and give the user the canonical URL `/s/<bucket>/<dir>/`.

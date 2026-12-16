@@ -166,6 +166,11 @@ function isEditableTextPath(p: string): boolean {
   return TEXT_EXTS.has(extOf(p));
 }
 
+function isSQLitePath(p: string): boolean {
+  const ext = extOf(p);
+  return ext === "sqlite" || ext === "sqlite3" || ext === "db";
+}
+
 function viewerUrl(bucket: string, rel: string, isDir = false): string {
   const enc = encodeFsPath(rel);
   return `/s/${encodeURIComponent(bucket)}${enc ? "/" + enc : ""}${isDir ? "/" : ""}`;
@@ -739,7 +744,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   let activeBucket: Bucket | null = null;
   let activePath = "/";
   let activeIsDir = true;
-  let activeMode: "preview" | "edit" | "raw" = "preview";
+  let activeMode: "preview" | "edit" | "raw" | "history" = "preview";
   let activeEditor: EditorHandle | null = null;
   let activeCodeDirty = false;
   let activeCodeSave: (() => Promise<void>) | null = null;
@@ -1255,24 +1260,30 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     } else {
       const isMd = isMarkdownPath(activePath);
       const isText = isEditableTextPath(activePath);
+      const isSqlite = isSQLitePath(activePath);
 
       if (activeMode === "edit") {
         statusPill = el("span", { class: "status-pill" }, "Ready");
         right.append(statusPill);
       }
 
-      if (isMd || isText) {
+      if (isMd || isText || isSqlite) {
         const seg = el("div", { class: "seg" });
-        const modes: { id: "preview" | "edit" | "raw"; label: string }[] = isMd
+        const modes: { id: "preview" | "edit" | "raw" | "history"; label: string }[] = isSqlite
           ? [
-              { id: "edit", label: "Edit" },
               { id: "preview", label: "Preview" },
-              { id: "raw", label: "Raw" },
+              { id: "history", label: "History" },
             ]
-          : [
-              { id: "preview", label: "Preview" },
-              { id: "edit", label: "Edit" },
-            ];
+          : isMd
+            ? [
+                { id: "edit", label: "Edit" },
+                { id: "preview", label: "Preview" },
+                { id: "raw", label: "Raw" },
+              ]
+            : [
+                { id: "preview", label: "Preview" },
+                { id: "edit", label: "Edit" },
+              ];
         for (const m of modes) {
           seg.append(
             el(
@@ -1334,6 +1345,116 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     }
 
     barEl.append(left, right);
+  }
+
+  async function renderSQLiteHistory(bucket: Bucket, filePath: string, host: HTMLElement) {
+    const scroll = el("div", { class: "canvas-scroll" });
+    const inner = el("div", { class: "canvas-inner" });
+    const title = el("div", { class: "folder-head" }, el("div", {}, el("h1", {}, "SQLite history"), el("div", { class: "sub mono" }, filePath)));
+    const layout = el("div", { style: "display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:16px;align-items:start" });
+    const commitsEl = el("div", { class: "card", style: "padding:8px" });
+    const diffEl = el("div", { class: "card", style: "min-width:0;overflow:auto" });
+    layout.append(commitsEl, diffEl);
+    inner.append(title, layout);
+    scroll.append(inner);
+    host.replaceChildren(scroll);
+
+    const loadDiff = async (sha: string) => {
+      diffEl.replaceChildren(el("div", { class: "muted", style: "padding:14px" }, "Loading diff…"));
+      try {
+        const res = await api<any>("/api/fs/sqlite/diff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bucket: bucket.slug, path: filePath, to_sha: sha }),
+        });
+        const parts: Node[] = [];
+        const head = el("div", { style: "padding:12px 14px;border-bottom:1px solid var(--border)" });
+        head.append(
+          el("strong", {}, `Changes: ${res.totalChanges ?? 0} row(s)`),
+          res.truncated ? el("span", { class: "badge", style: "margin-left:8px" }, "truncated") : null,
+        );
+        if (res.fromSha || res.toSha) {
+          head.append(el("div", { class: "muted mono", style: "font-size:11px;margin-top:4px" }, `${(res.fromSha || "empty").slice(0, 10)} → ${(res.toSha || "working").slice(0, 10)}`));
+        }
+        parts.push(head);
+        if (res.schema?.length) {
+          const box = el("div", { style: "padding:10px 14px;border-bottom:1px solid var(--border)" });
+          box.append(el("div", { class: "muted", style: "font-size:11px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:6px" }, "Schema"));
+          for (const sc of res.schema) {
+            box.append(el("div", { class: "mono", style: "font-size:12px;padding:2px 0" }, `${sc.change === "added" ? "+" : sc.change === "removed" ? "-" : "~"} ${sc.type} ${sc.name}`));
+          }
+          parts.push(box);
+        }
+        if (!res.tables?.length) {
+          parts.push(el("div", { class: "empty", style: "padding:20px" }, "No row changes."));
+        }
+        for (const td of res.tables) {
+          const sec = el("div", { style: "padding:10px 14px;border-bottom:1px solid var(--border)" });
+          sec.append(
+            el(
+              "div",
+              { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px" },
+              el("strong", { class: "mono" }, td.name),
+              el("span", { class: "badge pub" }, `+${td.insertedCount}`),
+              el("span", { class: "badge" }, `~${td.updatedCount}`),
+              el("span", { class: "badge danger" }, `-${td.deletedCount}`),
+              td.truncated ? el("span", { class: "badge" }, "truncated") : null,
+            ),
+          );
+          if (td.addedColumns?.length) sec.append(el("div", { class: "muted mono", style: "font-size:11px" }, `added columns: ${td.addedColumns.join(", ")}`));
+          if (td.removedColumns?.length) sec.append(el("div", { class: "muted mono", style: "font-size:11px" }, `removed columns: ${td.removedColumns.join(", ")}`));
+          for (const ch of td.changes || []) {
+            let text = "";
+            if (ch.type === "updated") {
+              const cols = Object.keys(ch.changes || {}).sort();
+              text = `~ ${JSON.stringify(ch.pk || {})}  ` + cols.map((c) => `${c}: ${JSON.stringify(ch.changes[c].from)} → ${JSON.stringify(ch.changes[c].to)}`).join("  ");
+            } else {
+              text = `${ch.type === "inserted" ? "+" : "-"} ${JSON.stringify(ch.row || {})}`;
+            }
+            sec.append(el("pre", { class: "mono", style: "margin:4px 0;font-size:12px;white-space:pre-wrap;word-break:break-word" }, text));
+          }
+          parts.push(sec);
+        }
+        diffEl.replaceChildren(...parts);
+      } catch (err: any) {
+        diffEl.replaceChildren(el("div", { class: "error", style: "margin:14px" }, err.message));
+      }
+    };
+
+    try {
+      const hist = await api<{ enabled: boolean; entries: { sha: string; shortSha: string; timestamp: string; message: string }[] }>(
+        `/api/history?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(filePath)}&limit=30`,
+      );
+      if (!hist.enabled || !hist.entries?.length) {
+        commitsEl.replaceChildren(el("div", { class: "empty", style: "padding:14px" }, hist.enabled ? "No commits for this database yet." : "Git history is disabled."));
+        diffEl.replaceChildren(el("div", { class: "empty", style: "padding:14px" }, "Nothing to diff."));
+        return;
+      }
+      const buttons: HTMLButtonElement[] = [];
+      for (const entry of hist.entries) {
+        const btn = el(
+          "button",
+          {
+            class: "btn ghost sm",
+            style: "display:block;width:100%;text-align:left;padding:8px;margin-bottom:4px",
+            onClick: () => {
+              for (const b of buttons) b.classList.remove("primary");
+              btn.classList.add("primary");
+              void loadDiff(entry.sha);
+            },
+          },
+          el("div", { class: "mono", style: "font-size:12px" }, entry.shortSha),
+          el("div", { style: "font-size:12px;white-space:normal" }, entry.message),
+          el("div", { class: "muted", style: "font-size:11px" }, new Date(entry.timestamp).toLocaleString()),
+        ) as HTMLButtonElement;
+        buttons.push(btn);
+        commitsEl.append(btn);
+      }
+      buttons[0]!.classList.add("primary");
+      void loadDiff(hist.entries[0]!.sha);
+    } catch (err: any) {
+      commitsEl.replaceChildren(el("div", { class: "error", style: "margin:14px" }, err.message));
+    }
   }
 
   async function renderCanvas() {
@@ -1524,7 +1645,12 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       return;
     }
 
-    // File view: Preview | Edit | Raw
+    // File view: Preview | Edit | Raw | SQLite History
+    if (activeMode === "history" && isSQLitePath(activePath)) {
+      await renderSQLiteHistory(bucket, activePath, bodyEl);
+      return;
+    }
+
     if (activeMode === "edit" && isMarkdownPath(activePath)) {
       try {
         activeEditor = await mountMarkdownEditor({
@@ -2135,38 +2261,70 @@ async function renderTokens(root: HTMLElement, user: User | null) {
   wrap.append(el("h2", { style: "margin-top:0" }, "Personal tokens"), slot);
 
   const nameInput = el("input", { class: "input", placeholder: "Token name (e.g. laptop CLI)" }) as HTMLInputElement;
+  const scopeSelect = el(
+    "select",
+    { class: "input" },
+    el("option", { value: "full" }, "Full"),
+    el("option", { value: "read" }, "Read-only"),
+  ) as HTMLSelectElement;
+  const bucketInput = el("input", { class: "input", placeholder: "Bucket (optional, e.g. team)" }) as HTMLInputElement;
+  const prefixInput = el("input", { class: "input", placeholder: "Path prefix (optional, e.g. /crm)" }) as HTMLInputElement;
   const createBtn = el(
     "button",
     {
       class: "btn primary",
       onClick: async () => {
-        const res = await api<{ token: string }>("/api/tokens", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: nameInput.value.trim() || "Personal token" }),
-        });
-        slot.replaceChildren(el("div", { class: "notice mono" }, `Copy now (shown once): ${res.token}`));
-        nameInput.value = "";
-        void loadList();
+        try {
+          const res = await api<{ token: string }>("/api/tokens", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: nameInput.value.trim() || "Personal token",
+              scope: scopeSelect.value,
+              bucket: bucketInput.value.trim(),
+              path_prefix: prefixInput.value.trim(),
+            }),
+          });
+          slot.replaceChildren(el("div", { class: "notice mono" }, `Copy now (shown once): ${res.token}`));
+          nameInput.value = "";
+          bucketInput.value = "";
+          prefixInput.value = "";
+          void loadList();
+        } catch (err: any) {
+          slot.replaceChildren(el("div", { class: "error" }, err.message));
+        }
       },
     },
     "Create token",
   );
-  wrap.append(el("div", { class: "row", style: "margin-bottom:16px" }, nameInput, createBtn));
+  wrap.append(
+    el(
+      "div",
+      { class: "row", style: "margin-bottom:16px;flex-wrap:wrap" },
+      nameInput,
+      scopeSelect,
+      bucketInput,
+      prefixInput,
+      createBtn,
+    ),
+    el("div", { class: "muted", style: "font-size:12px;margin:-8px 0 16px" }, "Optional bucket and path prefix restrict a token to one bucket/folder (path prefixes require a bucket)."),
+  );
 
   const listCard = el("div", { class: "card" });
   wrap.append(listCard);
 
   async function loadList() {
-    const res = await api<{ tokens: { id: string; name: string; prefix: string; revokedAt?: number }[] }>("/api/tokens");
+    const res = await api<{ tokens: { id: string; name: string; prefix: string; scope?: string; bucket?: string; pathPrefix?: string; revokedAt?: number }[] }>("/api/tokens");
     const tbody = el("tbody");
     for (const t of res.tokens) {
+      const scopeLabel = [t.scope || "full", t.bucket ? `bucket:${t.bucket}` : "", t.pathPrefix || ""].filter(Boolean).join(" · ");
       tbody.append(
         el(
           "tr",
           {},
           el("td", {}, t.name),
           el("td", { class: "mono muted" }, t.prefix + "..."),
+          el("td", {}, scopeLabel),
           el("td", {}, t.revokedAt ? el("span", { class: "badge" }, "revoked") : el("span", { class: "badge pub" }, "active")),
           el(
             "td",
@@ -2189,7 +2347,7 @@ async function renderTokens(root: HTMLElement, user: User | null) {
       );
     }
     if (res.tokens.length === 0) {
-      tbody.append(el("tr", {}, el("td", { colspan: 4, class: "empty" }, "No tokens yet.")));
+      tbody.append(el("tr", {}, el("td", { colspan: 5, class: "empty" }, "No tokens yet.")));
     }
     listCard.replaceChildren(el("table", {}, tbody));
   }

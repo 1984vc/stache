@@ -140,7 +140,7 @@ func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {
 }
 
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	b, _, ok := s.requireBucketAdminManagement(w, r, bucketFromQuery(r))
 	if !ok {
 		return
 	}
@@ -162,7 +162,7 @@ func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, id, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, id, ok := s.requireBucketAdminManagementMutation(w, r, body.Bucket)
 	if !ok {
 		return
 	}
@@ -206,7 +206,7 @@ func (s *Server) handleShareGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	if _, _, ok := s.requireBucketAdmin(w, r, b.Slug); !ok {
+	if _, _, ok := s.requireBucketAdminManagement(w, r, b.Slug); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(b, *sh)})
@@ -219,7 +219,7 @@ func (s *Server) handleSharePatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	_, id, ok := s.requireBucketAdminMutation(w, r, b.Slug)
+	_, id, ok := s.requireBucketAdminManagementMutation(w, r, b.Slug)
 	if !ok {
 		return
 	}
@@ -243,7 +243,7 @@ func (s *Server) handleShareDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	if _, _, ok := s.requireBucketAdminMutation(w, r, b.Slug); !ok {
+	if _, _, ok := s.requireBucketAdminManagementMutation(w, r, b.Slug); !ok {
 		return
 	}
 	removed, err := b.Store.Unshare(slug)

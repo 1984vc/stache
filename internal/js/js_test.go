@@ -214,3 +214,52 @@ throw new Error("boom");
 		t.Fatalf("expected fs rollback, got %q", string(names))
 	}
 }
+
+func TestJSSQLiteBatchReturningAndActor(t *testing.T) {
+	ctx := sqlitefs.WithActor(context.Background(), sqlitefs.Actor{Email: "ada@1984.vc", Via: "bearer"})
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	script := `
+sqlite.batch("/crm/vc.sqlite", [
+  { sql: "CREATE TABLE orgs (id INTEGER PRIMARY KEY, name TEXT)" },
+  { sql: "CREATE TABLE notes (id INTEGER PRIMARY KEY, org_id INTEGER REFERENCES orgs(id), actor TEXT)" },
+  { sql: "CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN UPDATE notes SET actor=stache_actor() WHERE id=NEW.id; END;" },
+  { sql: "INSERT INTO orgs(name) VALUES (?) RETURNING id, name", params: ["Acme"] },
+  { sql: "INSERT INTO notes(org_id) VALUES (?)", params: [1] }
+]);
+const ret = sqlite.exec("/crm/vc.sqlite", "INSERT INTO notes(org_id) VALUES (1) RETURNING id, org_id, 'x' AS tag");
+if (ret.rowCount !== 1 || ret.rows[0][2] !== "x") throw new Error("bad RETURNING: " + JSON.stringify(ret));
+const actorRow = sqlite.query("/crm/vc.sqlite", "SELECT actor FROM notes WHERE id = 1");
+if (actorRow.rows[0][0] !== "ada@1984.vc") throw new Error("bad actor: " + JSON.stringify(actorRow));
+const res = sqlite.batch("/crm/vc.sqlite", [
+  { sql: "UPDATE notes SET actor = actor || '!' WHERE id = 1 RETURNING id, actor" },
+  { sql: "INSERT INTO orgs(name) VALUES (?)", params: ["Beta"] }
+]);
+if (res.statements.length !== 2) throw new Error("bad batch");
+if (res.statements[0].rows[0][1] !== "ada@1984.vc!") throw new Error("bad batch RETURNING: " + JSON.stringify(res));
+return res.statements[1].lastInsertRowid;
+`
+	res, err := Run(ctx, st, script, Options{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Committed || res.Result != float64(2) {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	// FK violation rolls back the entire JS batch and staged file changes.
+	_, err = Run(ctx, st, `
+sqlite.batch("/crm/vc.sqlite", [
+  { sql: "INSERT INTO orgs(name) VALUES ('Gamma')" },
+  { sql: "INSERT INTO notes(org_id) VALUES (999)" }
+]);
+`, Options{})
+	if err == nil {
+		t.Fatalf("expected FK error from JS batch")
+	}
+	q, err := sqlitefs.Query(ctx, st, "crm/vc.sqlite", "SELECT count(*) FROM orgs", nil, 10)
+	if err != nil || fmt.Sprint(q.Rows[0][0]) != "2" {
+		t.Fatalf("expected rolled back orgs count 2, got %+v err=%v", q, err)
+	}
+}

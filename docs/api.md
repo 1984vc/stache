@@ -11,12 +11,14 @@ Credential families:
 | Credential | Transport | Notes |
 | --- | --- | --- |
 | Session cookie | `stache_session` cookie | Browser sign-in; `HttpOnly`, `SameSite=Lax`, `Secure` on https, 30-day opaque session hashed at rest. Mutations need `X-Stache-CSRF: 1` and matching `Origin`. |
-| Personal token | `Authorization: Bearer stache_…` | Created at `/settings/tokens`, `POST /api/tokens`, or device flow. Stored hashed. Scope defaults to `full`. |
+| Personal token | `Authorization: Bearer stache_…` | Created at `/settings/tokens`, `POST /api/tokens`, or device flow. Stored hashed. Scope defaults to `full`. May optionally be restricted to one bucket and/or path prefix. |
 | OAuth access token | `Authorization: Bearer stache_at_…` | 1-hour token issued by the OAuth 2.1 token endpoint for MCP clients. |
 | Static admin token | `Authorization: Bearer <STACHE_ADMIN_TOKEN>` | Local testing only; grants instance + bucket admin. Logs a warning at startup. |
 | Content view grant | `stache_view` cookie | 1-hour signed cookie issued by the content origin `/_open` handshake; scoped to one bucket + path prefix. |
 
 **Scopes:** `full` can mutate. Any of `read`, `readonly`, `read-only`, `read_only` is treated as read-only: it blocks mutations across HTTP, MCP tools, collab WebSockets, token creation/revocation, device approval, and OAuth consent.
+
+**Scoped tokens:** `POST /api/tokens` and `stache token create` accept optional `bucket` and `path_prefix` (e.g. `team` + `/crm`). A token with a bucket is confined to that bucket; a path prefix confines reads/writes/searches/viewer access to that folder and its descendants (`.stache`/`.git` prefixes are rejected). Scoped tokens cannot create/update buckets, manage shares, inspect history/diff, create/revoke tokens, approve devices, authorize OAuth apps, or manage other bucket-level settings. Path-prefixed tokens cannot run `run_js`; bucket-wide tokens may run scripts in their bucket.
 
 **CSRF:** cookie-authenticated and view-authenticated mutations require `X-Stache-CSRF: 1`; if an `Origin` header is present it must match the expected origin (shell origin on shell routes, content origin on content-origin view requests). Bearer requests do not need CSRF headers.
 
@@ -61,7 +63,7 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/activate`, `/settings/tokens` | none | Workspace HTML UI routes |
 | `GET` | `/api/auth/me` | optional | `{"authenticated":bool,"user":principal\|null}` |
 | `GET` | `/api/tokens` | cookie/bearer | List caller's personal tokens |
-| `POST` | `/api/tokens` | cookie/bearer (+ CSRF for cookie) | Create token: `{name, scope?, daysValid?}` |
+| `POST` | `/api/tokens` | cookie/bearer (+ CSRF for cookie) | Create token: `{name, scope?, daysValid?, bucket?, path_prefix?}` |
 | `DELETE` | `/api/tokens/{id}` | cookie/bearer (+ CSRF for cookie) | Revoke caller's token |
 | `POST` | `/api/device/start`, `/api/device/poll` | none | Device flow start/poll |
 | `POST` | `/api/device/approve` | cookie + CSRF | Approve device code |
@@ -85,8 +87,12 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
 | `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |
 | `POST` | `/api/fs/js` | bucket admin + CSRF | Run transactional JavaScript script |
-| `POST` | `/api/fs/sqlite/query` | path read | Read-only SQL query |
-| `POST` | `/api/fs/sqlite/exec` | path write + CSRF | Transactional SQL writes |
+| `POST` | `/api/fs/sqlite/query` | path read (or bucket admin for `sha`) | Read-only SQL query (live or historical commit) |
+| `POST` | `/api/fs/sqlite/exec` | path write + CSRF | Transactional SQL writes (FK on, RETURNING) |
+| `POST` | `/api/fs/sqlite/batch` | path write + CSRF | Atomic parameterized statement batch |
+| `POST` | `/api/fs/sqlite/diff` | bucket admin | Semantic SQLite schema/row diff (shell only) |
+| `GET` | `/api/fs/sqlite/schema` | path read (or bucket admin for `sha`) | Structured SQLite schema metadata |
+| `GET` | `/api/fs/watch` | path read | Server-Sent Events change stream |
 | `GET` | `/api/shares?bucket=` | bucket admin | List shares in bucket |
 | `POST` | `/api/shares` | bucket admin + CSRF | Create or update share on bucket path |
 | `GET`, `PATCH`, `DELETE` | `/api/shares/{slug}` | bucket admin (+ CSRF for mutations) | Read/update/unshare |
@@ -113,7 +119,8 @@ Only these routes are registered on the content origin when split:
 - `GET /_open` (view-grant handshake; sets `stache_view` cookie)
 - `GET /api/access`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/file` (+ `HEAD`)
 - `PUT /api/fs/file`, `POST /api/fs/dir`, `/api/fs/move`, `/api/fs/copy`, `DELETE /api/fs`
-- `POST /api/fs/sqlite/query`, `/api/fs/sqlite/exec`
+- `POST /api/fs/sqlite/query`, `/api/fs/sqlite/exec`, `/api/fs/sqlite/batch`
+- `GET /api/fs/sqlite/schema`, `/api/fs/watch` (SSE)
 - `GET /api/search`
 
 Shell-only endpoints (buckets, shares, tokens, state/comments/collab, history, JavaScript scripts, MCP, auth/OAuth) return `404` on the content origin. Requests to an unknown host on the dispatcher return `421`.
@@ -202,15 +209,58 @@ POST /api/fs/sqlite/query
 → {"path":"/crm/vc.sqlite","sha256":"...","columns":["name"],"rows":[["Ada"]],"rowCount":1,"truncated":false}
 ```
 
+Add `"sha": "<7-40 hex commit>"` to query a historical snapshot. That path requires bucket admin, rejects view grants and scoped tokens, and needs git history enabled.
+
 ```http
 POST /api/fs/sqlite/exec
-{"bucket":"team","path":"/crm/vc.sqlite","sql":"INSERT INTO partners (name) VALUES (?)","params":["Grace"],"create":false,"expected_sha256":"..."}
-→ {"path":"/crm/vc.sqlite","sha256":"...","size":123456,"rowsAffected":1,"lastInsertRowid":7}
+{"bucket":"team","path":"/crm/vc.sqlite","sql":"INSERT INTO partners (name) VALUES (?) RETURNING id, name","params":["Grace"],"create":false,"expected_sha256":"...","foreign_keys":true}
+→ {"path":"/crm/vc.sqlite","sha256":"...","size":123456,"rowsAffected":0,"lastInsertRowid":0,"columns":["id","name"],"rows":[[7,"Grace"]],"rowCount":1}
+```
+
+```http
+POST /api/fs/sqlite/batch
+{"bucket":"team","path":"/crm/vc.sqlite","statements":[
+  {"sql":"UPDATE partners SET name=? WHERE id=? AND version=? RETURNING *","params":["Ada",1,2]},
+  {"sql":"INSERT INTO audit_log(msg) VALUES (?)","params":["rename"]}
+],"expected_sha256":"...","create":false,"foreign_keys":true}
+→ {"path":"/crm/vc.sqlite","sha256":"...","size":123456,"statements":[{"columns":[...],"rows":[...],"rowCount":1,"rowsAffected":0,"lastInsertRowid":0},{"rowsAffected":1,"lastInsertRowid":9}]}
 ```
 
 - Read-only queries: 10s timeout, default 500 rows, max 5000, max SQL 64 KiB.
-- Execs wrap all statements in an automatic transaction; do not include `BEGIN`/`COMMIT`/`ROLLBACK`. `create: true` creates the DB (and parent dirs). `expected_sha256` enforces CAS; `""` means the file must not exist.
-- The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction/savepoint statements inside user SQL.
+- Execs and batches wrap statements in an automatic `BEGIN IMMEDIATE` transaction (15s timeout); do not include `BEGIN`/`COMMIT`/`ROLLBACK`. `create: true` creates the DB (and parent dirs). `expected_sha256` enforces CAS; `""` means the file must not exist. Batch accepts up to 200 statements.
+- Foreign keys are enforced by default (`foreign_keys: true`); pass `false` only when a migration must rebuild referenced tables.
+- Statements that return rows (`SELECT`, `PRAGMA`, `VALUES`, `EXPLAIN`, or `RETURNING`) include `columns`, `rows`, `rowCount`, and `truncated` (return rows are capped at 5000).
+- Every connection exposes read-only functions `stache_actor()` (caller email or empty) and `stache_actor_via()` (`cookie`, `bearer`, `view`, `dev`, `admin-token`) for audit triggers. Functions are registered per database handle, so concurrent requests never share identity.
+- The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction/savepoint statements inside user SQL. Read-only inspection connections also use `trusted_schema=OFF`; write connections allow trusted schema so triggers can call `stache_actor()`.
+- SQLite writes hold a shared bucket snapshot lock; git commits take the exclusive lock so auto-commits never capture a mid-transaction database. Journal/WAL/SHM files are gitignored.
+
+```http
+POST /api/fs/sqlite/diff
+{"bucket":"team","path":"/crm/vc.sqlite","to_sha":"<sha>","from_sha":"<optional sha>","tables":[],"max_changes":200,"include_schema":true}
+→ {"path":"/crm/vc.sqlite","fromSha":"...","toSha":"...","beforeSha256":"...","afterSha256":"...","schemaChanged":false,"tables":[{"name":"companies","insertedCount":1,"updatedCount":1,"deletedCount":0,"changes":[{"type":"updated","pk":{"id":1},"changes":{"stage":{"from":"lead","to":"partner"}}},{"type":"inserted","pk":{"id":2},"row":{"id":2,"name":"Beta","stage":"lead"}}],"truncated":false}],"totalChanges":2,"truncated":false}
+```
+
+- Shell origin only, bucket admin (view grants and scoped tokens denied). Compares SQLite schemas and rows semantically: schema objects added/removed/modified, per-table added/removed columns, inserted/deleted rows, and updated rows with only changed columns. Supports single/composite PKs, `WITHOUT ROWID`, and rowid fallback.
+- `to_sha` omitted compares the latest commit touching the path against the working file. `to_sha` present with `from_sha` omitted compares that commit against its first parent. `from_sha` without `to_sha` compares that commit against the working file.
+- `max_changes` defaults to 200 and caps stored row changes at 2000; per-table and total counts still reflect the full diff (`truncated: true` when changes were omitted).
+
+```http
+GET /api/fs/sqlite/schema?bucket=team&path=/crm/vc.sqlite
+→ {"path":"/crm/vc.sqlite","sha256":"...","userVersion":3,"tables":[{"name":"companies","sql":"CREATE TABLE ...","withoutRowId":false,"columns":[{"cid":0,"name":"id","type":"INTEGER","notNull":false,"default":null,"pk":1}],"primaryKey":["id"],"foreignKeys":[],"indexes":[...],"rowCount":12}],"views":[],"triggers":[]}
+```
+
+Available on shell and content origins for live reads; `&sha=<commit>` is bucket-admin only. Returns `PRAGMA user_version`, columns, PK, foreign keys, indexes, row counts, views, and triggers.
+
+```http
+GET /api/fs/watch?bucket=team&path=/crm
+Content-Type: text/event-stream
+
+id: 12
+event: change
+data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha256":"...","updatedAt":"...","actor":"you@example.com"}
+```
+
+- SSE stream on shell and content origins; requires path read access and respects share/view/token path scopes. Events are emitted for HTTP/MCP file writes, mkdir, moves/copies/deletes, `sqlite/exec`, `sqlite/batch`, `run_js` commits, and history restore. Slow subscribers drop the oldest buffered events; keepalive comments are sent every 25s. Anonymous viewers do not receive the `actor` field.
 
 ## Shares API
 
@@ -356,17 +406,20 @@ Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `r
 | --- | --- |
 | `get_guide` | `topic` (`apps`) |
 | `list_buckets`, `create_bucket`, `update_bucket` | bucket admin/instance admin rules; `slug`, `title`, `description`, `admins` |
-| `ls`, `stat`, `mkdir`, `rm` | `bucket`, `path` (+ `recursive` for `rm`) |
+| `ls`, `stat`, `mkdir`, `rm` | `bucket`, `path` (+ `recursive` for `rm`); `ls` returns `contextFiles` hint |
+| `get_context` | `bucket`, `path` — readable ancestor `AGENTS.md` files plus combined markdown |
 | `mv`, `cp` | `from`, `to`, optional `bucket` or `from_bucket`/`to_bucket`, `recursive` for `cp` |
 | `read_file`, `write_file`, `edit_file` | `bucket`, `path`; `write_file` supports `expected_sha256`, `create_only`; `edit_file` supports `old_text`, `new_text`, `replace_all`, `expected_sha256` |
 | `glob_files`, `grep_files` | `bucket`, `pattern`, `path`, `include`, `case_sensitive`, `literal`, `limit` |
 | `run_js` | `bucket`, `code`, `dry_run`, `timeout_ms` |
-| `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256` |
+| `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256`, `foreign_keys`; `sqlite_query` accepts historical `sha` |
+| `sqlite_batch` | `bucket`, `path`, `statements` (`[{sql, params}]`), `create`, `expected_sha256`, `foreign_keys` |
+| `sqlite_diff`, `sqlite_schema` | `bucket`, `path` (+ `from_sha`/`to_sha`/`tables`/`max_changes`/`include_schema`; schema accepts historical `sha`) |
 | `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `list_shares` takes `bucket` |
 | `get_state`, `put_state`, `patch_state`, `reset_state` | share `slug`, value/patch, optional `if_match` |
 | `list_comments`, `add_comment`, `resolve_comment` | share `slug`, `id`, `file`, `anchor`, `body`, `resolved` |
 
-Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkdir`, `mv`, `cp`, `rm`, `write_file`, `edit_file`, `run_js`, `sqlite_exec`, share/state/comment mutations) with an error mentioning read-only.
+Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkdir`, `mv`, `cp`, `rm`, `write_file`, `edit_file`, `run_js`, `sqlite_exec`, `sqlite_batch`, share/state/comment mutations) with an error mentioning read-only. Scoped tokens are enforced on every tool: bucket mismatches and paths outside the prefix are denied, path-scoped tokens cannot call `run_js`, and scoped tokens cannot manage buckets, shares, state/comments, `sqlite_diff`, historical queries, or schema history.
 
 ### OAuth 2.1 for MCP
 

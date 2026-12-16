@@ -37,7 +37,9 @@ There is no external database, queue, object store, or build service.
 | `internal/server/` | HTTP shell/content muxes, authz, FS/SQLite/share/state/history/search APIs, viewer templates, CSP, agent `/llms.txt` + `/cli` |
 | `internal/auth/` | Google OIDC + broker auth, sessions, personal tokens, device flow, OAuth 2.1 AS/DCR, signed view grants |
 | `internal/mcp/` | Streamable HTTP MCP server at `/mcp`: JSON-RPC 2.0, resources, tools, read-only scope enforcement |
-| `internal/sqlitefs/` | Sandboxed SQLite query/exec on user database files with authorizer policies and CAS |
+| `internal/sqlitefs/` | Sandboxed SQLite query/exec/batch, semantic diff, schema introspection, per-operation authorizer and actor functions, CAS |
+| `internal/fslock/` | Shared/exclusive per-bucket lock coordinating SQLite writes with git snapshots |
+| `internal/watch/` | In-process pub/sub hub behind the `/api/fs/watch` SSE endpoint |
 | `internal/js/` | Sandboxed JavaScript runtime (goja) with transactional `fs`, `csv`, `sqlite` bindings |
 | `internal/history/` | Per-bucket git repository, snapshots, log/show/restore |
 | `internal/search/` | `ripgrep` (or Go fallback) content search with hidden-path exclusions |
@@ -198,17 +200,21 @@ All paths are bucket-relative and normalized by `store.CleanPath`. `.stache`, `.
 - **Share access**: a share applies uniformly to its directory subtree. `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab). Non-admins cannot delete or move the shared root.
 - **State write**: `state.write` is separate from file/share write and is checked for state PUT/PATCH/DELETE.
 - **View grant**: signed content-origin view identity restricted to one bucket + path prefix and never `.stache`.
-- **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management).
+- **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management). Optional bucket/path scopes restrict tokens to one folder/bucket and block management/scripts/history.
 
 Cookie and view mutations require same-origin `Origin` (if present) plus `X-Stache-CSRF: 1`; Bearer requests skip CSRF but still enforce scope and permissions.
 
 ## SQLite files
 
-`internal/sqlitefs` operates on ordinary `.sqlite`/`.db` files in a bucket with a dedicated driver `stache-sqlite` and a per-connection authorizer:
+`internal/sqlitefs` operates on ordinary `.sqlite`/`.db` files in a bucket with a private per-operation `modernc.org/sqlite` driver carrying an authorizer and actor-scoped SQL functions:
 
-- **Query** (`/api/fs/sqlite/query`, MCP `sqlite_query`): read-only authorizer, `_query_only=1`, `_defensive=1`, `trusted_schema=OFF`, read-only pragmas allowlist, 10s timeout, default 500 rows / max 5000, max SQL 64 KiB. Returns columns, rows, rowCount, truncated, file sha256.
-- **Exec** (`/api/fs/sqlite/exec`, MCP `sqlite_exec`): rw authorizer that permits writes but denies `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, nested transactions/savepoints, and `VACUUM INTO`; wraps user statements in an explicit `BEGIN IMMEDIATE`/`COMMIT` transaction (15s timeout), supports `create: true`, and optimistic CAS via `expected_sha256` (or `""` to require non-existence). Returns new sha256, size, rowsAffected, lastInsertRowid.
-- **JavaScript** (`run_js` / `/api/fs/js`): staged store transaction with `fs`, `csv`, and `sqlite` globals. All file writes/deletes/mkdirs and SQLite changes validate read hashes and commit atomically or roll back on error/conflict. Default timeout 5s, max 15s, input SQL validated (no transaction statements, no attach/load/vacuum into).
+- **Query** (`/api/fs/sqlite/query`, MCP `sqlite_query`): read-only authorizer, `_query_only=1`, `_defensive=1`, `trusted_schema=OFF`, read-only pragmas allowlist, 10s timeout, default 500 rows / max 5000, max SQL 64 KiB. Returns columns, rows, rowCount, truncated, file sha256. Optional `sha` queries a historical commit (bucket admin).
+- **Exec/Batch** (`/api/fs/sqlite/exec`, `/api/fs/sqlite/batch`, MCP `sqlite_exec`/`sqlite_batch`): rw authorizer that permits writes but denies `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, nested transactions/savepoints, and `VACUUM INTO`; wraps user statements in an explicit `BEGIN IMMEDIATE`/`COMMIT` transaction (15s timeout), supports `create: true`, optimistic CAS via `expected_sha256`, foreign keys on by default (`foreign_keys: false` opt-out for migrations), and `RETURNING` rows. SQLite writes take a shared bucket lock while git commits take an exclusive lock.
+- **Diff/Schema** (`/api/fs/sqlite/diff`, `/api/fs/sqlite/schema`, MCP `sqlite_diff`/`sqlite_schema`): pure-Go semantic diff via temporary read-only handles (schema DDL, added/removed columns, inserted/deleted/updated rows with PK/composite PK/WITHOUT ROWID/rowid fallback, bounded change list with full counts) and one-call schema metadata (`user_version`, columns, PKs, FKs, indexes, row counts, views, triggers).
+- **Actor functions**: each per-operation driver registers read-only `stache_actor()` and `stache_actor_via()` capturing the request identity, so triggers can write tamper-proof audit rows with zero cross-request state.
+- **Watch** (`/api/fs/watch`): in-process SSE hub keyed by bucket emits `{id,bucket,path,kind,sha256,updatedAt,actor}` for HTTP/MCP mutations and history restore, with path/view/share/token scoping and non-blocking slow-subscriber coalescing.
+- **Scoped tokens**: personal tokens may carry `bucket` and `path_prefix`; token bucket/path checks are enforced across HTTP, MCP, viewer, search, SQLite, state/comments/collab, while management routes/OAuth/device flow/history/scripts reject scoped tokens.
+- **JavaScript** (`run_js` / `/api/fs/js`): staged store transaction with `fs`, `csv`, and `sqlite` (`query`/`exec`/`batch`/`tables`) globals. All file writes/deletes/mkdirs and SQLite changes validate read hashes and commit atomically or roll back on error/conflict. Default timeout 5s, max 15s, input SQL validated (no transaction statements, no attach/load/vacuum into).
 
 ## JavaScript runtime
 

@@ -12,14 +12,16 @@ import (
 )
 
 type Identity struct {
-	Email      string   `json:"email"`
-	Name       string   `json:"name"`
-	Sub        string   `json:"sub"`
-	Roles      []string `json:"roles"`
-	Scope      string   `json:"scope,omitempty"`
-	Via        string   `json:"via"` // "cookie", "bearer", "dev", "view", "admin-token"
-	ViewBucket string   `json:"viewBucket,omitempty"`
-	ViewPath   string   `json:"viewPath,omitempty"`
+	Email       string   `json:"email"`
+	Name        string   `json:"name"`
+	Sub         string   `json:"sub"`
+	Roles       []string `json:"roles"`
+	Scope       string   `json:"scope,omitempty"`
+	Via         string   `json:"via"` // "cookie", "bearer", "dev", "view", "admin-token"
+	ViewBucket  string   `json:"viewBucket,omitempty"`
+	ViewPath    string   `json:"viewPath,omitempty"`
+	TokenBucket string   `json:"tokenBucket,omitempty"`
+	TokenPath   string   `json:"tokenPath,omitempty"`
 }
 
 type Authenticator func(r *http.Request) *Identity
@@ -46,14 +48,16 @@ func principalToIdentity(p *auth.Principal) *Identity {
 		return nil
 	}
 	return &Identity{
-		Email:      p.Email,
-		Name:       p.Name,
-		Sub:        p.Sub,
-		Roles:      p.Roles,
-		Scope:      p.Scope,
-		Via:        p.Via,
-		ViewBucket: p.ViewBucket,
-		ViewPath:   p.ViewPath,
+		Email:       p.Email,
+		Name:        p.Name,
+		Sub:         p.Sub,
+		Roles:       p.Roles,
+		Scope:       p.Scope,
+		Via:         p.Via,
+		ViewBucket:  p.ViewBucket,
+		ViewPath:    p.ViewPath,
+		TokenBucket: p.TokenBucket,
+		TokenPath:   p.TokenPath,
 	}
 }
 
@@ -75,6 +79,45 @@ func viewScopeAllows(b *buckets.Bucket, id *Identity, rel string) bool {
 	return rel == prefix || strings.HasPrefix(rel, prefix+"/")
 }
 
+func isScopedToken(id *Identity) bool {
+	return id != nil && (strings.TrimSpace(id.TokenBucket) != "" || strings.TrimSpace(id.TokenPath) != "")
+}
+
+func pathPrefixAllows(prefix, rel string) bool {
+	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if prefix == "" {
+		return true
+	}
+	rel = strings.Trim(strings.TrimSpace(rel), "/")
+	if rel == "" {
+		return false
+	}
+	return rel == prefix || strings.HasPrefix(rel, prefix+"/")
+}
+
+// tokenBucketAllows enforces a bucket-scoped token's bucket boundary.
+func tokenBucketAllows(id *Identity, b *buckets.Bucket) bool {
+	if id == nil || strings.TrimSpace(id.TokenBucket) == "" {
+		return true
+	}
+	if b == nil {
+		return false
+	}
+	return strings.EqualFold(id.TokenBucket, b.Slug)
+}
+
+// tokenPathAllows enforces a path-scoped token's folder boundary.
+func tokenPathAllows(id *Identity, rel string) bool {
+	if id == nil || strings.TrimSpace(id.TokenPath) == "" {
+		return true
+	}
+	return pathPrefixAllows(id.TokenPath, rel)
+}
+
+func tokenScopeAllowsPath(id *Identity, b *buckets.Bucket, rel string) bool {
+	return tokenBucketAllows(id, b) && tokenPathAllows(id, rel)
+}
+
 func scopeIsReadOnly(scope string) bool {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "read", "readonly", "read-only", "read_only":
@@ -92,6 +135,9 @@ func (s *Server) isAdmin(id *Identity) bool {
 	if id.Via == "admin-token" {
 		return true
 	}
+	if isScopedToken(id) {
+		return false
+	}
 	if id.Email == "" || len(s.cfg.AdminEmails) == 0 {
 		return false
 	}
@@ -108,6 +154,9 @@ func (s *Server) isAdmin(id *Identity) bool {
 // local-testing admin token is a superuser for every bucket.
 func (s *Server) isBucketAdmin(b *buckets.Bucket, id *Identity) bool {
 	if b == nil || id == nil {
+		return false
+	}
+	if !tokenBucketAllows(id, b) {
 		return false
 	}
 	if id.Via == "admin-token" {
@@ -162,20 +211,29 @@ func accessAllows(a store.Access, id *Identity) bool {
 }
 
 func (s *Server) canReadShare(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
+		return false
+	}
 	if s.isBucketAdmin(b, id) {
 		return true
 	}
-	return sh != nil && accessAllows(sh.Access, id)
+	return accessAllows(sh.Access, id)
 }
 
 func (s *Server) canWriteShare(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
+		return false
+	}
 	if s.isBucketAdmin(b, id) {
 		return true
 	}
-	return sh != nil && sh.Access.Write && accessAllows(sh.Access, id)
+	return sh.Access.Write && accessAllows(sh.Access, id)
 }
 
 func (s *Server) canWriteState(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
+		return false
+	}
 	if s.canWriteShare(b, sh, id) {
 		return true
 	}
@@ -214,7 +272,7 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 			writeStoreError(w, err)
 			return nil, nil, "", false, false
 		}
-		if !viewScopeAllows(b, id, rel) {
+		if !viewScopeAllows(b, id, rel) || !tokenScopeAllowsPath(id, b, rel) {
 			s.writeAccessDenied(w, id)
 			return nil, nil, "", false, false
 		}
@@ -231,11 +289,19 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 			writeStoreError(w, err)
 			return nil, nil, "", false, false
 		}
+		if !tokenPathAllows(id, rel) {
+			s.writeAccessDenied(w, id)
+			return nil, nil, "", false, false
+		}
 		return b, id, rel, true, true
 	}
 	rel, err := store.CleanPath(rawPath, allowRoot)
 	if err != nil {
 		writeStoreError(w, err)
+		return nil, nil, "", false, false
+	}
+	if !tokenScopeAllowsPath(id, b, rel) {
+		s.writeAccessDenied(w, id)
 		return nil, nil, "", false, false
 	}
 	sh := b.Store.ShareForPath(rel)
@@ -263,7 +329,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 			writeStoreError(w, err)
 			return nil, nil, "", false, false
 		}
-		if !viewScopeAllows(b, id, rel) {
+		if !viewScopeAllows(b, id, rel) || !tokenScopeAllowsPath(id, b, rel) {
 			s.writeAccessDenied(w, id)
 			return nil, nil, "", false, false
 		}
@@ -283,11 +349,19 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 			writeStoreError(w, err)
 			return nil, nil, "", false, false
 		}
+		if !tokenPathAllows(id, rel) {
+			s.writeAccessDenied(w, id)
+			return nil, nil, "", false, false
+		}
 		return b, id, rel, true, true
 	}
 	rel, err := store.CleanPath(rawPath, allowRoot)
 	if err != nil {
 		writeStoreError(w, err)
+		return nil, nil, "", false, false
+	}
+	if !tokenScopeAllowsPath(id, b, rel) {
+		s.writeAccessDenied(w, id)
 		return nil, nil, "", false, false
 	}
 	sh := b.Store.ShareForPath(rel)
@@ -405,6 +479,32 @@ func (s *Server) requireBucketAdminMutation(w http.ResponseWriter, r *http.Reque
 	return b, id, true
 }
 
+// requireBucketAdminManagement rejects scoped tokens from bucket-level
+// administration endpoints (shares, history, scripts, bucket metadata).
+func (s *Server) requireBucketAdminManagement(w http.ResponseWriter, r *http.Request, bucketSlug string) (*buckets.Bucket, *Identity, bool) {
+	b, id, ok := s.requireBucketAdmin(w, r, bucketSlug)
+	if !ok {
+		return nil, nil, false
+	}
+	if isScopedToken(id) || id.Via == "view" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Scoped tokens and view grants cannot manage bucket-level settings."})
+		return nil, nil, false
+	}
+	return b, id, true
+}
+
+func (s *Server) requireBucketAdminManagementMutation(w http.ResponseWriter, r *http.Request, bucketSlug string) (*buckets.Bucket, *Identity, bool) {
+	b, id, ok := s.requireBucketAdminMutation(w, r, bucketSlug)
+	if !ok {
+		return nil, nil, false
+	}
+	if isScopedToken(id) || id.Via == "view" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Scoped tokens and view grants cannot manage bucket-level settings."})
+		return nil, nil, false
+	}
+	return b, id, true
+}
+
 // requireBucketManager allows either the bucket's own admins or instance admins
 // (for bucket metadata and admin-list management).
 func (s *Server) requireBucketManager(w http.ResponseWriter, r *http.Request, bucketSlug string, mutation bool) (*buckets.Bucket, *Identity, bool) {
@@ -418,7 +518,7 @@ func (s *Server) requireBucketManager(w http.ResponseWriter, r *http.Request, bu
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bucket_not_found", "message": "Bucket not found."})
 		return nil, nil, false
 	}
-	if !s.isBucketAdmin(b, id) {
+	if !s.isBucketAdmin(b, id) || isScopedToken(id) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Bucket admin access required."})
 		return nil, nil, false
 	}

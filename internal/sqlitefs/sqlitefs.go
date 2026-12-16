@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -19,17 +20,44 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/1984vc/1984-stache/internal/fslock"
 	"github.com/1984vc/1984-stache/internal/store"
 	"modernc.org/sqlite"
 )
 
 const (
-	maxSQLBytes    = 64 * 1024
-	defaultMaxRows = 500
-	maxMaxRows     = 5000
-	queryTimeout   = 10 * time.Second
-	execTimeout    = 15 * time.Second
+	maxSQLBytes        = 64 * 1024
+	maxBatchStatements = 200
+	defaultMaxRows     = 500
+	maxMaxRows         = 5000
+	queryTimeout       = 10 * time.Second
+	execTimeout        = 15 * time.Second
 )
+
+type ExecOptions struct {
+	// ForeignKeys controls PRAGMA foreign_keys for this operation. Nil means
+	// enabled (the default). Set false for schema migrations that rebuild
+	// referenced tables and need FK enforcement temporarily suspended.
+	ForeignKeys *bool
+}
+
+func (o ExecOptions) foreignKeysEnabled() bool {
+	return o.ForeignKeys == nil || *o.ForeignKeys
+}
+
+type Statement struct {
+	SQL    string `json:"sql"`
+	Params []any  `json:"params,omitempty"`
+}
+
+type StatementResult struct {
+	Columns         []string `json:"columns,omitempty"`
+	Rows            [][]any  `json:"rows,omitempty"`
+	RowCount        int      `json:"rowCount,omitempty"`
+	RowsAffected    int64    `json:"rowsAffected"`
+	LastInsertRowID int64    `json:"lastInsertRowid"`
+	Truncated       bool     `json:"truncated,omitempty"`
+}
 
 type QueryResult struct {
 	Path      string   `json:"path,omitempty"`
@@ -41,47 +69,28 @@ type QueryResult struct {
 }
 
 type ExecResult struct {
-	Path            string `json:"path,omitempty"`
-	SHA256          string `json:"sha256"`
-	Size            int64  `json:"size"`
-	RowsAffected    int64  `json:"rowsAffected"`
-	LastInsertRowID int64  `json:"lastInsertRowid"`
+	Path            string   `json:"path,omitempty"`
+	SHA256          string   `json:"sha256"`
+	Size            int64    `json:"size"`
+	RowsAffected    int64    `json:"rowsAffected"`
+	LastInsertRowID int64    `json:"lastInsertRowid"`
+	Columns         []string `json:"columns,omitempty"`
+	Rows            [][]any  `json:"rows,omitempty"`
+	RowCount        int      `json:"rowCount,omitempty"`
+	Truncated       bool     `json:"truncated,omitempty"`
+}
+
+type BatchResult struct {
+	Path       string            `json:"path,omitempty"`
+	SHA256     string            `json:"sha256"`
+	Size       int64             `json:"size"`
+	Statements []StatementResult `json:"statements"`
 }
 
 var (
 	locksMu   sync.Mutex
 	pathLocks = map[string]*sync.Mutex{}
-
-	sqliteDriverOnce sync.Once
 )
-
-const sqliteDriverName = "stache-sqlite"
-
-// ensureSQLiteDriver registers an isolated SQLite driver whose connections
-// always install an authorizer policy selected by the DSN's _stache_authz
-// parameter ("ro" or "rw"). This prevents user SQL from attaching external
-// database files, escaping transactions, or running dangerous pragmas.
-func ensureSQLiteDriver() {
-	sqliteDriverOnce.Do(func() {
-		drv := &sqlite.Driver{}
-		drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
-			u, err := url.Parse(dsn)
-			if err != nil {
-				return fmt.Errorf("invalid sqlite dsn: %w", err)
-			}
-			policy := u.Query().Get("_stache_authz")
-			if policy != "ro" && policy != "rw" {
-				return errors.New("sqlite connection missing authorizer policy")
-			}
-			reg, ok := conn.(sqlite.AuthorizerRegisterer)
-			if !ok {
-				return errors.New("sqlite driver does not support authorizers")
-			}
-			return reg.RegisterAuthorizer(authorizerFor(policy == "ro", false))
-		})
-		sql.Register(sqliteDriverName, drv)
-	})
-}
 
 // readOnlyPragmas are introspection pragmas safe to allow for SQLite apps.
 var readOnlyPragmas = map[string]bool{
@@ -166,6 +175,54 @@ func lockPath(abs string) func() {
 	return m.Unlock
 }
 
+type sqliteConnector struct {
+	drv *sqlite.Driver
+	dsn string
+}
+
+func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.drv.Open(c.dsn)
+}
+
+func (c *sqliteConnector) Driver() driver.Driver { return c.drv }
+
+// openDB opens a private SQLite driver whose authorizer and stache_actor SQL
+// functions are scoped to this database handle only. No process-global driver
+// state is shared between requests.
+func openDB(abs string, q url.Values, readOnly bool, actor Actor) (*sql.DB, error) {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		reg, ok := conn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return errors.New("sqlite driver does not support authorizers")
+		}
+		return reg.RegisterAuthorizer(authorizerFor(readOnly, false))
+	})
+	email := actor.Email
+	via := actor.Via
+	if err := drv.RegisterFunction("stache_actor", &sqlite.FunctionImpl{
+		NArgs: 0,
+		Scalar: func(_ *sqlite.FunctionContext, _ []driver.Value) (driver.Value, error) {
+			return email, nil
+		},
+	}); err != nil {
+		return nil, err
+	}
+	if err := drv.RegisterFunction("stache_actor_via", &sqlite.FunctionImpl{
+		NArgs: 0,
+		Scalar: func(_ *sqlite.FunctionContext, _ []driver.Value) (driver.Value, error) {
+			return via, nil
+		},
+	}); err != nil {
+		return nil, err
+	}
+	dsn := openDSN(abs, q)
+	return sql.OpenDB(&sqliteConnector{drv: drv, dsn: dsn}), nil
+}
+
 // Query runs a read-only SQL query against an existing SQLite file in the store.
 func Query(ctx context.Context, st *store.Store, rawPath, sqlText string, params []any, maxRows int) (QueryResult, error) {
 	rel, err := store.CleanPath(rawPath, false)
@@ -197,7 +254,7 @@ func Query(ctx context.Context, st *store.Store, rawPath, sqlText string, params
 	}
 	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	res, err := queryFile(qctx, abs, sqlText, params, maxRows)
+	res, err := queryFile(qctx, abs, sqlText, params, maxRows, ActorFromContext(ctx))
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -210,6 +267,11 @@ func Query(ctx context.Context, st *store.Store, rawPath, sqlText string, params
 // against a SQLite file. It can create the file when create is true and supports
 // optimistic concurrency via expectedSHA (use "" to require non-existence).
 func Exec(ctx context.Context, st *store.Store, rawPath, sqlText string, params []any, create bool, expectedSHA *string) (ExecResult, error) {
+	return ExecWithOptions(ctx, st, rawPath, sqlText, params, create, expectedSHA, ExecOptions{})
+}
+
+// ExecWithOptions is Exec with per-operation options.
+func ExecWithOptions(ctx context.Context, st *store.Store, rawPath, sqlText string, params []any, create bool, expectedSHA *string, opts ExecOptions) (ExecResult, error) {
 	rel, err := store.CleanPath(rawPath, false)
 	if err != nil {
 		return ExecResult{}, err
@@ -222,43 +284,24 @@ func Exec(ctx context.Context, st *store.Store, rawPath, sqlText string, params 
 		return ExecResult{}, err
 	}
 
+	rootUnlock := fslock.RLock(st.Root())
+	defer rootUnlock()
 	unlock := lockPath(abs)
 	defer unlock()
 
-	actual, exists, err := fileSHA(abs)
+	exists, err := checkWriteTarget(abs, create, expectedSHA, rel)
 	if err != nil {
 		return ExecResult{}, err
 	}
-	if exists {
-		info, err := os.Stat(abs)
-		if err != nil {
-			return ExecResult{}, err
-		}
-		if info.IsDir() {
-			return ExecResult{}, fmt.Errorf("%w: path is a directory", store.ErrBadRequest)
-		}
-	}
-	if !exists && !create {
-		return ExecResult{}, store.ErrNotFound
-	}
-	if expectedSHA != nil && actual != *expectedSHA {
-		return ExecResult{}, &store.ConflictError{Path: rel, Expected: *expectedSHA, Actual: actual}
-	}
 	if !exists {
-		parent := ""
-		if i := strings.LastIndex(rel, "/"); i >= 0 {
-			parent = rel[:i]
-		}
-		if parent != "" {
-			if err := st.MkdirAll(parent); err != nil {
-				return ExecResult{}, err
-			}
+		if err := mkdirParent(st, rel); err != nil {
+			return ExecResult{}, err
 		}
 	}
 
 	ectx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
-	res, err := execAbs(ectx, abs, exists, sqlText, params)
+	results, err := execStatementsAbs(ectx, abs, exists, ActorFromContext(ctx), opts.foreignKeysEnabled(), []Statement{{SQL: sqlText, Params: params}})
 	if err != nil {
 		if !exists {
 			_ = os.Remove(abs)
@@ -266,8 +309,123 @@ func Exec(ctx context.Context, st *store.Store, rawPath, sqlText string, params 
 		}
 		return ExecResult{}, err
 	}
-	res.Path = "/" + rel
+	res, err := resultForFile("/"+rel, abs, results[0])
+	if err != nil {
+		return ExecResult{}, err
+	}
 	return res, nil
+}
+
+// Batch executes a slice of parameterized statements inside a single automatic
+// BEGIN IMMEDIATE transaction. Every statement commits or all roll back.
+func Batch(ctx context.Context, st *store.Store, rawPath string, stmts []Statement, create bool, expectedSHA *string, opts ExecOptions) (BatchResult, error) {
+	rel, err := store.CleanPath(rawPath, false)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	abs, err := st.AbsPath(rel)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	if err := validateBatch(stmts); err != nil {
+		return BatchResult{}, err
+	}
+
+	rootUnlock := fslock.RLock(st.Root())
+	defer rootUnlock()
+	unlock := lockPath(abs)
+	defer unlock()
+
+	exists, err := checkWriteTarget(abs, create, expectedSHA, rel)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	if !exists {
+		if err := mkdirParent(st, rel); err != nil {
+			return BatchResult{}, err
+		}
+	}
+
+	ectx, cancel := context.WithTimeout(ctx, execTimeout)
+	defer cancel()
+	results, err := execStatementsAbs(ectx, abs, exists, ActorFromContext(ctx), opts.foreignKeysEnabled(), stmts)
+	if err != nil {
+		if !exists {
+			_ = os.Remove(abs)
+			_ = os.Remove(abs + "-journal")
+		}
+		return BatchResult{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	sha, _, err := fileSHA(abs)
+	if err != nil {
+		return BatchResult{}, err
+	}
+	return BatchResult{
+		Path:       "/" + rel,
+		SHA256:     sha,
+		Size:       info.Size(),
+		Statements: results,
+	}, nil
+}
+
+func checkWriteTarget(abs string, create bool, expectedSHA *string, rel string) (bool, error) {
+	actual, exists, err := fileSHA(abs)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		info, err := os.Stat(abs)
+		if err != nil {
+			return false, err
+		}
+		if info.IsDir() {
+			return false, fmt.Errorf("%w: path is a directory", store.ErrBadRequest)
+		}
+	}
+	if !exists && !create {
+		return false, store.ErrNotFound
+	}
+	if expectedSHA != nil && actual != *expectedSHA {
+		return false, &store.ConflictError{Path: rel, Expected: *expectedSHA, Actual: actual}
+	}
+	return exists, nil
+}
+
+func mkdirParent(st *store.Store, rel string) error {
+	parent := ""
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		parent = rel[:i]
+	}
+	if parent == "" {
+		return nil
+	}
+	return st.MkdirAll(parent)
+}
+
+func resultForFile(path, abs string, r StatementResult) (ExecResult, error) {
+	info, err := os.Stat(abs)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	sha, _, err := fileSHA(abs)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	return ExecResult{
+		Path:            path,
+		SHA256:          sha,
+		Size:            info.Size(),
+		RowsAffected:    r.RowsAffected,
+		LastInsertRowID: r.LastInsertRowID,
+		Columns:         r.Columns,
+		Rows:            r.Rows,
+		RowCount:        r.RowCount,
+		Truncated:       r.Truncated,
+	}, nil
 }
 
 // QueryBytes runs a read-only query against a SQLite database supplied as bytes
@@ -296,7 +454,7 @@ func QueryBytes(ctx context.Context, data []byte, sqlText string, params []any, 
 	}
 	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	res, err := queryFile(qctx, abs, sqlText, params, maxRows)
+	res, err := queryFile(qctx, abs, sqlText, params, maxRows, ActorFromContext(ctx))
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -308,6 +466,10 @@ func QueryBytes(ctx context.Context, data []byte, sqlText string, params []any, 
 // ExecBytes applies SQL statements to a SQLite database supplied as bytes and
 // returns the resulting database bytes. Empty input creates a new database.
 func ExecBytes(ctx context.Context, data []byte, sqlText string, params []any) ([]byte, ExecResult, error) {
+	return ExecBytesWithOptions(ctx, data, sqlText, params, ExecOptions{})
+}
+
+func ExecBytesWithOptions(ctx context.Context, data []byte, sqlText string, params []any, opts ExecOptions) ([]byte, ExecResult, error) {
 	if err := validateSQL(sqlText); err != nil {
 		return nil, ExecResult{}, err
 	}
@@ -325,7 +487,7 @@ func ExecBytes(ctx context.Context, data []byte, sqlText string, params []any) (
 	}
 	ectx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
-	res, err := execAbs(ectx, abs, exists, sqlText, params)
+	results, err := execStatementsAbs(ectx, abs, exists, ActorFromContext(ctx), opts.foreignKeysEnabled(), []Statement{{SQL: sqlText, Params: params}})
 	if err != nil {
 		return nil, ExecResult{}, err
 	}
@@ -334,9 +496,54 @@ func ExecBytes(ctx context.Context, data []byte, sqlText string, params []any) (
 		return nil, ExecResult{}, err
 	}
 	sum := sha256.Sum256(out)
-	res.SHA256 = hex.EncodeToString(sum[:])
-	res.Size = int64(len(out))
-	return out, res, nil
+	res := results[0]
+	er := ExecResult{
+		SHA256:          hex.EncodeToString(sum[:]),
+		Size:            int64(len(out)),
+		RowsAffected:    res.RowsAffected,
+		LastInsertRowID: res.LastInsertRowID,
+		Columns:         res.Columns,
+		Rows:            res.Rows,
+		RowCount:        res.RowCount,
+		Truncated:       res.Truncated,
+	}
+	return out, er, nil
+}
+
+// BatchBytes applies a batch of statements to a SQLite database supplied as
+// bytes inside a single transaction.
+func BatchBytes(ctx context.Context, data []byte, stmts []Statement, opts ExecOptions) ([]byte, BatchResult, error) {
+	if err := validateBatch(stmts); err != nil {
+		return nil, BatchResult{}, err
+	}
+	dir, err := os.MkdirTemp("", "stache-sqlite-batch-*")
+	if err != nil {
+		return nil, BatchResult{}, err
+	}
+	defer os.RemoveAll(dir)
+	abs := filepath.Join(dir, "db.sqlite")
+	exists := len(data) > 0
+	if exists {
+		if err := os.WriteFile(abs, data, 0o600); err != nil {
+			return nil, BatchResult{}, err
+		}
+	}
+	ectx, cancel := context.WithTimeout(ctx, execTimeout)
+	defer cancel()
+	results, err := execStatementsAbs(ectx, abs, exists, ActorFromContext(ctx), opts.foreignKeysEnabled(), stmts)
+	if err != nil {
+		return nil, BatchResult{}, err
+	}
+	out, err := os.ReadFile(abs)
+	if err != nil {
+		return nil, BatchResult{}, err
+	}
+	sum := sha256.Sum256(out)
+	return out, BatchResult{
+		SHA256:     hex.EncodeToString(sum[:]),
+		Size:       int64(len(out)),
+		Statements: results,
+	}, nil
 }
 
 func validateSQL(sqlText string) error {
@@ -349,21 +556,34 @@ func validateSQL(sqlText string) error {
 	return nil
 }
 
+func validateBatch(stmts []Statement) error {
+	if len(stmts) == 0 {
+		return fmt.Errorf("%w: statements is required", store.ErrBadRequest)
+	}
+	if len(stmts) > maxBatchStatements {
+		return fmt.Errorf("%w: too many statements (max %d)", store.ErrBadRequest, maxBatchStatements)
+	}
+	for i, s := range stmts {
+		if err := validateSQL(s.SQL); err != nil {
+			return fmt.Errorf("%w (statement %d)", err, i)
+		}
+	}
+	return nil
+}
+
 func openDSN(abs string, params url.Values) string {
 	u := &url.URL{Scheme: "file", Path: abs, RawQuery: params.Encode()}
 	return u.String()
 }
 
-func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows int) (QueryResult, error) {
-	ensureSQLiteDriver()
+func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows int, actor Actor) (QueryResult, error) {
 	q := url.Values{}
 	q.Set("mode", "ro")
 	q.Set("_busy_timeout", "5000")
 	q.Set("_query_only", "1")
 	q.Set("_defensive", "1")
 	q.Set("_pragma", "trusted_schema = OFF")
-	q.Set("_stache_authz", "ro")
-	db, err := sql.Open(sqliteDriverName, openDSN(abs, q))
+	db, err := openDB(abs, q, true, actor)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -384,18 +604,11 @@ func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows i
 			out.Truncated = true
 			break
 		}
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
+		row, err := scanRow(rows, len(cols))
+		if err != nil {
 			return QueryResult{}, err
 		}
-		for i, v := range vals {
-			vals[i] = normalizeValue(v)
-		}
-		out.Rows = append(out.Rows, vals)
+		out.Rows = append(out.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
 		return QueryResult{}, err
@@ -404,8 +617,22 @@ func queryFile(ctx context.Context, abs, sqlText string, params []any, maxRows i
 	return out, nil
 }
 
-func execAbs(ctx context.Context, abs string, exists bool, sqlText string, params []any) (ExecResult, error) {
-	ensureSQLiteDriver()
+func scanRow(rows *sql.Rows, n int) ([]any, error) {
+	vals := make([]any, n)
+	ptrs := make([]any, n)
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, err
+	}
+	for i, v := range vals {
+		vals[i] = normalizeValue(v)
+	}
+	return vals, nil
+}
+
+func execStatementsAbs(ctx context.Context, abs string, exists bool, actor Actor, foreignKeys bool, stmts []Statement) ([]StatementResult, error) {
 	q := url.Values{}
 	if exists {
 		q.Set("mode", "rw")
@@ -415,22 +642,22 @@ func execAbs(ctx context.Context, abs string, exists bool, sqlText string, param
 	q.Set("_busy_timeout", "5000")
 	q.Set("_defensive", "1")
 	q.Set("_journal_mode", "DELETE")
-	q.Set("_pragma", "trusted_schema = OFF")
-	q.Set("_stache_authz", "rw")
-	db, err := sql.Open(sqliteDriverName, openDSN(abs, q))
-	if err != nil {
-		return ExecResult{}, err
+	// trusted_schema stays enabled on write connections so triggers may call
+	// the read-only stache_actor()/stache_actor_via() audit functions.
+	if foreignKeys {
+		q.Set("_foreign_keys", "1")
+	} else {
+		q.Set("_foreign_keys", "0")
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = db.Close()
-		}
-	}()
+	db, err := openDB(abs, q, false, actor)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return ExecResult{}, err
+		return nil, err
 	}
 	defer conn.Close()
 
@@ -448,52 +675,197 @@ func execAbs(ctx context.Context, abs string, exists bool, sqlText string, param
 	// statements, then switch to a policy that denies transaction control and
 	// dangerous operations while user SQL runs.
 	if err := setPolicy(true); err != nil {
-		return ExecResult{}, err
+		return nil, err
 	}
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return ExecResult{}, err
+		return nil, err
 	}
 	if err := setPolicy(false); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return ExecResult{}, err
+		_ = rollback(conn, setPolicy)
+		return nil, err
 	}
-	res, err := conn.ExecContext(ctx, sqlText, params...)
+	rollbackWithPolicy := func() {
+		_ = rollback(conn, setPolicy)
+	}
+
+	results := make([]StatementResult, 0, len(stmts))
+	for _, stmt := range stmts {
+		res, err := execOne(ctx, conn, stmt)
+		if err != nil {
+			rollbackWithPolicy()
+			return nil, wrapExecError(err)
+		}
+		results = append(results, res)
+	}
+	if err := setPolicy(true); err != nil {
+		rollbackWithPolicy()
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_ = rollback(conn, setPolicy)
+		return nil, wrapExecError(err)
+	}
+	if err := conn.Close(); err != nil {
+		return nil, err
+	}
+	if err := db.Close(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func rollback(conn *sql.Conn, setPolicy func(bool) error) error {
+	_ = setPolicy(true)
+	_, err := conn.ExecContext(context.Background(), "ROLLBACK")
+	return err
+}
+
+func execOne(ctx context.Context, conn *sql.Conn, stmt Statement) (StatementResult, error) {
+	if sqlReturnsRows(stmt.SQL) {
+		rows, err := conn.QueryContext(ctx, stmt.SQL, stmt.Params...)
+		if err != nil {
+			return StatementResult{}, err
+		}
+		defer rows.Close()
+		cols, err := rows.Columns()
+		if err != nil {
+			return StatementResult{}, err
+		}
+		out := StatementResult{Columns: cols, Rows: [][]any{}}
+		for rows.Next() {
+			if len(out.Rows) >= maxMaxRows {
+				out.Truncated = true
+				break
+			}
+			row, err := scanRow(rows, len(cols))
+			if err != nil {
+				return StatementResult{}, err
+			}
+			out.Rows = append(out.Rows, row)
+		}
+		if err := rows.Err(); err != nil {
+			return StatementResult{}, err
+		}
+		if err := rows.Close(); err != nil {
+			return StatementResult{}, err
+		}
+		out.RowCount = len(out.Rows)
+		if sqlIsDML(stmt.SQL) {
+			var changed, lastID int64
+			if err := conn.QueryRowContext(ctx, "SELECT changes(), last_insert_rowid()").Scan(&changed, &lastID); err == nil {
+				out.RowsAffected = changed
+				out.LastInsertRowID = lastID
+			}
+		}
+		return out, nil
+	}
+	res, err := conn.ExecContext(ctx, stmt.SQL, stmt.Params...)
 	if err != nil {
-		_ = setPolicy(true)
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return ExecResult{}, wrapExecError(err)
+		return StatementResult{}, err
 	}
 	rowsAffected, _ := res.RowsAffected()
 	lastID, _ := res.LastInsertId()
-	if err := setPolicy(true); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return ExecResult{}, err
-	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		return ExecResult{}, wrapExecError(err)
-	}
-	if err := conn.Close(); err != nil {
-		return ExecResult{}, err
-	}
-	if err := db.Close(); err != nil {
-		return ExecResult{}, err
-	}
-	closed = true
-	info, err := os.Stat(abs)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	sha, _, err := fileSHA(abs)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	return ExecResult{
-		SHA256:          sha,
-		Size:            info.Size(),
+	return StatementResult{
 		RowsAffected:    rowsAffected,
 		LastInsertRowID: lastID,
 	}, nil
+}
+
+// sqlReturnsRows reports whether a statement may return rows (SELECT, PRAGMA,
+// EXPLAIN, VALUES, or any statement carrying a RETURNING clause). Comments and
+// quoted literals are stripped before scanning so data never triggers it.
+func sqlReturnsRows(sqlText string) bool {
+	clean := stripSQLNoise(sqlText)
+	words := strings.Fields(clean)
+	if len(words) == 0 {
+		return false
+	}
+	first := strings.ToUpper(words[0])
+	switch first {
+	case "SELECT", "PRAGMA", "EXPLAIN", "VALUES":
+		return true
+	case "WITH":
+		for _, w := range words[1:] {
+			if strings.EqualFold(w, "SELECT") || strings.EqualFold(w, "VALUES") {
+				return true
+			}
+			if strings.EqualFold(w, "INSERT") || strings.EqualFold(w, "UPDATE") || strings.EqualFold(w, "DELETE") || strings.EqualFold(w, "REPLACE") {
+				break
+			}
+		}
+	}
+	for _, w := range words {
+		if strings.EqualFold(w, "RETURNING") {
+			return true
+		}
+	}
+	return false
+}
+
+func sqlIsDML(sqlText string) bool {
+	clean := stripSQLNoise(sqlText)
+	for _, w := range strings.Fields(clean) {
+		switch strings.ToUpper(w) {
+		case "INSERT", "UPDATE", "DELETE", "REPLACE":
+			return true
+		case "SELECT", "PRAGMA", "EXPLAIN":
+			return false
+		}
+	}
+	return false
+}
+
+func stripSQLNoise(sqlText string) string {
+	var b strings.Builder
+	b.Grow(len(sqlText))
+	for i := 0; i < len(sqlText); {
+		c := sqlText[i]
+		switch {
+		case c == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-':
+			i += 2
+			for i < len(sqlText) && sqlText[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*':
+			i += 2
+			for i+1 < len(sqlText) && !(sqlText[i] == '*' && sqlText[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(sqlText) {
+				i += 2
+			}
+			b.WriteByte(' ')
+		case c == '\'' || c == '"' || c == '`':
+			quote := c
+			i++
+			for i < len(sqlText) {
+				if sqlText[i] == quote {
+					i++
+					if i < len(sqlText) && sqlText[i] == quote {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '[':
+			i++
+			for i < len(sqlText) && sqlText[i] != ']' {
+				i++
+			}
+			if i < len(sqlText) {
+				i++
+			}
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
 }
 
 func wrapExecError(err error) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
 	"github.com/1984vc/1984-stache/internal/ui"
+	"github.com/1984vc/1984-stache/internal/watch"
 )
 
 type Server struct {
@@ -24,6 +25,7 @@ type Server struct {
 	collab     *collab.Manager
 	auth       *auth.Handler
 	authFn     Authenticator
+	watchHub   *watch.Hub
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
@@ -40,6 +42,7 @@ func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, a
 		stateCache: stateCache,
 		collab:     collab.NewManager(stateCache, cfg.PublicOrigin),
 		auth:       ah,
+		watchHub:   watch.NewHub(),
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
 	}
@@ -72,6 +75,10 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/js", s.handleFSJS)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
+	s.shellMux.HandleFunc("POST /api/fs/sqlite/batch", s.handleSQLiteBatch)
+	s.shellMux.HandleFunc("POST /api/fs/sqlite/diff", s.handleSQLiteDiff)
+	s.shellMux.HandleFunc("GET /api/fs/sqlite/schema", s.handleSQLiteSchema)
+	s.shellMux.HandleFunc("GET /api/fs/watch", s.handleFSWatch)
 
 	// Search & Git history API (shell host only)
 	s.shellMux.HandleFunc("GET /api/search", s.handleSearchAPI)
@@ -129,14 +136,16 @@ func (s *Server) registerRoutes() {
 		}
 		id := principalToIdentity(p)
 		return &mcp.Actor{
-			Email:   id.Email,
-			Name:    id.Name,
-			Roles:   id.Roles,
-			Scope:   id.Scope,
-			IsAdmin: s.isAdmin(id),
-			Via:     id.Via,
+			Email:       id.Email,
+			Name:        id.Name,
+			Roles:       id.Roles,
+			Scope:       id.Scope,
+			IsAdmin:     s.isAdmin(id),
+			Via:         id.Via,
+			TokenBucket: id.TokenBucket,
+			TokenPath:   id.TokenPath,
 		}
-	})
+	}, s.watchHub)
 	s.shellMux.Handle("/mcp", mcpHandler)
 
 	// Shares API (shell host only)
@@ -171,6 +180,9 @@ func (s *Server) registerRoutes() {
 	s.contentMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
 	s.contentMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
 	s.contentMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
+	s.contentMux.HandleFunc("POST /api/fs/sqlite/batch", s.handleSQLiteBatch)
+	s.contentMux.HandleFunc("GET /api/fs/sqlite/schema", s.handleSQLiteSchema)
+	s.contentMux.HandleFunc("GET /api/fs/watch", s.handleFSWatch)
 	s.contentMux.HandleFunc("GET /api/search", s.handleSearchAPI)
 
 	// In single-origin mode (local dev), expose content routes on shellMux as well.
@@ -241,6 +253,9 @@ func (s *Server) Close() {
 	if s.collab != nil {
 		s.collab.Close()
 	}
+	if s.watchHub != nil {
+		s.watchHub.Close()
+	}
 	s.stateCache.CloseAll()
 }
 
@@ -267,6 +282,19 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 	if relSub == "" {
 		relSub = "index.md"
 	}
+	cleanSub, err := store.CleanPath(relSub, false)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
+		return
+	}
+	fullRel := cleanSub
+	if sh.Path != "" {
+		fullRel = sh.Path + "/" + cleanSub
+	}
+	if !tokenScopeAllowsPath(id, b, fullRel) {
+		s.writeAccessDenied(w, id)
+		return
+	}
 	s.collab.ServeWS(w, r, b.Store, sh, relSub, id.Email, id.Name)
 }
 
@@ -289,7 +317,7 @@ func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if id != nil && id.Via == "view" && !viewScopeAllows(b, id, rel) {
+	if id != nil && (!tokenScopeAllowsPath(id, b, rel) || (id.Via == "view" && !viewScopeAllows(b, id, rel))) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
@@ -366,6 +394,9 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 		allowed = s.canReadShare(b, sh, id)
 	} else {
 		allowed = s.isBucketAdmin(b, id)
+	}
+	if id != nil && !tokenScopeAllowsPath(id, b, cleanSub) {
+		allowed = false
 	}
 	if !allowed {
 		if id == nil {
@@ -450,7 +481,7 @@ func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(b, sh, id) {
+	if !s.canReadShare(b, sh, id) || (id != nil && !tokenScopeAllowsPath(id, b, sh.Path)) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -478,6 +509,26 @@ func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	target := s.cfg.ContentOrigin + "/_open?grant=" + url.QueryEscape(grant) + "&next=" + url.QueryEscape(next)
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (s *Server) publishWatch(bucket, rel, kind, sha, actor string) {
+	if s.watchHub == nil {
+		return
+	}
+	s.watchHub.Publish(watch.Event{
+		Bucket: bucket,
+		Path:   apiPath(rel),
+		Kind:   kind,
+		SHA256: sha,
+		Actor:  actor,
+	})
+}
+
+func actorFromIdentity(id *Identity) string {
+	if id == nil {
+		return ""
+	}
+	return id.Email
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

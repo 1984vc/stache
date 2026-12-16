@@ -408,14 +408,16 @@ func (h *Handler) handleTokensCreate(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCookieCSRF(w, r, p) {
 		return
 	}
-	if isReadOnlyScope(p.Scope) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot create tokens."})
+	if isReadOnlyScope(p.Scope) || p.TokenBucket != "" || p.TokenPath != "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "This token cannot create tokens."})
 		return
 	}
 	var body struct {
-		Name      string `json:"name"`
-		Scope     string `json:"scope"`
-		DaysValid int    `json:"daysValid"`
+		Name       string `json:"name"`
+		Scope      string `json:"scope"`
+		DaysValid  int    `json:"daysValid"`
+		Bucket     string `json:"bucket"`
+		PathPrefix string `json:"path_prefix"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
@@ -431,8 +433,12 @@ func (h *Handler) handleTokensCreate(w http.ResponseWriter, r *http.Request) {
 	if body.DaysValid > 0 {
 		ttl = time.Duration(body.DaysValid) * 24 * time.Hour
 	}
-	raw, rec, err := h.store.CreateToken(r.Context(), body.Name, *p, body.Scope, ttl)
+	raw, rec, err := h.store.CreateTokenScoped(r.Context(), body.Name, *p, body.Scope, body.Bucket, body.PathPrefix, ttl)
 	if err != nil {
+		if errors.Is(err, ErrBadRequest) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
 	}
@@ -448,8 +454,8 @@ func (h *Handler) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCookieCSRF(w, r, p) {
 		return
 	}
-	if isReadOnlyScope(p.Scope) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot revoke tokens."})
+	if isReadOnlyScope(p.Scope) || p.TokenBucket != "" || p.TokenPath != "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "This token cannot revoke tokens."})
 		return
 	}
 	if err := h.store.RevokeToken(r.Context(), r.PathValue("id"), p.Email); errors.Is(err, ErrNotFound) {
@@ -492,8 +498,8 @@ func (h *Handler) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	if !h.checkCookieCSRF(w, r, p) {
 		return
 	}
-	if isReadOnlyScope(p.Scope) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot approve devices."})
+	if isReadOnlyScope(p.Scope) || isScopedPrincipal(p) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "This token cannot approve devices."})
 		return
 	}
 	var body struct {
@@ -650,6 +656,10 @@ func (h *Handler) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
 		return
 	}
+	if isScopedPrincipal(p) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Scoped tokens cannot authorize applications."})
+		return
+	}
 	q := r.URL.Query()
 	clientID := q.Get("client_id")
 	redirectURI := q.Get("redirect_uri")
@@ -707,8 +717,8 @@ func (h *Handler) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Cross-origin requests are not allowed."})
 		return
 	}
-	if isReadOnlyScope(p.Scope) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "A read-only token cannot authorize applications."})
+	if isReadOnlyScope(p.Scope) || isScopedPrincipal(p) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "This token cannot authorize applications."})
 		return
 	}
 	_ = r.ParseForm()
@@ -852,6 +862,10 @@ func (h *Handler) originAllowed(r *http.Request) bool {
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func isScopedPrincipal(p *Principal) bool {
+	return p != nil && (strings.TrimSpace(p.TokenBucket) != "" || strings.TrimSpace(p.TokenPath) != "")
 }
 
 func isReadOnlyScope(scope string) bool {

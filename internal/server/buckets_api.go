@@ -49,6 +49,9 @@ func (s *Server) handleBucketsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]bucketSummary, 0, len(list))
 	for _, b := range list {
+		if strings.TrimSpace(id.TokenBucket) != "" && !strings.EqualFold(b.Slug, id.TokenBucket) {
+			continue
+		}
 		out = append(out, bucketToSummary(b, id, s))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

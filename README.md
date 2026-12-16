@@ -100,6 +100,8 @@ Create your first bucket and a bearer token:
   --slug team --title Team --admins '*@example.com'
 
 ./stache token create --email you@example.com --name laptop --data ./data
+# Least-privilege example: only the team bucket and /crm folder, read/write:
+./stache token create --email you@example.com --name crm-agent --scope full --bucket team --prefix /crm --data ./data
 ```
 
 Sign in locally (dev mode only):
@@ -170,18 +172,19 @@ https://<PUBLIC_ORIGIN>/mcp
 ```
 
 - **Auth:** OAuth 2.1 + PKCE with dynamic client registration (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`), or `Authorization: Bearer stache_…`. Browser session cookies are never accepted on `/mcp`.
-- **Token scopes:** `full` tokens can read and write; read-only scopes (`read`, `readonly`, `read-only`, `read_only`) block mutations across HTTP, MCP tools, and collab, and cannot manage tokens or approve devices.
+- **Token scopes:** `full` tokens can read and write; read-only scopes (`read`, `readonly`, `read-only`, `read_only`) block mutations across HTTP, MCP tools, and collab, and cannot manage tokens or approve devices. Tokens can also be restricted to one bucket and/or path prefix (for example `team` + `/crm`) for least-privilege agents.
+- **Agents as teammates:** SQLite audit triggers can call `stache_actor()` / `stache_actor_via()` for tamper-proof attribution; hosted apps subscribe to `GET /api/fs/watch` (SSE) for live human+agent updates; folder-level `AGENTS.md` files teach agents local rules.
 - **Discovery:** `GET /llms.txt` (and `/AGENTS.md`) returns the live API guide; `GET /cli` serves a zero-dependency Node CLI helper; `GET /skills/stache-apps/SKILL.md` returns the interactive app starter kit.
 
 ### MCP Tools & Resources
 
 | Group | Tools / Resources |
 | --- | --- |
-| **Guides & Skills** | `get_guide` (`topic: "apps"`), MCP resource `stache://guides/apps` |
+| **Guides & Skills** | `get_guide` (`topic: "apps"`), MCP resource `stache://guides/apps`, `get_context` *(ancestor `AGENTS.md` discovery)* |
 | **Buckets** | `list_buckets`, `create_bucket`, `update_bucket` |
 | **Filesystem** | `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm` *(cross-bucket `mv`/`cp` when admin of both)* |
 | **Files & Search** | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `run_js` |
-| **SQLite** | `sqlite_query`, `sqlite_exec` *(auto-transactional, `expected_sha256` CAS)* |
+| **SQLite** | `sqlite_query` *(live or historical `sha`)*, `sqlite_exec` *(auto-transactional, FK on, `RETURNING`, `expected_sha256` CAS)*, `sqlite_batch` *(atomic multi-statement/row-level locking)*, `sqlite_diff` *(semantic schema/row history diff)*, `sqlite_schema` *(one-call introspection)* |
 | **Sharing** | `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
 | **State & Comments** | `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment` |
 
@@ -281,7 +284,11 @@ GET  /api/fs/stat?bucket=team&path=/file
 GET|HEAD|PUT /api/fs/file?bucket=team&path=/file    If-Match / If-None-Match CAS, Range
 POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/js
 DELETE /api/fs?bucket=team&path=/x&recursive=1
-POST /api/fs/sqlite/query, /api/fs/sqlite/exec      expected_sha256 CAS
+POST /api/fs/sqlite/query, /api/fs/sqlite/exec      live/historical query, CAS/FK/RETURNING
+POST /api/fs/sqlite/batch                           atomic statements + RETURNING
+POST /api/fs/sqlite/diff                            semantic diff (bucket admin, shell)
+GET  /api/fs/sqlite/schema                          schema metadata
+GET  /api/fs/watch?bucket=team&path=/crm            SSE live change stream
 
 # Shares, State, Comments, Collab, Search & History
 GET|POST /api/shares, GET|PATCH|DELETE /api/shares/{slug}
@@ -294,7 +301,7 @@ GET  /api/search?bucket=team&q=...&path=/...
 GET  /api/history?bucket=team, POST /api/history/commit, GET /api/history/show, POST /api/history/restore
 ```
 
-The **content origin** serves `/s/*`, `/api/access`, path-scoped `/api/fs/*` (including `sqlite/query` and `sqlite/exec`), `/api/search`, `/_assets/location.js`, favicon/robots, and the `/_open` handshake. It does not expose bucket management, shares, tokens, MCP, or state APIs.
+The **content origin** serves `/s/*`, `/api/access`, path-scoped `/api/fs/*` (including `sqlite/query`, `sqlite/exec`, `sqlite/batch`, `sqlite/schema`, `/api/fs/watch` SSE), `/api/search`, `/_assets/location.js`, favicon/robots, and the `/_open` handshake. It does not expose bucket management, shares, tokens, MCP, `sqlite/diff`, history, or state APIs.
 
 Cookie-authenticated mutations require a matching `Origin` and `X-Stache-CSRF: 1`. Bearer-token requests do not need CSRF headers. See [`docs/api.md`](docs/api.md) for request/response bodies and errors.
 

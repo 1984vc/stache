@@ -123,8 +123,12 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 | `POST` | `/api/fs/copy` | Copy file/dir; `recursive: true` for directories; same or cross-bucket |
 | `DELETE` | `/api/fs?bucket=team&path=/x&recursive=1` | Delete file or directory subtree |
 | `POST` | `/api/fs/js` | Run sandboxed JavaScript script transactionally |
-| `POST` | `/api/fs/sqlite/query` | Read-only SQL query |
-| `POST` | `/api/fs/sqlite/exec` | Transactional SQL writes with CAS/create |
+| `POST` | `/api/fs/sqlite/query` | Read-only SQL query (live or historical `sha`) |
+| `POST` | `/api/fs/sqlite/exec` | Transactional SQL writes with CAS/create/FK/RETURNING |
+| `POST` | `/api/fs/sqlite/batch` | Atomic multiple-statement transaction with `RETURNING` |
+| `POST` | `/api/fs/sqlite/diff` | Semantic SQLite diff between commits/working file (bucket admin, shell) |
+| `GET` | `/api/fs/sqlite/schema` | Structured schema metadata (tables/PKs/FKs/indexes/views/triggers) |
+| `GET` | `/api/fs/watch` | SSE stream of changes under a path |
 
 `PUT /api/fs/file` accepts:
 
@@ -159,11 +163,17 @@ curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
   -d '{"bucket":"team","path":"/crm/contacts.sqlite","sql":"SELECT * FROM contacts ORDER BY id","max_rows":500}'
 ```
 
-- Queries are read-only, have a 10s timeout, default 500 rows (max 5000), and return `{columns, rows, rowCount, truncated, sha256, path}`.
-- Execs run all statements in an automatic `BEGIN IMMEDIATE` transaction (15s timeout); do **not** include `BEGIN`, `COMMIT`, `ROLLBACK`, or `SAVEPOINT`. They return `{sha256, size, rowsAffected, lastInsertRowid, path}`.
-- Pass `expected_sha256` on exec for optimistic concurrency; mismatch returns `409` with expected/actual hashes. `expected_sha256: ""` requires the file to not exist.
+- Queries are read-only, have a 10s timeout, default 500 rows (max 5000), and return `{columns, rows, rowCount, truncated, sha256, path}`. Pass `sha` to query a historical commit (bucket admins only).
+- Execs and batches run in an automatic `BEGIN IMMEDIATE` transaction (15s timeout); do **not** include `BEGIN`, `COMMIT`, `ROLLBACK`, or `SAVEPOINT`. Exec returns `{sha256, size, rowsAffected, lastInsertRowid, path}`; batches return per-statement results. Statements with `RETURNING` (or `SELECT`/`PRAGMA`/`VALUES`/`EXPLAIN`) also return `columns`, `rows`, `rowCount`, and `truncated`.
+- `sqlite/batch` body: `{"bucket":"team","path":"/crm/vc.sqlite","statements":[{"sql":"UPDATE ... WHERE id=? AND version=? RETURNING *","params":[...]}],"expected_sha256":null,"foreign_keys":true}`. All statements commit or roll back together.
+- Pass `expected_sha256` for whole-file optimistic concurrency; mismatch returns `409` with expected/actual hashes. `expected_sha256: ""` requires the file to not exist. For concurrent edits to different rows, prefer row-level `WHERE id=? AND version=? RETURNING *` inside a batch without whole-file CAS.
+- Foreign keys are enforced by default (`foreign_keys: true`). Set `foreign_keys: false` only when a migration must recreate referenced tables; then re-enable and run `PRAGMA foreign_key_check`.
+- Each SQLite connection provides read-only `stache_actor()` (caller email or empty) and `stache_actor_via()` (`cookie`, `bearer`, `view`, `dev`, `admin-token`) for audit triggers; the functions are captured per operation handle, so identity never leaks between requests.
 - The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction control inside user SQL. Only safe introspection pragmas and harmless settings are allowed.
-- In JavaScript (`run_js`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes.
+- SQLite mutations take a shared bucket snapshot lock; git commits take the exclusive lock so a commit never captures a mid-write database. Journal/WAL/SHM files are ignored by git.
+- `POST /api/fs/sqlite/diff` computes a semantic schema + row diff (schema changes, added/removed columns, inserted/deleted/updated rows with exact changed columns, PK/composite PK/WITHOUT ROWID/rowid fallback, truncation bounds with full counts). `to_sha` omitted compares the working file to the latest commit touching the path; `from_sha` omitted compares a commit to its first parent. Shell origin only, bucket admin.
+- `GET /api/fs/sqlite/schema` returns `userVersion`, tables with columns/PK/foreign keys/indexes/row counts, views, and triggers; supports historical `sha` for bucket admins.
+- In JavaScript (`run_js`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?, opts?)`, `sqlite.batch(path, stmts, opts?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes. `exec` and `batch` support `RETURNING` and `{foreign_keys:false}`.
 
 ## Viewer URLs
 
@@ -250,8 +260,15 @@ MCP and the embedded `/cli` helper use the same operations:
 
 - Buckets/guides: `list_buckets`, `create_bucket`, `update_bucket`, `get_guide`
 - Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`
-- SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `run_js`
+- SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `sqlite_batch`, `sqlite_diff`, `sqlite_schema`, `run_js`
+- Context: `get_context` (loads ancestor `AGENTS.md` files; `ls` returns a `contextFiles` hint)
 - Shares: `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
 - State/comments: `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
+
+## Scoped tokens and live updates
+
+Personal tokens can be scoped to a bucket and optional path prefix (`stache token create --email you@example.com --scope write --bucket team --prefix /crm`, or `{bucket, path_prefix}` on `POST /api/tokens`). Scoped tokens cannot manage buckets, shares, tokens, OAuth/device flows, history/diff, or other bucket-level settings; path-prefixed tokens cannot run scripts. Share state/comments/collab and viewer access are also denied outside the prefix.
+
+`GET /api/fs/watch?bucket=team&path=/crm` streams Server-Sent Events (`event: change`, JSON `{id, bucket, path, kind, sha256, updatedAt, actor}`) for writes, mkdir/move/copy/delete, SQLite exec/batch, `run_js` commits, and history restores. It is available on shell and content origins and enforces path read/share/view/token scopes. Put folder-specific agent instructions in `AGENTS.md` (for example `/crm/AGENTS.md`); MCP `get_context` and `ls` surface them to agents automatically.
 
 See [`docs/api.md`](api.md) for request/response details and [`docs/buckets.md`](buckets.md) for the permission model.

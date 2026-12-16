@@ -207,7 +207,7 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 
 	sh := b.Store.ShareForPath(cleanSub)
 	id := s.authenticate(r)
-	if id != nil && id.Via == "view" && !viewScopeAllows(b, id, cleanSub) {
+	if id != nil && (!tokenScopeAllowsPath(id, b, cleanSub) || (id.Via == "view" && !viewScopeAllows(b, id, cleanSub))) {
 		s.writeWebAccessDenied(w, r, id, b, cleanSub)
 		return
 	}

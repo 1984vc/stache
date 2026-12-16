@@ -9,6 +9,7 @@ import (
 
 	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/search"
+	"github.com/1984vc/1984-stache/internal/store"
 )
 
 func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +55,7 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistoryLog(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	b, _, ok := s.requireBucketAdminManagement(w, r, bucketFromQuery(r))
 	if !ok {
 		return
 	}
@@ -77,7 +78,7 @@ func (s *Server) handleHistoryCommit(w http.ResponseWriter, r *http.Request) {
 		Message string `json:"message"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, _, ok := s.requireBucketAdminManagementMutation(w, r, body.Bucket)
 	if !ok {
 		return
 	}
@@ -94,7 +95,7 @@ func (s *Server) handleHistoryCommit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistoryShow(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdmin(w, r, bucketFromQuery(r))
+	b, _, ok := s.requireBucketAdminManagement(w, r, bucketFromQuery(r))
 	if !ok {
 		return
 	}
@@ -125,7 +126,7 @@ func (s *Server) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
 		return
 	}
-	b, _, ok := s.requireBucketAdminMutation(w, r, body.Bucket)
+	b, id, ok := s.requireBucketAdminManagementMutation(w, r, body.Bucket)
 	if !ok {
 		return
 	}
@@ -143,5 +144,8 @@ func (s *Server) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = b.Store.RefreshShares()
+	if rel, cleanErr := store.CleanPath(body.Path, false); cleanErr == nil {
+		s.publishWatch(b.Slug, rel, "history_restore", "", actorFromIdentity(id))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "restored": true, "sha": newSHA})
 }

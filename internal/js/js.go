@@ -415,22 +415,94 @@ func (e *scriptEnv) installSQLite() {
 		p := e.strArg(call, 0, "path")
 		sqlText := e.strArg(call, 1, "sql")
 		params := e.sqlParamsArg(call, 2)
+		opts := sqliteOptionsArg(call.Argument(3))
 		data, err := e.tx.ReadFile(p)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return e.fail(err)
 		}
-		updated, res, err := sqlitefs.ExecBytes(e.ctx, data, sqlText, params)
+		updated, res, err := sqlitefs.ExecBytesWithOptions(e.ctx, data, sqlText, params, opts)
 		if err != nil {
 			return e.fail(err)
 		}
 		if err := e.tx.WriteFile(p, updated); err != nil {
 			return e.fail(err)
 		}
-		return toJS(e.vm, map[string]any{
+		out := map[string]any{
 			"sha256":          res.SHA256,
 			"size":            res.Size,
 			"rowsAffected":    res.RowsAffected,
 			"lastInsertRowid": res.LastInsertRowID,
+		}
+		if len(res.Columns) > 0 {
+			out["columns"] = res.Columns
+			out["rows"] = rowsToJS(res.Rows)
+			out["rowCount"] = res.RowCount
+			out["truncated"] = res.Truncated
+		}
+		return toJS(e.vm, out)
+	})
+
+	_ = mod.Set("batch", func(call goja.FunctionCall) goja.Value {
+		p := e.strArg(call, 0, "path")
+		stmtsVal := e.argValue(call, 1, "statements")
+		arr, ok := stmtsVal.Export().([]any)
+		if !ok {
+			e.typeFail("statements must be an array")
+		}
+		stmts := make([]sqlitefs.Statement, 0, len(arr))
+		for i, item := range arr {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				e.typeFail("statements[%d] must be an object", i)
+			}
+			sqlVal, ok := obj["sql"].(string)
+			if !ok || strings.TrimSpace(sqlVal) == "" {
+				e.typeFail("statements[%d].sql must be a non-empty string", i)
+			}
+			var params []any
+			if rawParams, exists := obj["params"]; exists && rawParams != nil {
+				parr, ok := rawParams.([]any)
+				if !ok {
+					e.typeFail("statements[%d].params must be an array", i)
+				}
+				converted, convErr := convertSQLParams(parr)
+				if convErr != nil {
+					e.typeFail("statements[%d].params: %v", i, convErr)
+				}
+				params = converted
+			}
+			stmts = append(stmts, sqlitefs.Statement{SQL: sqlVal, Params: params})
+		}
+		opts := sqliteOptionsArg(call.Argument(2))
+		data, err := e.tx.ReadFile(p)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return e.fail(err)
+		}
+		updated, res, err := sqlitefs.BatchBytes(e.ctx, data, stmts, opts)
+		if err != nil {
+			return e.fail(err)
+		}
+		if err := e.tx.WriteFile(p, updated); err != nil {
+			return e.fail(err)
+		}
+		results := make([]any, len(res.Statements))
+		for i, st := range res.Statements {
+			m := map[string]any{
+				"rowsAffected":    st.RowsAffected,
+				"lastInsertRowid": st.LastInsertRowID,
+			}
+			if len(st.Columns) > 0 {
+				m["columns"] = st.Columns
+				m["rows"] = rowsToJS(st.Rows)
+				m["rowCount"] = st.RowCount
+				m["truncated"] = st.Truncated
+			}
+			results[i] = m
+		}
+		return toJS(e.vm, map[string]any{
+			"sha256":     res.SHA256,
+			"size":       res.Size,
+			"statements": results,
 		})
 	})
 
@@ -453,6 +525,60 @@ func (e *scriptEnv) installSQLite() {
 	})
 
 	e.vm.Set("sqlite", mod)
+}
+
+func convertSQLParams(arr []any) ([]any, error) {
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		switch x := item.(type) {
+		case nil:
+			out[i] = nil
+		case bool:
+			if x {
+				out[i] = int64(1)
+			} else {
+				out[i] = int64(0)
+			}
+		case string:
+			out[i] = x
+		case int:
+			out[i] = int64(x)
+		case int64:
+			out[i] = x
+		case float64:
+			out[i] = x
+		default:
+			return nil, fmt.Errorf("params[%d] must be null, boolean, number, or string", i)
+		}
+	}
+	return out, nil
+}
+
+func rowsToJS(rows [][]any) []any {
+	out := make([]any, len(rows))
+	for i, row := range rows {
+		r := make([]any, len(row))
+		copy(r, row)
+		out[i] = r
+	}
+	return out
+}
+
+func sqliteOptionsArg(v goja.Value) sqlitefs.ExecOptions {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return sqlitefs.ExecOptions{}
+	}
+	obj, ok := v.Export().(map[string]any)
+	if !ok {
+		return sqlitefs.ExecOptions{}
+	}
+	var opts sqlitefs.ExecOptions
+	if fk, exists := obj["foreign_keys"]; exists {
+		if b, ok := fk.(bool); ok {
+			opts.ForeignKeys = &b
+		}
+	}
+	return opts
 }
 
 func (e *scriptEnv) installCSV() {

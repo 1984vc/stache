@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/1984vc/1984-stache/internal/store"
@@ -65,5 +66,38 @@ func TestGitHistoryCommitLogShowRestore(t *testing.T) {
 	disk, _ := st.ReadFile("docs/plan.md")
 	if string(disk) != "v1" {
 		t.Fatalf("expected restored content 'v1', got %q", string(disk))
+	}
+}
+
+func TestGitIgnoreUpgradesAndIgnoresSQLiteJournals(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".stache/app.db\n"), 0o644); err != nil {
+		t.Fatalf("write old gitignore: %v", err)
+	}
+	mgr, err := Open(root)
+	if err != nil || !mgr.Enabled() {
+		t.Skipf("git unavailable or open failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+	if err != nil {
+		t.Fatalf("read gitignore: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{"*.sqlite-journal", "*.sqlite-wal", "*.sqlite-shm", "*.db-wal"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf(".gitignore missing %q:\n%s", want, text)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(root, "vc.sqlite-journal"), []byte("temp"), 0o600)
+	_ = os.WriteFile(filepath.Join(root, "notes.md"), []byte("hello"), 0o600)
+	if _, committed, err := mgr.Commit(context.Background(), "snapshot"); err != nil || !committed {
+		t.Fatalf("Commit: committed=%v err=%v", committed, err)
+	}
+	out, err := mgr.runGit(context.Background(), "ls-files")
+	if err != nil {
+		t.Fatalf("ls-files: %v", err)
+	}
+	if strings.Contains(string(out), "vc.sqlite-journal") || !strings.Contains(string(out), "notes.md") {
+		t.Fatalf("unexpected tracked files: %s", out)
 	}
 }

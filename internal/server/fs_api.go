@@ -184,7 +184,7 @@ func (s *Server) handleFSFileGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
-	b, _, rel, _, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
+	b, id, rel, _, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
 	if !ok {
 		return
 	}
@@ -214,6 +214,7 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.publishWatch(b.Slug, rel, "write", st.SHA256, actorFromIdentity(id))
 	w.Header().Set("ETag", `"`+st.SHA256+`"`)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bucket": b.Slug,
@@ -235,7 +236,7 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
 		return
 	}
-	b, _, rel, _, ok := s.requirePathWrite(w, r, body.Bucket, body.Path, false)
+	b, id, rel, _, ok := s.requirePathWrite(w, r, body.Bucket, body.Path, false)
 	if !ok {
 		return
 	}
@@ -243,6 +244,7 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.publishWatch(b.Slug, rel, "mkdir", "", actorFromIdentity(id))
 	writeJSON(w, http.StatusCreated, map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel)})
 }
 
@@ -269,7 +271,7 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dst, _, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
+	dst, dstID, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
 	if !ok {
 		return
 	}
@@ -289,6 +291,8 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.publishWatch(src.Slug, from, "delete", "", actorFromIdentity(dstID))
+	s.publishWatch(dst.Slug, to, "move", "", actorFromIdentity(dstID))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)})
 }
 
@@ -316,7 +320,7 @@ func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dst, _, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
+	dst, dstID, to, _, ok := s.requirePathWrite(w, r, tb, body.To, false)
 	if !ok {
 		return
 	}
@@ -330,11 +334,12 @@ func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.publishWatch(dst.Slug, to, "copy", "", actorFromIdentity(dstID))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)})
 }
 
 func (s *Server) handleFSDelete(w http.ResponseWriter, r *http.Request) {
-	b, _, rel, isAdmin, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
+	b, id, rel, isAdmin, ok := s.requirePathWrite(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
 	if !ok {
 		return
 	}
@@ -350,5 +355,6 @@ func (s *Server) handleFSDelete(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	s.publishWatch(b.Slug, rel, "delete", "", actorFromIdentity(id))
 	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "deleted": true, "path": apiPath(rel)})
 }

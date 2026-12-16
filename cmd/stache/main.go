@@ -121,6 +121,9 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("shutting down...")
+	// Close SSE watch streams and collab/state handles before Shutdown waits for
+	// active connections to drain.
+	srv.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
@@ -135,11 +138,15 @@ func main() {
 
 func runTokenCmd(cfg config.Config, args []string) {
 	if len(args) == 0 || args[0] != "create" {
-		log.Fatalf("usage: stache token create --email <email> [--name <name>] [--data <dir>]")
+		log.Fatalf("usage: stache token create --email <email> [--name <name>] [--scope full|read] [--bucket <slug>] [--prefix /crm] [--days <n>] [--data <dir>]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ExitOnError)
 	email := fs.String("email", "", "token owner email")
 	name := fs.String("name", "bootstrap", "token label")
+	scope := fs.String("scope", "full", "token scope: full or read")
+	bucket := fs.String("bucket", "", "optional bucket restriction")
+	prefix := fs.String("prefix", "", "optional path prefix restriction (requires --bucket), e.g. /crm")
+	days := fs.Int("days", 0, "optional expiry in days (0 = no expiry)")
 	dataDir := fs.String("data", cfg.DataDir, "root data directory")
 	_ = fs.Parse(args[1:])
 	if *email == "" {
@@ -154,11 +161,15 @@ func runTokenCmd(cfg config.Config, args []string) {
 		log.Fatalf("auth db: %v", err)
 	}
 	defer authStore.Close()
-	raw, _, err := authStore.CreateToken(context.Background(), *name, auth.Principal{
+	var ttl time.Duration
+	if *days > 0 {
+		ttl = time.Duration(*days) * 24 * time.Hour
+	}
+	raw, _, err := authStore.CreateTokenScoped(context.Background(), *name, auth.Principal{
 		Email: *email,
 		Name:  *email,
 		Sub:   "cli:" + *email,
-	}, "full", 0)
+	}, *scope, *bucket, *prefix, ttl)
 	if err != nil {
 		log.Fatalf("create token: %v", err)
 	}
