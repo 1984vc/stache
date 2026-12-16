@@ -30,7 +30,7 @@ body:
       options:
         - Workspace UI and viewers
         - Filesystem, buckets, and shares
-        - SQLite and Lua
+        - SQLite and JavaScript
         - State, comments, and collaboration
         - Markdown and code editor
         - Auth, tokens, and OAuth

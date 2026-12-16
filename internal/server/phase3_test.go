@@ -61,12 +61,12 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 		t.Fatalf("expected /mcp to reject cookie with 401, got %d", rec.Code)
 	}
 
-	// /mcp accepts Bearer token and can call run_lua + share_directory
-	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_lua","arguments":{"bucket":"main","code":"assert(fs.write('/priv/index.md', '# Secret')); assert(fs.write('/outside.md', '# Outside'))"}}}`), map[string]string{
+	// /mcp accepts Bearer token and can call run_js + share_directory
+	rec = doReq(srv, "POST", "stache.example.com", "/mcp", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"bucket":"main","code":"fs.write('/priv/index.md', '# Secret'); fs.write('/outside.md', '# Outside');"}}}`), map[string]string{
 		"Authorization": "Bearer " + bearerTok,
 	})
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
-		t.Fatalf("MCP run_lua failed: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("MCP run_js failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Share /priv privately (members/admin only)
@@ -133,7 +133,7 @@ func TestPhase3AuthMCPAndContentOpenHandshake(t *testing.T) {
 	}
 
 	// /llms.txt and /cli work on shell host and 404 on content host
-	if rec := doReq(srv, "GET", "stache.example.com", "/llms.txt", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "run_lua") {
+	if rec := doReq(srv, "GET", "stache.example.com", "/llms.txt", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "run_js") {
 		t.Fatalf("/llms.txt failed: %d", rec.Code)
 	}
 	if rec := doReq(srv, "GET", "staches.example.com", "/llms.txt", nil, nil); rec.Code != 404 {

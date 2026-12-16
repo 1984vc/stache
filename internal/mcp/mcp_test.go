@@ -55,13 +55,13 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 		t.Fatalf("expected 401 with resource_metadata, got %d %q", rec.Code, rec.Header().Get("WWW-Authenticate"))
 	}
 
-	// tools/list returns run_lua and no query_csv/edit_csv
+	// tools/list returns run_js and no query_csv/edit_csv
 	rec = call("Bearer good", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"run_lua"`) || strings.Contains(rec.Body.String(), `"edit_csv"`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"run_js"`) || strings.Contains(rec.Body.String(), `"edit_csv"`) {
 		t.Fatalf("unexpected tools/list: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// write_file + edit_file + run_lua
+	// write_file + edit_file + run_js
 	rec = call("Bearer good", map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{
@@ -76,24 +76,24 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 	rec = call("Bearer good", map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{
-			"name": "run_lua",
+			"name": "run_js",
 			"arguments": map[string]any{
 				"bucket": "main",
 				"code": `
-local rows = assert(csv.parse(assert(fs.read("/data.csv")), true))
-rows[2].v = "99"
-assert(fs.write("/data.csv", assert(csv.stringify(rows, {"k","v"}))))
-return #rows
+const rows = csv.parse(fs.read("/data.csv"), true);
+rows[1].v = "99";
+fs.write("/data.csv", csv.stringify(rows, ["k", "v"]));
+return rows.length;
 `,
 			},
 		},
 	})
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
-		t.Fatalf("run_lua failed: %s", rec.Body.String())
+		t.Fatalf("run_js failed: %s", rec.Body.String())
 	}
 	got, _ := bm.Get("main").Store.ReadFile("data.csv")
 	if string(got) != "k,v\na,1\nb,99\n" {
-		t.Fatalf("unexpected data.csv after run_lua: %q", string(got))
+		t.Fatalf("unexpected data.csv after run_js: %q", string(got))
 	}
 }
 
@@ -340,5 +340,8 @@ func TestMCPReadOnlyScopeBlocksMutations(t *testing.T) {
 	}
 	if out := call("ro", "read_file", map[string]any{"bucket": "main", "path": "/a.txt"}); strings.Contains(out, `"isError":true`) || !strings.Contains(out, "hello") {
 		t.Fatalf("read-only read failed: %s", out)
+	}
+	if out := call("ro", "run_js", map[string]any{"bucket": "main", "code": `fs.write("/c.txt", "nope");`}); !strings.Contains(out, `"isError":true`) || !strings.Contains(out, "read-only") {
+		t.Fatalf("read-only run_js should be denied: %s", out)
 	}
 }

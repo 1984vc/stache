@@ -16,7 +16,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/config"
 	"github.com/1984vc/1984-stache/internal/guides"
-	"github.com/1984vc/1984-stache/internal/lua"
+	"github.com/1984vc/1984-stache/internal/js"
 	"github.com/1984vc/1984-stache/internal/search"
 	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/state"
@@ -120,7 +120,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"resources": map[string]any{},
 				},
 				"serverInfo":   map[string]any{"name": "stache", "version": version.Version},
-				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and Lua tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec, run_lua, share_directory/update_share/unshare_directory, and state/comments tools. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins). When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
+				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and JavaScript tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec, run_js, share_directory/update_share/unshare_directory, and state/comments tools. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins). When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
 			},
 		})
 	case "ping":
@@ -246,7 +246,7 @@ var mutatingMCPTools = map[string]bool{
 	"rm":                true,
 	"write_file":        true,
 	"edit_file":         true,
-	"run_lua":           true,
+	"run_js":            true,
 	"sqlite_exec":       true,
 	"share_directory":   true,
 	"update_share":      true,
@@ -776,7 +776,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		return map[string]any{"bucket": b.Slug, "matches": matches, "truncated": truncated}, false
 
-	case "run_lua":
+	case "run_js":
 		var a struct {
 			Bucket    string `json:"bucket"`
 			Code      string `json:"code"`
@@ -791,7 +791,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if strings.TrimSpace(a.Code) == "" {
 			return fail(errors.New("code is required"))
 		}
-		res, err := lua.Run(ctx, b.Store, a.Code, lua.Options{
+		res, err := js.Run(ctx, b.Store, a.Code, js.Options{
 			DryRun:  a.DryRun,
 			Timeout: time.Duration(a.TimeoutMS) * time.Millisecond,
 		})
@@ -1151,7 +1151,7 @@ func toolDefinitions() []toolDef {
 		{Name: "edit_file", Description: "Replace exact text in a file within a bucket with optimistic concurrency.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "old_text": str("Exact text to find"), "new_text": str("Replacement text"), "replace_all": boolT("Replace all occurrences"), "expected_sha256": str("Optional expected current sha256")}, "bucket", "path", "old_text", "new_text")},
 		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory"), "limit": intT("Max matches")}, "bucket", "pattern")},
 		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches")}, "bucket", "pattern")},
-		{Name: "run_lua", Description: "Run a sandboxed Lua script scoped to one bucket with transactional fs, json, csv, and sqlite modules.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("Lua source code"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "bucket", "code")},
+		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. Return a JSON-serializable value with `return` (for example `return rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "bucket", "code")},
 		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file inside a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)")}, "bucket", "path", "sql")},
 		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside a bucket. All statements already run inside an automatic transaction — do not include BEGIN/COMMIT/ROLLBACK.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL statement(s) to execute (do not wrap in BEGIN/COMMIT)"), "params": paramsT, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS")}, "bucket", "path", "sql")},
 		{Name: "share_directory", Description: "Share a directory as a stache inside a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory path"), "slug": str("Optional URL slug"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},

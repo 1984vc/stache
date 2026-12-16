@@ -2,7 +2,7 @@
 
 All routes are served by the Go `stache` binary. When `CONTENT_ORIGIN` and `STACHE_CONTENT_LISTEN` are configured, the shell origin and content origin expose different route sets (noted below). Otherwise both run on one listener.
 
-All JSON errors have the shape `{"error":"code","message":"optional detail"}` unless noted. Request bodies are limited per route (8 MiB default; 50 MiB for file uploads; 16 MiB for Lua; 64 MiB for MCP).
+All JSON errors have the shape `{"error":"code","message":"optional detail"}` unless noted. Request bodies are limited per route (8 MiB default; 50 MiB for file uploads; 16 MiB for JavaScript scripts; 64 MiB for MCP).
 
 ## Authentication
 
@@ -84,7 +84,7 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
 | `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |
-| `POST` | `/api/fs/lua` | bucket admin + CSRF | Run transactional Lua script |
+| `POST` | `/api/fs/js` | bucket admin + CSRF | Run transactional JavaScript script |
 | `POST` | `/api/fs/sqlite/query` | path read | Read-only SQL query |
 | `POST` | `/api/fs/sqlite/exec` | path write + CSRF | Transactional SQL writes |
 | `GET` | `/api/shares?bucket=` | bucket admin | List shares in bucket |
@@ -116,7 +116,7 @@ Only these routes are registered on the content origin when split:
 - `POST /api/fs/sqlite/query`, `/api/fs/sqlite/exec`
 - `GET /api/search`
 
-Shell-only endpoints (buckets, shares, tokens, state/comments/collab, history, Lua, MCP, auth/OAuth) return `404` on the content origin. Requests to an unknown host on the dispatcher return `421`.
+Shell-only endpoints (buckets, shares, tokens, state/comments/collab, history, JavaScript scripts, MCP, auth/OAuth) return `404` on the content origin. Requests to an unknown host on the dispatcher return `421`.
 
 ## Buckets
 
@@ -182,15 +182,17 @@ DELETE /api/fs?bucket=team&path=/docs/b.md&recursive=1
 
 `DELETE` on a non-empty directory without `recursive=1` returns `409 not_empty`. Non-admin share writers cannot delete or move the shared root.
 
-Lua:
+JavaScript:
 
 ```http
-POST /api/fs/lua
-{"bucket":"team","code":"assert(fs.write('/notes/todo.md','# Todo'))","dry_run":false,"timeout_ms":5000}
-→ {"output":"","written":[...],"committed":true,"dryRun":false}
+POST /api/fs/js
+{"bucket":"team","code":"fs.write('/notes/todo.md','# Todo'); return 1;","dry_run":false,"timeout_ms":5000}
+→ {"output":"","result":1,"written":[...],"committed":true,"dryRun":false}
 ```
 
-`dry_run: true` executes and returns outputs without committing. Timeouts are capped at 15000 ms; output at 256 KiB.
+Scripts run as a strict function body with synchronous globals `fs` (`read`, `write`, `delete`, `mkdir`, `exists`, `list`, `stat`), `sqlite` (`query`, `exec`, `tables`), `csv` (`parse`, `stringify`), `print`, and `console` (`log`/`info`/`warn`/`error`/`debug`), plus native `JSON` and other standard JS built-ins. Return a JSON-serializable value with `return`; host functions throw a JS `Error` on failure. There are no Node APIs, modules, timers, network, or arbitrary host filesystem APIs.
+
+`dry_run: true` executes and returns outputs/result without committing. Timeouts are capped at 15000 ms; output at 256 KiB. Filesystem and SQLite changes share one optimistic transaction and roll back together on script error, timeout, or commit conflict.
 
 ## SQLite API
 
@@ -344,7 +346,7 @@ History endpoints require bucket admin (`POST` requires CSRF for cookie/view ses
 
 Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`; notifications return `202 Accepted`.
 
-- `initialize` returns protocol version `2025-03-26`, `serverInfo` named `stache`, tool/resource capabilities, and instructions describing buckets, shares, SQLite/Lua, and the embedded app guide.
+- `initialize` returns protocol version `2025-03-26`, `serverInfo` named `stache`, tool/resource capabilities, and instructions describing buckets, shares, SQLite/JavaScript, and the embedded app guide.
 - Resource `stache://guides/apps` returns the `stache-apps` skill markdown. MCP tool `get_guide` (`{"topic":"apps"}`) returns the same content.
 - Session/auth failures return `401` with `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_ORIGIN>/.well-known/oauth-protected-resource"`.
 
@@ -358,13 +360,13 @@ Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `r
 | `mv`, `cp` | `from`, `to`, optional `bucket` or `from_bucket`/`to_bucket`, `recursive` for `cp` |
 | `read_file`, `write_file`, `edit_file` | `bucket`, `path`; `write_file` supports `expected_sha256`, `create_only`; `edit_file` supports `old_text`, `new_text`, `replace_all`, `expected_sha256` |
 | `glob_files`, `grep_files` | `bucket`, `pattern`, `path`, `include`, `case_sensitive`, `literal`, `limit` |
-| `run_lua` | `bucket`, `code`, `dry_run`, `timeout_ms` |
+| `run_js` | `bucket`, `code`, `dry_run`, `timeout_ms` |
 | `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256` |
 | `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `list_shares` takes `bucket` |
 | `get_state`, `put_state`, `patch_state`, `reset_state` | share `slug`, value/patch, optional `if_match` |
 | `list_comments`, `add_comment`, `resolve_comment` | share `slug`, `id`, `file`, `anchor`, `body`, `resolved` |
 
-Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkdir`, `mv`, `cp`, `rm`, `write_file`, `edit_file`, `run_lua`, `sqlite_exec`, share/state/comment mutations) with an error mentioning read-only.
+Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkdir`, `mv`, `cp`, `rm`, `write_file`, `edit_file`, `run_js`, `sqlite_exec`, share/state/comment mutations) with an error mentioning read-only.
 
 ### OAuth 2.1 for MCP
 

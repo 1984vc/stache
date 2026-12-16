@@ -68,7 +68,7 @@ func TestSQLiteFileQueryExecCAS(t *testing.T) {
 	}
 }
 
-func TestSQLiteBytesForLua(t *testing.T) {
+func TestSQLiteBytesForScript(t *testing.T) {
 	ctx := context.Background()
 	data, res, err := ExecBytes(ctx, nil, `CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t(name) VALUES ('one'); INSERT INTO t(name) VALUES ('two');`, nil)
 	if err != nil {

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/guides"
-	"github.com/1984vc/1984-stache/internal/lua"
+	"github.com/1984vc/1984-stache/internal/js"
 )
 
 func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +51,7 @@ It documents the zero-build single-file index.html + *.sqlite pattern, self-disc
 Stache is a set of independent filesystem buckets (for example "team" and "mdp"):
 - Each bucket is its own filesystem root, its own git repository, and its own list of bucket admins (email globs and/or roles in '.stache/bucket.json').
 - Bucket admins have full read/write access inside their bucket. A user who administers two buckets can move or copy files between them; all other tools are scoped to one bucket.
-- Every filesystem, SQLite, Lua, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
+- Every filesystem, SQLite, JavaScript, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
 - Interactive HTML apps hosted at '/s/<bucket>/<dir>/index.html' can call same-origin '/api/fs/sqlite/query', '/api/fs/sqlite/exec', '/api/fs/list', '/api/fs/file', and '/api/access' directly (using the viewer's session cookie automatically; include 'X-Stache-CSRF: 1' on mutating requests like sqlite/exec or PUT/DELETE). Write operations require either bucket admin access or a share with 'access.write: true'.
 - Sharing a directory attaches an access rule to that bucket path. The canonical web view URL is path-based: '/s/<bucket>/<path>/...' (for example '/s/team/content/substack/foo.md'). There is no share slug in URLs; shares cannot be nested.
 - '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket. Use '/api/fs/file?bucket=...&path=...' for raw file bytes.
@@ -64,20 +64,20 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside a bucket. Agents can create, query, and update them in place:
 - Read-only SQL query: MCP 'sqlite_query' or POST '/api/fs/sqlite/query' with {"bucket": "team", "path": "/crm/contacts.sqlite", "sql": "SELECT ...", "params": [...], "max_rows": 500}.
 - Transactional writes: MCP 'sqlite_exec' or POST '/api/fs/sqlite/exec' with {"bucket": "team", "path": "...", "sql": "INSERT/UPDATE/CREATE ...", "params": [...], "create": true, "expected_sha256": "..."}. All statements run inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Supports optimistic CAS on the database file sha256 and returns the new sha256.
-- In 'run_lua' (MCP "bucket" argument), the 'sqlite' module provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
+- In 'run_js' (MCP "bucket" argument), the 'sqlite' global provides 'sqlite.query(path, sql, params?)', 'sqlite.exec(path, sql, params?)', and 'sqlite.tables(path)'. Host functions throw JS Error on failure; use try/catch if you need to handle errors in-script. SQLite changes are staged through the same optimistic transaction as 'fs' writes, so multi-file and database updates commit atomically or roll back together.
 
 ## Concurrency & Scripting
 
 - File reads and stats return 'sha256' (and HTTP 'ETag').
 - Single-file writes ('write_file', 'edit_file', 'PUT /api/fs/file?bucket=team&path=/x') support optimistic CAS via 'expected_sha256' / 'If-Match' and 'create_only' / 'If-None-Match: *', returning '409 Conflict' with the current 'sha256' on mismatch.
-- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_lua': a sandboxed Lua runtime scoped to one bucket with 'fs', 'json', 'csv', and 'sqlite' modules running inside an optimistic transaction.
+- Multi-file transforms, CSV/JSON rewrites, batch edits, and SQLite updates use 'run_js': a sandboxed JavaScript runtime (strict function body, synchronous APIs, native JSON) scoped to one bucket with 'fs' (read/write/delete/mkdir/exists/list/stat), 'csv' (parse/stringify), 'sqlite' (query/exec/tables), 'print', and 'console' globals running inside an optimistic transaction. Return a JSON-serializable value with 'return' (for example 'return rows.length;'); no Node APIs, modules, timers, or network are available.
 - Cross-bucket moves/copies require the caller to be an admin of both buckets: POST '/api/fs/move' or '/api/fs/copy' with {"from_bucket": "team", "from": "/x", "to_bucket": "mdp", "to": "/y"}. Moving a directory carries its share binding and SQLite state; copying skips bucket metadata.
 
 ## MCP Tools
 
 - Buckets & Guides: list_buckets, create_bucket, update_bucket, get_guide (returns the embedded stache-apps skill; also exposed as MCP resource stache://guides/apps)
 - Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
-- Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_lua
+- Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_js
 - SQLite files: sqlite_query, sqlite_exec
 - Shares: share_directory (takes bucket + path + access; returns path-based URL), update_share, get_share, list_shares (takes bucket), unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
@@ -92,7 +92,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - POST /api/fs/move  {"bucket": "team", "from": "/a", "to": "/b"} or {"from_bucket": "team", "from": "/a", "to_bucket": "mdp", "to": "/b"}
 - POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket
 - DELETE /api/fs?bucket=team&path=/x&recursive=1
-- POST /api/fs/lua   {"bucket": "team", "code": "...", "dry_run": false}
+- POST /api/fs/js    {"bucket": "team", "code": "...", "dry_run": false}
 - POST /api/fs/sqlite/query {"bucket": "team", "path": "...", "sql": "SELECT ...", "params": []}
 - POST /api/fs/sqlite/exec  {"bucket": "team", "path": "...", "sql": "...", "params": [], "create": false, "expected_sha256": "..."}
 - GET|POST /api/shares (list/create with {"bucket":"team","path":"/dir","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}), GET|PATCH|DELETE /api/shares/:slug
@@ -183,7 +183,7 @@ switch (cmd) {
 	_, _ = w.Write([]byte(script))
 }
 
-func (s *Server) handleFSLua(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFSJS(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Bucket    string `json:"bucket"`
 		Code      string `json:"code"`
@@ -202,7 +202,7 @@ func (s *Server) handleFSLua(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "code is required"})
 		return
 	}
-	res, err := lua.Run(r.Context(), b.Store, body.Code, lua.Options{
+	res, err := js.Run(r.Context(), b.Store, body.Code, js.Options{
 		DryRun:  body.DryRun,
 		Timeout: time.Duration(body.TimeoutMS) * time.Millisecond,
 	})

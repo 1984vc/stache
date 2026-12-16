@@ -47,11 +47,12 @@ stache is designed for a team that trusts its instance and bucket admins with co
 - **Hosted HTML is not a sandbox for untrusted code.** A shared HTML app runs with the viewer's permissions on the content origin and can call path-scoped FS/SQLite APIs (subject to share write and CSRF). Treat it like code written by your team.
 - **No malware/upload scanning.** Files are served, not executed by the server. Treat uploaded content like files from a teammate.
 - **Bucket admins are powerful.** They can read/write everything in their bucket, manage shares, read `.stache` metadata, and use history restore.
+- **Script runtime is in-process.** `run_js` / `/api/fs/js` is bucket-admin only and exposes just staged `fs`, `sqlite`, and `csv` bindings with a wall-clock timeout interrupt and output cap. The JavaScript engine is not an OS security boundary and has no hard heap quota; run untrusted multi-tenant code in a separate process/container if that guarantee is required.
 - **Tokens snapshot roles.** Roles captured when a token/session was created stay until expiry/revocation; email globs and share/bucket rules are evaluated live.
 - **Snapshots contain secrets.** Instabox/automated snapshots include `.stache/app.db` (sessions, tokens, OAuth data, signing secret) and all bucket contents.
 - **Static admin token.** `STACHE_ADMIN_TOKEN` is a superuser bypass intended only for local testing; never set it in production.
 - **No built-in rate limiting on `/api/*`** beyond bounded body sizes and OAuth registration limits; use a reverse proxy / Cloudflare for internet-facing throttling.
-- **Integrity model.** Optimistic concurrency (`If-Match`, `expected_sha256`, Lua read-set validation) is supplied by clients/tools that opt in; without it, HTTP writes are last-write-wins.
+- **Integrity model.** Optimistic concurrency (`If-Match`, `expected_sha256`, script read-set validation) is supplied by clients/tools that opt in; without it, HTTP writes are last-write-wins.
 
 ## Safe defaults checklist
 

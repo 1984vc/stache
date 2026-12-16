@@ -38,7 +38,7 @@ There is no external database, queue, object store, or build service.
 | `internal/auth/` | Google OIDC + broker auth, sessions, personal tokens, device flow, OAuth 2.1 AS/DCR, signed view grants |
 | `internal/mcp/` | Streamable HTTP MCP server at `/mcp`: JSON-RPC 2.0, resources, tools, read-only scope enforcement |
 | `internal/sqlitefs/` | Sandboxed SQLite query/exec on user database files with authorizer policies and CAS |
-| `internal/lua/` | Sandboxed Lua runtime with transactional `fs`, `json`, `csv`, `sqlite` modules |
+| `internal/js/` | Sandboxed JavaScript runtime (goja) with transactional `fs`, `csv`, `sqlite` bindings |
 | `internal/history/` | Per-bucket git repository, snapshots, log/show/restore |
 | `internal/search/` | `ripgrep` (or Go fallback) content search with hidden-path exclusions |
 | `internal/state/` | Per-share SQLite state, audit, comments, and Yjs collab tables |
@@ -56,7 +56,7 @@ The repository also contains an older TypeScript/Cloudflare Worker implementatio
 3. **Fail closed.** Empty `ADMIN_EMAILS` means nobody is an instance admin; empty bucket admins or share rules deny everyone. Missing metadata or unreadable bucket records simply disappear from the registry.
 4. **Single binary, optional two origins.** One process serves both the shell and content muxes. Separate hostnames/listeners isolate shared HTML from the admin session.
 5. **Plain files + pure Go.** No CGO; `git` enables history and `rg` accelerates search, with graceful fallbacks when absent.
-6. **Agents and humans share one model.** HTTP, viewer, MCP, Lua, and SQLite all resolve the same bucket/path/share permissions.
+6. **Agents and humans share one model.** HTTP, viewer, MCP, JavaScript scripts, and SQLite all resolve the same bucket/path/share permissions.
 
 ## Storage layout
 
@@ -135,7 +135,7 @@ Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. 
 
 ### Shell vs content routes
 
-Shell host routes include bucket/share management, filesystem/SQLite/Lua APIs, state/comments/collab, history/search, `/mcp`, auth/OAuth, token/device management, the workspace UI, `/llms.txt`, `/cli`, and `/skills/stache-apps/SKILL.md`.
+Shell host routes include bucket/share management, filesystem/SQLite/JavaScript APIs, state/comments/collab, history/search, `/mcp`, auth/OAuth, token/device management, the workspace UI, `/llms.txt`, `/cli`, and `/skills/stache-apps/SKILL.md`.
 
 Content host routes are limited to:
 
@@ -146,7 +146,7 @@ Content host routes are limited to:
 - `/_assets/location.js`, `/robots.txt`, `/favicon.svg`, `/favicon.ico`, `/health`
 - `/_open` for the signed view-grant handshake
 
-Request bodies are bounded (`math.MaxUploadBytes` = 50 MiB for file uploads; 8 MiB default; 16 MiB for Lua; 64 MiB for MCP).
+Request bodies are bounded (`math.MaxUploadBytes` = 50 MiB for file uploads; 8 MiB default; 16 MiB for JavaScript scripts; 64 MiB for MCP).
 
 ## Viewer and Markdown pipeline
 
@@ -208,17 +208,18 @@ Cookie and view mutations require same-origin `Origin` (if present) plus `X-Stac
 
 - **Query** (`/api/fs/sqlite/query`, MCP `sqlite_query`): read-only authorizer, `_query_only=1`, `_defensive=1`, `trusted_schema=OFF`, read-only pragmas allowlist, 10s timeout, default 500 rows / max 5000, max SQL 64 KiB. Returns columns, rows, rowCount, truncated, file sha256.
 - **Exec** (`/api/fs/sqlite/exec`, MCP `sqlite_exec`): rw authorizer that permits writes but denies `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, nested transactions/savepoints, and `VACUUM INTO`; wraps user statements in an explicit `BEGIN IMMEDIATE`/`COMMIT` transaction (15s timeout), supports `create: true`, and optimistic CAS via `expected_sha256` (or `""` to require non-existence). Returns new sha256, size, rowsAffected, lastInsertRowid.
-- **Lua** (`run_lua` / `/api/fs/lua`): staged store transaction with `fs`, `json`, `csv`, `sqlite` modules. All file writes/deletes/mkdirs and SQLite changes validate read hashes and commit atomically or roll back on error/conflict. Default timeout 5s, max 15s, input SQL validated (no transaction statements, no attach/load/vacuum into).
+- **JavaScript** (`run_js` / `/api/fs/js`): staged store transaction with `fs`, `csv`, and `sqlite` globals. All file writes/deletes/mkdirs and SQLite changes validate read hashes and commit atomically or roll back on error/conflict. Default timeout 5s, max 15s, input SQL validated (no transaction statements, no attach/load/vacuum into).
 
-## Lua runtime
+## JavaScript runtime
 
-`internal/lua` runs gopher-lua with only base/table/string/math libraries; dynamic loading (`load`, `loadstring`, `dofile`, `loadfile`, `require`, `module`) is removed. Available modules:
+`internal/js` runs goja (pure Go, CGO-free) with a fresh VM per call and a 512-frame call-stack cap. Scripts execute as a strict function body with synchronous `fs`, `sqlite`, `csv`, `print`, and `console` globals plus native `JSON` and standard JS built-ins. No Node APIs, modules, timers, network, or arbitrary host filesystem APIs are exposed, and host functions throw a JS `Error` on failure. Timeouts use `vm.Interrupt` via a context deadline (default 5s, max 15s); output is capped at 256 KiB. Return a JSON-serializable value with `return`. Available globals:
 
 - `fs`: `read`, `write`, `delete`, `mkdir`, `exists`, `list`, `stat`
-- `sqlite`: `query`, `exec`, `tables` (against staged DB bytes via `sqlitefs.QueryBytes`/`ExecBytes`)
-- `json` and `csv` helpers
+- `sqlite`: `query`, `exec`, `tables` (against staged DB bytes via `sqlitefs.QueryBytes`/`ExecBytes`, using the script context deadline)
+- `csv`: `parse`, `stringify`
+- `print` and `console.log`/`info`/`warn`/`error`/`debug`
 
-`dry_run: true` runs the script and returns its output/result without committing the store transaction. `timeout_ms` is capped at 15000 and output at 256 KiB.
+`dry_run: true` runs the script and returns its output/result without committing the store transaction.
 
 ## Git history
 

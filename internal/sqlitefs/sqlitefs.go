@@ -271,7 +271,7 @@ func Exec(ctx context.Context, st *store.Store, rawPath, sqlText string, params 
 }
 
 // QueryBytes runs a read-only query against a SQLite database supplied as bytes
-// (used by the transactional Lua runtime).
+// (used by the transactional JavaScript runtime).
 func QueryBytes(ctx context.Context, data []byte, sqlText string, params []any, maxRows int) (QueryResult, error) {
 	if len(data) == 0 {
 		return QueryResult{}, store.ErrNotFound

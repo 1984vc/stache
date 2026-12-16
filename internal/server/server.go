@@ -69,7 +69,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
-	s.shellMux.HandleFunc("POST /api/fs/lua", s.handleFSLua)
+	s.shellMux.HandleFunc("POST /api/fs/js", s.handleFSJS)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
 
@@ -190,7 +190,7 @@ func limitRequestBody(w http.ResponseWriter, r *http.Request) {
 		limit = maxUploadBytes + 1
 	case r.URL.Path == "/mcp":
 		limit = 64 << 20
-	case r.URL.Path == "/api/fs/lua":
+	case r.URL.Path == "/api/fs/js":
 		limit = 16 << 20
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)

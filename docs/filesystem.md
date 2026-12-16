@@ -122,7 +122,7 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 | `POST` | `/api/fs/move` | Move file/dir; same or cross-bucket (admin on both) |
 | `POST` | `/api/fs/copy` | Copy file/dir; `recursive: true` for directories; same or cross-bucket |
 | `DELETE` | `/api/fs?bucket=team&path=/x&recursive=1` | Delete file or directory subtree |
-| `POST` | `/api/fs/lua` | Run sandboxed Lua script transactionally |
+| `POST` | `/api/fs/js` | Run sandboxed JavaScript script transactionally |
 | `POST` | `/api/fs/sqlite/query` | Read-only SQL query |
 | `POST` | `/api/fs/sqlite/exec` | Transactional SQL writes with CAS/create |
 
@@ -133,11 +133,11 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 
 `POST /api/fs/move` and `/api/fs/copy` accept either `{"bucket":"team","from":"/a","to":"/b"}` or cross-bucket `{"from_bucket":"team","from":"/a","to_bucket":"mdp","to":"/b"}`. Cross-bucket operations require bucket-admin rights on both buckets. Missing destination parent directories are created automatically. Moving a directory inside a bucket carries its `.stache` share binding/state; copying skips `.stache` metadata.
 
-`POST /api/fs/lua` body: `{"bucket":"team","code":"...","dry_run":false,"timeout_ms":5000}`. Script globals: `fs`, `sqlite`, `json`, `csv`; no dynamic code loading or OS access. Default timeout 5s, max 15s.
+`POST /api/fs/js` body: `{"bucket":"team","code":"...","dry_run":false,"timeout_ms":5000}`. Scripts run as a strict function body with synchronous `fs`, `sqlite`, `csv`, `print`, and `console` globals plus native `JSON`; return a JSON-serializable value with `return`, and catch thrown errors with `try`/`catch` if needed. No Node APIs, modules, timers, network, or OS access. Default timeout 5s, max 15s; output capped at 256 KiB.
 
 ## SQLite files in a bucket
 
-SQLite databases are ordinary files (for example `/crm/contacts.sqlite`). They can be queried and updated in place through HTTP, MCP, and Lua:
+SQLite databases are ordinary files (for example `/crm/contacts.sqlite`). They can be queried and updated in place through HTTP, MCP, and JavaScript:
 
 ```bash
 # Create and seed
@@ -163,7 +163,7 @@ curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
 - Execs run all statements in an automatic `BEGIN IMMEDIATE` transaction (15s timeout); do **not** include `BEGIN`, `COMMIT`, `ROLLBACK`, or `SAVEPOINT`. They return `{sha256, size, rowsAffected, lastInsertRowid, path}`.
 - Pass `expected_sha256` on exec for optimistic concurrency; mismatch returns `409` with expected/actual hashes. `expected_sha256: ""` requires the file to not exist.
 - The SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, `VACUUM INTO`, unsafe pragmas, and transaction control inside user SQL. Only safe introspection pragmas and harmless settings are allowed.
-- In Lua (`run_lua`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes.
+- In JavaScript (`run_js`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes.
 
 ## Viewer URLs
 
@@ -250,7 +250,7 @@ MCP and the embedded `/cli` helper use the same operations:
 
 - Buckets/guides: `list_buckets`, `create_bucket`, `update_bucket`, `get_guide`
 - Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`
-- SQLite/Lua: `sqlite_query`, `sqlite_exec`, `run_lua`
+- SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `run_js`
 - Shares: `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
 - State/comments: `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
 

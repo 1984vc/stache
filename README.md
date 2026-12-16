@@ -41,7 +41,7 @@ Most tools force you to choose between a human workspace and an agent backend. S
 | **Dropbox** | Independent filesystem **buckets** (`team`, `personal`, …) with their own admins, per-bucket auto-committed **git history**, `ripgrep` search, atomic `mv`/`cp` (including cross-bucket for admins of both), and path-based sharing at `/s/<bucket>/<path>`. |
 | **Obsidian** | On-the-fly **Markdown rendering** (GFM), inline **TipTap + Yjs collaborative editing** for shared docs (preserving YAML frontmatter and images), and a text/code editor with preview and raw views. |
 | **Firebase** | **Zero-build HTML + SQLite apps.** Put `index.html` next to `data.sqlite` and Stache gives the page same-origin auth, `/api/fs/sqlite/query`, `/api/fs/sqlite/exec`, `/api/access`, CSRF protection, and optimistic locking (`expected_sha256` / `If-Match`). |
-| **Agent-Native** | Remote **Streamable HTTP MCP** (`/mcp`) with OAuth 2.1 + PKCE or Bearer tokens, transactional **Lua scripting** (`fs` + `sqlite` + `json` + `csv`), `/llms.txt`, and an **embedded `stache-apps` skill** served over both MCP and HTTP so any agent knows how to build polished apps out of the box. |
+| **Agent-Native** | Remote **Streamable HTTP MCP** (`/mcp`) with OAuth 2.1 + PKCE or Bearer tokens, transactional **JavaScript scripting** (`fs` + `sqlite` + `csv` + native `JSON`), `/llms.txt`, and an **embedded `stache-apps` skill** served over both MCP and HTTP so any agent knows how to build polished apps out of the box. |
 
 Everything fails closed: empty `ADMIN_EMAILS` means nobody is an instance admin; empty bucket admin lists and empty share rules deny everyone; MCP never accepts browser cookies.
 
@@ -180,23 +180,26 @@ https://<PUBLIC_ORIGIN>/mcp
 | **Guides & Skills** | `get_guide` (`topic: "apps"`), MCP resource `stache://guides/apps` |
 | **Buckets** | `list_buckets`, `create_bucket`, `update_bucket` |
 | **Filesystem** | `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm` *(cross-bucket `mv`/`cp` when admin of both)* |
-| **Files & Search** | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `run_lua` |
+| **Files & Search** | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `run_js` |
 | **SQLite** | `sqlite_query`, `sqlite_exec` *(auto-transactional, `expected_sha256` CAS)* |
 | **Sharing** | `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
 | **State & Comments** | `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment` |
 
 Every bucket-scoped tool takes a `bucket` argument. Metadata lives under `.stache/` and is readable by bucket admins through the filesystem APIs but never exposed publicly.
 
-#### Transactional Lua example (`run_lua`)
+#### Transactional JavaScript example (`run_js`)
 
-Multi-file and SQLite mutations commit together or roll back atomically on error/conflict:
+Multi-file and SQLite mutations commit together or roll back atomically on error/conflict. Scripts run as a strict function body with synchronous host globals `fs`, `sqlite`, `csv`, `print`, and `console` (plus native `JSON`); return a JSON-serializable result with `return`:
 
-```lua
-assert(sqlite.exec("/crm/contacts.sqlite",
-  "INSERT INTO contacts (name, email) VALUES (?, ?)", {"Grace", "grace@example.com"}))
-local rows = assert(sqlite.query("/crm/contacts.sqlite", "SELECT count(*) AS n FROM contacts"))
-assert(fs.write("/crm/summary.md", "# CRM\n\nTotal contacts: " .. rows.rows[1][1] .. "\n"))
+```js
+sqlite.exec("/crm/contacts.sqlite",
+  "INSERT INTO contacts (name, email) VALUES (?, ?)", ["Grace", "grace@example.com"]);
+const rows = sqlite.query("/crm/contacts.sqlite", "SELECT count(*) AS n FROM contacts");
+fs.write("/crm/summary.md", "# CRM\n\nTotal contacts: " + rows.rows[0][0] + "\n");
+return rows.rowCount;
 ```
+
+Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you need to handle errors in-script. No Node APIs, modules, timers, network, or arbitrary host filesystem access are exposed.
 
 ---
 
@@ -271,12 +274,12 @@ POST /mcp                                 Bearer-only Streamable HTTP MCP
 # Buckets
 GET|POST /api/buckets, GET|PATCH /api/buckets/{bucket}
 
-# Filesystem, SQLite & Lua (bucket-scoped)
+# Filesystem, SQLite & JavaScript (bucket-scoped)
 GET  /api/access?bucket=team&path=/dir
 GET  /api/fs/list?bucket=team&path=/
 GET  /api/fs/stat?bucket=team&path=/file
 GET|HEAD|PUT /api/fs/file?bucket=team&path=/file    If-Match / If-None-Match CAS, Range
-POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/lua
+POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/js
 DELETE /api/fs?bucket=team&path=/x&recursive=1
 POST /api/fs/sqlite/query, /api/fs/sqlite/exec      expected_sha256 CAS
 
@@ -310,8 +313,8 @@ See [`SECURITY.md`](SECURITY.md) for the threat model and reporting process.
 
 ## Documentation
 
-- [`docs/architecture.md`](docs/architecture.md) — how the binary, storage, auth, SQLite, Lua, collab, and content origin fit together
-- [`docs/filesystem.md`](docs/filesystem.md) — buckets, paths, shares, CAS, SQLite, Lua, search, and git history
+- [`docs/architecture.md`](docs/architecture.md) — how the binary, storage, auth, SQLite, JavaScript, collab, and content origin fit together
+- [`docs/filesystem.md`](docs/filesystem.md) — buckets, paths, shares, CAS, SQLite, JavaScript, search, and git history
 - [`docs/buckets.md`](docs/buckets.md) — bucket/share permission model and metadata formats
 - [`docs/api.md`](docs/api.md) — HTTP API, auth, MCP tools, and errors
 - [`docs/self-hosting.md`](docs/self-hosting.md) — systemd, Docker Compose, Cloudflare Tunnel, Google OAuth, CI/CD

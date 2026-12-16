@@ -47,7 +47,7 @@ ADMIN_EMAILS=you@example.com DEV_MODE=1 PUBLIC_ORIGIN=http://127.0.0.1:8080 \
 | `internal/auth/` | Google + broker auth, sessions (hashed), personal tokens, device flow, OAuth 2.1 AS/DCR, signed view grants |
 | `internal/mcp/` | Streamable HTTP MCP server at `/mcp`, tools + resources, read-only scope enforcement |
 | `internal/sqlitefs/` | sandboxed SQLite query/exec with authorizer policies and CAS |
-| `internal/lua/` | sandboxed transactional Lua runtime (`fs`, `json`, `csv`, `sqlite`) |
+| `internal/js/` | sandboxed transactional JavaScript runtime (goja; `fs`, `csv`, `sqlite`) |
 | `internal/history/` | per-bucket git init/commit/log/show/restore |
 | `internal/search/` | ripgrep + Go fallback search with hidden-path exclusions |
 | `internal/state/` | per-share SQLite state, audit, comments, Yjs collab tables |
