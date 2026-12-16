@@ -482,6 +482,9 @@ func TestAuthMutationsAndConsentCSRF(t *testing.T) {
 	if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("missing clickjacking headers: %q %q", rec.Header().Get("X-Frame-Options"), rec.Header().Get("Content-Security-Policy"))
 	}
+	if rec.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("Referrer-Policy = %q, want same-origin (no-referrer causes browsers to send Origin: null on form POST)", rec.Header().Get("Referrer-Policy"))
+	}
 	m := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`).FindStringSubmatch(rec.Body.String())
 	if len(m) != 2 {
 		t.Fatalf("missing consent csrf_token in %s", rec.Body.String())
