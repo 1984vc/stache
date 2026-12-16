@@ -124,7 +124,7 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:
 .actions a{color:var(--text);text-decoration:none;border:1px solid var(--line);background:var(--panel);padding:5px 10px;border-radius:7px}
 .actions a:hover{border-color:var(--accent);color:var(--accent)}
 main{max-width:860px;margin:18px auto 64px;padding:0 24px}
-article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:40px 44px;box-shadow:0 1px 2px rgba(0,0,0,.03),0 12px 32px rgba(20,20,50,.05);font-size:16.5px;line-height:1.72}
+article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:40px 44px;box-shadow:0 1px 2px rgba(0,0,0,.03),0 12px 32px rgba(20,20,50,.05);font-size:16.5px;line-height:1.72;overflow-wrap:anywhere}
 article>:first-child{margin-top:0}
 article>:last-child{margin-bottom:0}
 h1,h2,h3,h4,h5,h6{line-height:1.25;letter-spacing:-.015em;margin:1.7em 0 .55em;font-weight:650}

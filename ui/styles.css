@@ -641,6 +641,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
   background: var(--bg);
@@ -817,6 +818,45 @@ tr:last-child td { border-bottom: 0; }
 /* ── Responsive ──────────────────────────────────────────────────────── */
 
 @media (max-width: 780px) {
+  .topbar {
+    height: auto;
+    min-height: 52px;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .topbar .bar-left {
+    display: contents;
+  }
+  .topbar .bar-left > .muted { display: none; }
+  .topbar .brand { order: 1; }
+  .topbar .bar-right {
+    order: 2;
+    flex: 1 1 auto;
+    min-width: 0;
+    justify-content: flex-end;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .topbar .bar-right::-webkit-scrollbar { display: none; }
+  .topbar .bar-right > .muted { display: none; }
+  .topbar .crumbs {
+    order: 3;
+    flex: 1 1 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .topbar .crumbs::-webkit-scrollbar { display: none; }
+  .topbar .crumbs.overflowing {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px);
+    mask-image: linear-gradient(to right, transparent 0, #000 18px);
+  }
+  .topbar .crumbs a,
+  .topbar .crumbs .here {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
   .ws-sidebar {
     position: fixed;
     left: 0;

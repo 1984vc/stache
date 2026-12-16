@@ -222,7 +222,7 @@ function parseWorkspaceLocation(buckets: Bucket[]): { bucket: string; rel: strin
   const parts = raw.split("/");
   let seg = "";
   try {
-    seg = decodeURIComponent(parts[0]);
+    seg = decodeURIComponent(parts[0] || "");
   } catch {
     return null;
   }
@@ -760,9 +760,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     activeBucket = buckets.find((b) => b.slug === parsed.bucket) || null;
     activePath = parsed.rel;
   } else if (buckets.length > 0) {
-    activeBucket = buckets[0];
-    activePath = "/";
-    history.replaceState(null, "", workspaceUrl(activeBucket.slug, "/"));
+    activeBucket = buckets[0] ?? null;
+    if (activeBucket) {
+      activePath = "/";
+      history.replaceState(null, "", workspaceUrl(activeBucket.slug, "/"));
+    }
   }
 
   // DOM skeleton
@@ -1369,10 +1371,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         });
         const parts: Node[] = [];
         const head = el("div", { style: "padding:12px 14px;border-bottom:1px solid var(--border)" });
-        head.append(
-          el("strong", {}, `Changes: ${res.totalChanges ?? 0} row(s)`),
-          res.truncated ? el("span", { class: "badge", style: "margin-left:8px" }, "truncated") : null,
-        );
+        head.append(el("strong", {}, `Changes: ${res.totalChanges ?? 0} row(s)`));
+        if (res.truncated) head.append(el("span", { class: "badge", style: "margin-left:8px" }, "truncated"));
         if (res.fromSha || res.toSha) {
           head.append(el("div", { class: "muted mono", style: "font-size:11px;margin-top:4px" }, `${(res.fromSha || "empty").slice(0, 10)} → ${(res.toSha || "working").slice(0, 10)}`));
         }
@@ -1657,7 +1657,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           container: bodyEl,
           bucket,
           filePath: activePath,
-          user,
+          user: user!,
           shares: sharesCache,
           onStatus: updateEditorStatus,
         });
@@ -2163,7 +2163,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         );
       }
 
-      const folderRel = isDir ? rel : parentDir(rel);
+      const folderRel = isDir ? rel : parentFsPath(rel);
       if (adminBucket) {
         right.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
       } else {
@@ -2194,6 +2194,9 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     }
 
     bar.append(left, right);
+    const crumbsOverflow = crumbs.scrollWidth > crumbs.clientWidth;
+    crumbs.classList.toggle("overflowing", crumbsOverflow);
+    if (crumbsOverflow) crumbs.scrollLeft = crumbs.scrollWidth;
   }
 
   function loadIframe(bust = false) {

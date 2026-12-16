@@ -78,6 +78,20 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Docs Home</h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
 		t.Fatalf("index.md should render: %d %s", rec.Code, rec.Body.String())
 	}
+	// A share with an explicit entry renders that entry at the share root, with ?view=files still listing.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/notes","kind":"markdown","entry":"readme.md"}`), admin)
+	if rec.Code != 200 && rec.Code != 201 {
+		t.Fatalf("set share entry: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/", nil, admin)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
+		t.Fatalf("entry markdown should render at share root: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/?view=files", nil, admin)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "other.txt") {
+		t.Fatalf("view=files should still list shared folder: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestCleanWorkspaceURLsAndFrameChrome(t *testing.T) {

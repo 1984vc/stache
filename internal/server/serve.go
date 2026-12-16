@@ -242,6 +242,13 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 			s.redirectDirSlash(w, r)
 			return
 		}
+		if sh != nil && sh.Entry != "" && sh.Path == cleanSub {
+			if entryRel, err := store.CleanPath(joinRel(cleanSub, sh.Entry), false); err == nil &&
+				b.Store.Exists(entryRel) && !b.Store.IsDir(entryRel) {
+				s.serveViewerFile(w, r, b, sh, entryRel)
+				return
+			}
+		}
 		for _, idx := range []string{"index.html", "index.md", "index.markdown", "README.md"} {
 			rel := joinRel(cleanSub, idx)
 			if b.Store.Exists(rel) && !b.Store.IsDir(rel) {
