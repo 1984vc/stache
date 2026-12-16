@@ -57,6 +57,7 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 - Sharing a directory attaches an access rule to that bucket path. To share a single file only (siblings stay private), set 'file' in '.stache/share.json' to the file path relative to the metadata directory, or call POST /api/shares with a file path or {"path":"/dir","file":"report.md"}. The canonical web view URL is path-based: '/s/<bucket>/<path>' for a file and '/s/<bucket>/<dir>/' for a directory; there is no share slug in URLs and shares cannot overlap/nest. Share slugs are internal API keys and are auto-generated with a 12-char base36 suffix; omit slug unless an admin explicitly asks to override it.
 - '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket.
 - Raw file downloads: GET or HEAD '/api/fs/file?bucket=team&path=/file' streams the exact bytes (Content-Type, ETag, Range, conditional requests) for direct download/streaming; send 'Authorization: Bearer <token>' for private paths, or use the content-origin viewer/session cookie (public shares need no auth on the content origin). '/s/<bucket>/<path>?raw=1' also returns raw bytes for viewer paths. In HTML use '<a href="/api/fs/file?bucket=...&path=..." download>'; prefer raw HTTP downloads over MCP 'read_file' for large or binary files.
+- Directory sync: download a bucket directory locally, edit it, and push back only the delta using the zero-dependency Node helper at GET /cli (save as stache.mjs): 'stache clone team:/crm ./crm', edit locally, 'stache status', 'stache push -m "update CRM"'. If upstream changed since your clone/pull, 'push' is rejected (409) so you must 'stache pull' to merge upstream first. On pull, non-conflicting remote changes apply cleanly; files changed on both sides keep your local copy and save upstream as '<file>.remote' (push stays blocked until '*.remote' files are merged and deleted). Under the hood this uses GET '/api/fs/tree?bucket=team&path=/crm' (recursive file manifest + revision) and POST '/api/fs/sync' (atomic put/delete batch guarded by 'expected_revision').
 - Every shared directory (and the directory containing a single-file share) has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, optional single-file '"file"' target, access control, write rules, CSP) and 'state.db'. Bucket admins can list/stat/read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
 - Instance admins (ADMIN_EMAILS) create buckets and manage bucket metadata; bucket content requires being in that bucket's admins.
 - '.git/' is hidden everywhere; each bucket's git history captures its files including '.stache/share.json' and '.stache/bucket.json' (runtime SQLite DBs are gitignored).
@@ -98,6 +99,8 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET  /api/fs/list?bucket=team&path=/
 - GET  /api/fs/stat?bucket=team&path=/file
 - GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (GET/HEAD stream exact raw bytes; supports Range, ETag, If-Match, If-None-Match: *)
+- GET  /api/fs/tree?bucket=team&path=/dir  recursive file manifest: files (path,size,sha256,contentType) + revision
+- POST /api/fs/sync  {"bucket":"team","path":"/dir","expected_revision":"...","message":"optional commit message","changes":[{"op":"put|delete","path":"/dir/file","content":"...","encoding":"utf8|base64","sha256":"..."}]} (atomic delta batch; returns 409 if expected_revision does not match current tree revision)
 - POST /api/fs/dir   {"bucket": "team", "path": "/dir"}
 - POST /api/fs/move  {"bucket": "team", "from": "/a", "to": "/b"} or {"from_bucket": "team", "from": "/a", "to_bucket": "mdp", "to": "/b"}
 - POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket
@@ -121,87 +124,8 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 
 func (s *Server) handleCLIScript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	script := fmt.Sprintf(`#!/usr/bin/env node
-// Minimal zero-dependency Stache CLI helper for %s
-// Usage: STACHE_TOKEN=... STACHE_BUCKET=team node stache.mjs <buckets|ls|cat|put|mkdir|mv|cp|rm|search|share|shares|unshare> ...
-// share: stache share <path> [--public] [--file <relative file>] [--slug <admin override; usually omit>]
-const ORIGIN = process.env.STACHE_ORIGIN || %q;
-const TOKEN = process.env.STACHE_TOKEN || "";
-const BUCKET = process.env.STACHE_BUCKET || "";
-if (!TOKEN) {
-  console.error("Set STACHE_TOKEN (create one at " + ORIGIN + "/settings/tokens)");
-  process.exit(1);
-}
-const headers = { Authorization: "Bearer " + TOKEN };
-const [cmd, ...args] = process.argv.slice(2);
-function needBucket() {
-  if (!BUCKET) {
-    console.error("Set STACHE_BUCKET to the bucket slug (see: node stache.mjs buckets)");
-    process.exit(1);
-  }
-  return BUCKET;
-}
-async function api(method, path, body, extra = {}) {
-  const res = await fetch(ORIGIN + path, { method, headers: { ...headers, ...extra }, body });
-  const text = await res.text();
-  if (!res.ok) {
-    console.error(res.status + " " + text);
-    process.exit(1);
-  }
-  return text;
-}
-switch (cmd) {
-  case "buckets":
-    console.log(await api("GET", "/api/buckets"));
-    break;
-  case "ls":
-    console.log(await api("GET", "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/")));
-    break;
-  case "cat":
-    process.stdout.write(await api("GET", "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "")));
-    break;
-  case "put": {
-    const chunks = [];
-    for await (const c of process.stdin) chunks.push(c);
-    console.log(await api("PUT", "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || ""), Buffer.concat(chunks)));
-    break;
-  }
-  case "mkdir":
-    console.log(await api("POST", "/api/fs/dir", JSON.stringify({ bucket: needBucket(), path: args[0] }), { "Content-Type": "application/json" }));
-    break;
-  case "mv":
-    console.log(await api("POST", "/api/fs/move", JSON.stringify({ bucket: needBucket(), from: args[0], to: args[1] }), { "Content-Type": "application/json" }));
-    break;
-  case "cp":
-    console.log(await api("POST", "/api/fs/copy", JSON.stringify({ bucket: needBucket(), from: args[0], to: args[1], recursive: args.includes("-r") }), { "Content-Type": "application/json" }));
-    break;
-  case "rm":
-    console.log(await api("DELETE", "/api/fs?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "") + (args.includes("-r") ? "&recursive=1" : "")));
-    break;
-  case "search":
-    console.log(await api("GET", "/api/search?bucket=" + encodeURIComponent(needBucket()) + "&q=" + encodeURIComponent(args[0] || "")));
-    break;
-  case "shares":
-    console.log(await api("GET", "/api/shares?bucket=" + encodeURIComponent(needBucket())));
-    break;
-  case "share": {
-    const positional = args.filter((a) => !a.startsWith("--"));
-    const body = { bucket: needBucket(), path: positional[0], public: args.includes("--public") };
-    const fileIdx = args.indexOf("--file");
-    if (fileIdx >= 0 && args[fileIdx + 1]) body.file = args[fileIdx + 1];
-    const slugIdx = args.indexOf("--slug");
-    if (slugIdx >= 0 && args[slugIdx + 1]) body.slug = args[slugIdx + 1];
-    console.log(await api("POST", "/api/shares", JSON.stringify(body), { "Content-Type": "application/json" }));
-    break;
-  }
-  case "unshare":
-    console.log(await api("DELETE", "/api/shares/" + encodeURIComponent(args[0] || "")));
-    break;
-  default:
-    console.error("Usage: STACHE_BUCKET=team stache <buckets|ls|cat|put|mkdir|mv|cp|rm|search|shares|share|unshare> [args...]");
-    process.exit(1);
-}
-`, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
+	origin, _ := json.Marshal(s.cfg.PublicOrigin)
+	script := strings.ReplaceAll(cliHelperTemplate, "__DEFAULT_ORIGIN__", string(origin))
 	_, _ = w.Write([]byte(script))
 }
 

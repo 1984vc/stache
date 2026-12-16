@@ -125,6 +125,8 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 | `POST` | `/api/fs/move` | Move file/dir; same or cross-bucket (admin on both) |
 | `POST` | `/api/fs/copy` | Copy file/dir; `recursive: true` for directories; same or cross-bucket |
 | `DELETE` | `/api/fs?bucket=team&path=/x&recursive=1` | Delete file or directory subtree |
+| `GET` | `/api/fs/tree?bucket=team&path=/dir` | Recursive file manifest (`path,size,sha256,contentType,updatedAt`) plus `revision` |
+| `POST` | `/api/fs/sync` | Atomic `put`/`delete` delta batch guarded by `expected_revision` |
 | `POST` | `/api/fs/js` | Run sandboxed JavaScript script transactionally |
 | `POST` | `/api/fs/sqlite/query` | Read-only SQL query (live or historical `sha`) |
 | `POST` | `/api/fs/sqlite/exec` | Transactional SQL writes with CAS/create/FK/RETURNING |
@@ -141,6 +143,34 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 `POST /api/fs/move` and `/api/fs/copy` accept either `{"bucket":"team","from":"/a","to":"/b"}` or cross-bucket `{"from_bucket":"team","from":"/a","to_bucket":"mdp","to":"/b"}`. Cross-bucket operations require bucket-admin rights on both buckets. Missing destination parent directories are created automatically. Moving a directory inside a bucket carries its `.stache` share binding/state; copying skips `.stache` metadata.
 
 `POST /api/fs/js` body: `{"bucket":"team","code":"...","dry_run":false,"timeout_ms":5000}`. Scripts run as a strict function body with synchronous `fs`, `sqlite`, `csv`, `print`, and `console` globals plus native `JSON`; return a JSON-serializable value with `return`, and catch thrown errors with `try`/`catch` if needed. No Node APIs, modules, timers, network, or OS access. Default timeout 5s, max 15s; output capped at 256 KiB.
+
+## Directory sync
+
+Agents can download a bucket directory locally, edit it with normal tools, and push only the delta back to Stache. `GET /api/fs/tree?bucket=team&path=/crm` returns a recursive file manifest with sizes, SHA-256 hashes, and a deterministic `revision`. `POST /api/fs/sync` applies an atomic `put`/`delete` batch guarded by `expected_revision` and returns the new manifest.
+
+The zero-dependency Node helper served at `GET /cli` wraps this flow:
+
+```bash
+curl -fsS "$STACHE_ORIGIN/cli" -o stache.mjs
+export STACHE_ORIGIN=https://stache.example.com STACHE_TOKEN=stache_...
+
+# Clone a directory locally, make edits, and push only what changed.
+node stache.mjs clone team:/crm ./crm
+cd crm
+node stache.mjs status
+node stache.mjs push -m "update CRM notes"
+
+# If upstream changed while you were working, push fails (409) until you pull and merge:
+node stache.mjs pull
+# (If a file changed on both sides, upstream is saved to <file>.remote; merge and delete *.remote.)
+node stache.mjs push -m "merge upstream and apply updates"
+```
+
+- Sync metadata lives locally in `.stache/sync.json` (never uploaded). Scanning skips `.stache`, `.git`, `.gitignore`, `.env`, `.dev.vars`, `.npmrc`, SQLite WAL/SHM journal files, and symlinks.
+- `push` sends `expected_revision` from `.stache/sync.json`. If anything in the remote directory changed since your last `clone`/`pull`, the server returns `409` without applying anything, forcing you to `pull` first.
+- `pull` applies non-conflicting remote changes and leaves non-conflicting local edits alone. For files changed on both sides, `pull` keeps your local file, saves upstream to `<file>.remote`, and updates `.stache/sync.json` to the new remote revision; `push` stays blocked until all `*.remote` files are merged and deleted.
+- Permissions follow normal path rules: bucket admins can sync any directory; share writers can sync inside a directory share with `write: true`; read-only tokens/shares cannot push. Single-file shares cannot be used as sync roots.
+- For unscoped bucket admins with git history enabled, a push creates a bucket git commit using `message` (`committed`/`commit` in the response); share writers rely on the normal 60s auto-commit.
 
 ## SQLite files in a bucket
 
@@ -269,7 +299,7 @@ History endpoints require bucket admin. Search requires read access to the base 
 MCP and the embedded `/cli` helper use the same operations:
 
 - Buckets/guides: `list_buckets`, `create_bucket`, `update_bucket`, `get_guide`
-- Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`
+- Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`; discovery also mentions `/cli` directory sync (`clone`/`pull`/`push`/`status`) and `/api/fs/tree`/`/api/fs/sync`
 - SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `sqlite_batch`, `sqlite_diff`, `sqlite_schema`, `run_js`
 - Context: `get_context` (loads ancestor `AGENTS.md` files; `ls` returns a `contextFiles` hint)
 - Shares: `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory`

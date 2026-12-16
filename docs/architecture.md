@@ -33,7 +33,7 @@ There is no external database, queue, object store, or build service.
 | `cmd/stache/main.go` | CLI (`serve`, `bucket create|list`, `token create`, `version`), listeners, graceful shutdown, auto-commit loop |
 | `internal/config/` | Env/flag config, origin validation, host matching for shell/content origins |
 | `internal/buckets/` | Bucket registry, `.stache/bucket.json`, bucket admin checks, loading per-bucket stores/history |
-| `internal/store/` | Filesystem store: path safety, atomic writes, CAS, shares metadata, transactions, markdown rendering |
+| `internal/store/` | Filesystem store: path safety, atomic writes, CAS, shares metadata, transactions, recursive sync trees/batches, markdown rendering |
 | `internal/server/` | HTTP shell/content muxes, authz, FS/SQLite/share/state/history/search APIs, viewer templates, CSP, agent `/llms.txt` + `/cli` |
 | `internal/auth/` | Google OIDC + broker auth, sessions, personal tokens, device flow, OAuth 2.1 AS/DCR, signed view grants |
 | `internal/mcp/` | Streamable HTTP MCP server at `/mcp`: JSON-RPC 2.0, resources, tools, read-only scope enforcement |
@@ -138,7 +138,7 @@ Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. 
 
 ### Shell vs content routes
 
-Shell host routes include bucket/share management, filesystem/SQLite/JavaScript APIs, state/comments/collab, history/search, `/mcp`, auth/OAuth, token/device management, the workspace UI, `/llms.txt`, `/cli`, and `/skills/stache-apps/SKILL.md`.
+Shell host routes include bucket/share management, filesystem/SQLite/JavaScript APIs, directory sync (`/api/fs/tree`, `/api/fs/sync`), state/comments/collab, history/search, `/mcp`, auth/OAuth, token/device management, the workspace UI, `/llms.txt`, `/cli`, and `/skills/stache-apps/SKILL.md`.
 
 Content host routes are limited to:
 
@@ -149,7 +149,7 @@ Content host routes are limited to:
 - `/_assets/location.js`, `/robots.txt`, `/favicon.svg`, `/favicon.ico`, `/health`
 - `/_open` for the signed view-grant handshake
 
-Request bodies are bounded (`math.MaxUploadBytes` = 50 MiB for file uploads; 8 MiB default; 16 MiB for JavaScript scripts; 64 MiB for MCP).
+Request bodies are bounded (`maxUploadBytes` = 50 MiB for file uploads; `maxSyncBytes` = 100 MiB for `/api/fs/sync` JSON/base64 batches; 8 MiB default; 16 MiB for JavaScript scripts; 64 MiB for MCP).
 
 ## Viewer and Markdown pipeline
 
@@ -198,10 +198,10 @@ All paths are bucket-relative and normalized by `store.CleanPath`. `.stache`, `.
 
 - **Instance admin** (`ADMIN_EMAILS`, static admin token): create buckets and manage bucket metadata/admin lists; can also manage a bucket's metadata. Instance admin does not automatically grant bucket content access unless they are also listed as bucket admin or via admin-token.
 - **Bucket admin** (`bucket.json` emails/roles): full read/write/delete inside that bucket, share management, history, and `.stache` metadata read.
-- **Share access**: a share applies uniformly to its directory subtree (or to its single `file` target). `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab). Non-admins cannot delete or move the shared root.
+- **Share access**: a share applies uniformly to its directory subtree (or to its single `file` target). `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab, and `/api/fs/sync` inside the share root). Non-admins cannot delete or move the shared root; sync changes must stay under the authorized sync root and never touch `.stache`.
 - **State write**: `state.write` is separate from file/share write and is checked for state PUT/PATCH/DELETE.
 - **View grant**: signed content-origin view identity restricted to one bucket + path prefix and never `.stache`.
-- **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management). Optional bucket/path scopes restrict tokens to one folder/bucket and block management/scripts/history.
+- **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management, and `/api/fs/sync`). Optional bucket/path scopes restrict tokens to one folder/bucket (including sync roots and changes) and block management/scripts/history.
 
 Cookie and view mutations require same-origin `Origin` (if present) plus `X-Stache-CSRF: 1`; Bearer requests skip CSRF but still enforce scope and permissions.
 

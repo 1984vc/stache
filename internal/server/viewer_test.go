@@ -342,6 +342,20 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "Raw file downloads") || !strings.Contains(rec.Body.String(), "/api/fs/file?bucket=") {
 		t.Fatalf("/llms.txt missing raw file download guidance: %d %s", rec.Code, rec.Body.String())
 	}
+	for _, want := range []string{"/api/fs/tree", "/api/fs/sync", "stache clone"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("/llms.txt missing directory sync guidance %q: %s", want, rec.Body.String())
+		}
+	}
+	rec = doReq(srv, "GET", "stache.example.com", "/cli", nil, nil)
+	if rec.Code != 200 {
+		t.Fatalf("GET /cli: %d", rec.Code)
+	}
+	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "/api/fs/sync", "expected_revision", "https://stache.example.com"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("/cli missing %q", want)
+		}
+	}
 }
 
 func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {

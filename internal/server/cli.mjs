@@ -1,0 +1,618 @@
+#!/usr/bin/env node
+// Zero-dependency Stache CLI helper.
+// Directory sync: clone | pull | push | status
+// Single ops: buckets | ls | cat | put | mkdir | mv | cp | rm | search | shares | share | unshare
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+const ORIGIN = (process.env.STACHE_ORIGIN || __DEFAULT_ORIGIN__).replace(/\/+$/, "");
+const TOKEN = process.env.STACHE_TOKEN || "";
+const BUCKET_ENV = process.env.STACHE_BUCKET || "";
+const META_DIR = ".stache";
+const META_FILE = "sync.json";
+const CONCURRENCY = 8;
+
+function requireToken() {
+  if (!TOKEN) throw new Error("Set STACHE_TOKEN (create one at " + ORIGIN + "/settings/tokens)");
+}
+
+function needBucket() {
+  if (!BUCKET_ENV) throw new Error("Set STACHE_BUCKET to the bucket slug (see: stache buckets)");
+  return BUCKET_ENV;
+}
+
+function authHeaders(extra = {}) {
+  requireToken();
+  return { Authorization: "Bearer " + TOKEN, ...extra };
+}
+
+async function request(origin, method, urlPath, body, extra = {}) {
+  const headers = authHeaders(extra);
+  let payload = body;
+  if (body !== undefined && typeof body !== "string" && !(body instanceof Uint8Array) && !(body instanceof ArrayBuffer)) {
+    payload = JSON.stringify(body);
+    headers["Content-Type"] = headers["Content-Type"] || "application/json";
+  }
+  const res = await fetch(origin + urlPath, { method, headers, body: payload });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const msg = data && (data.message || data.error)
+      ? (data.error ? data.error + ": " : "") + (data.message || JSON.stringify(data))
+      : res.status + " " + text;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return { text, data };
+}
+
+function normalizeApiPath(raw) {
+  let s = String(raw ?? "").trim().replace(/\\/g, "/");
+  if (!s) return "/";
+  if (!s.startsWith("/")) s = "/" + s;
+  const parts = [];
+  for (const part of s.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") throw new Error("Invalid path: " + raw);
+    parts.push(part);
+  }
+  return "/" + parts.join("/");
+}
+
+function joinApi(base, rel) {
+  const cleanBase = normalizeApiPath(base);
+  const cleanRel = String(rel ?? "").replace(/^\/+/, "");
+  if (!cleanRel) return cleanBase;
+  return cleanBase === "/" ? "/" + cleanRel : cleanBase + "/" + cleanRel;
+}
+
+function relFromApi(base, apiPath) {
+  const cleanBase = normalizeApiPath(base);
+  const cleanPath = normalizeApiPath(apiPath);
+  if (cleanBase === "/") return cleanPath.slice(1);
+  if (cleanPath === cleanBase) return "";
+  if (!cleanPath.startsWith(cleanBase + "/")) throw new Error("Path outside sync root: " + apiPath);
+  return cleanPath.slice(cleanBase.length + 1);
+}
+
+function parseSource(src) {
+  const s = String(src ?? "").trim();
+  if (!s) throw new Error("Missing source (use <bucket>:/<path>)");
+  const colon = s.indexOf(":");
+  if (colon > 0) return { bucket: s.slice(0, colon), path: normalizeApiPath(s.slice(colon + 1) || "/") };
+  if (s.startsWith("/")) {
+    if (!BUCKET_ENV) throw new Error("Set STACHE_BUCKET or use <bucket>:/<path>");
+    return { bucket: BUCKET_ENV, path: normalizeApiPath(s) };
+  }
+  if (s.includes("/")) {
+    const i = s.indexOf("/");
+    return { bucket: s.slice(0, i), path: normalizeApiPath(s.slice(i)) };
+  }
+  return { bucket: s, path: "/" };
+}
+
+function isSkippedName(name) {
+  return (
+    name === ".stache" ||
+    name === ".git" ||
+    name === ".gitignore" ||
+    name === ".env" ||
+    name === ".dev.vars" ||
+    name === ".npmrc" ||
+    name.startsWith(".stache-tmp-") ||
+    name.endsWith(".sqlite-wal") ||
+    name.endsWith(".sqlite-shm") ||
+    name.endsWith(".db-wal") ||
+    name.endsWith(".db-shm")
+  );
+}
+
+function localAbs(root, rel) {
+  const parts = String(rel).split("/");
+  if (!rel || parts.some((p) => !p || p === "." || p === ".." || p.includes("\\"))) {
+    throw new Error("Unsafe local path: " + rel);
+  }
+  return path.join(root, ...parts);
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function sha256File(abs) {
+  const h = crypto.createHash("sha256");
+  const fd = fs.openSync(abs, "r");
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      h.update(buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest("hex");
+}
+
+function scanLocal(root) {
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    throw new Error("Local path is not a directory: " + root);
+  }
+  const files = {};
+  const remoteConflicts = [];
+  function walk(relDir) {
+    const absDir = relDir ? localAbs(root, relDir) : root;
+    for (const item of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const name = item.name;
+      if (isSkippedName(name) || item.isSymbolicLink()) continue;
+      const rel = relDir ? relDir + "/" + name : name;
+      let st;
+      try {
+        st = fs.lstatSync(path.join(absDir, name));
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(rel);
+      } else if (st.isFile()) {
+        if (name.endsWith(".remote")) {
+          remoteConflicts.push(rel);
+          continue;
+        }
+        files[rel] = { sha256: sha256File(path.join(absDir, name)), size: st.size };
+      }
+    }
+  }
+  walk("");
+  remoteConflicts.sort();
+  return { files, remoteConflicts };
+}
+
+function filesFromTree(resp) {
+  const base = normalizeApiPath(resp && resp.path ? resp.path : "/");
+  const map = {};
+  for (const entry of (resp && resp.files) || []) {
+    const rel = relFromApi(base, entry.path);
+    if (!rel) continue;
+    if (rel.split("/").some((p) => !p || p === "." || p === ".." || isSkippedName(p))) {
+      throw new Error("Server returned an unsupported sync path: " + entry.path);
+    }
+    map[rel] = { sha256: String(entry.sha256 || ""), size: Number(entry.size || 0) };
+  }
+  return map;
+}
+
+function diffFiles(before, after) {
+  const keys = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  const out = [];
+  for (const k of keys) {
+    const a = before[k];
+    const b = after[k];
+    if (!a || !b || a.sha256 !== b.sha256) out.push(k);
+  }
+  out.sort();
+  return out;
+}
+
+function metaPath(root) {
+  return path.join(root, META_DIR, META_FILE);
+}
+
+function findRepoRoot(start = process.cwd()) {
+  let cur = path.resolve(start);
+  while (true) {
+    if (fs.existsSync(metaPath(cur))) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) throw new Error("Not inside a Stache clone (run `clone` first).");
+    cur = parent;
+  }
+}
+
+function loadState(root) {
+  const raw = JSON.parse(fs.readFileSync(metaPath(root), "utf8"));
+  if (!raw || !raw.bucket || !raw.path) throw new Error("Invalid .stache/sync.json");
+  return {
+    origin: (process.env.STACHE_ORIGIN || raw.origin || ORIGIN).replace(/\/+$/, ""),
+    bucket: String(raw.bucket),
+    path: normalizeApiPath(raw.path),
+    revision: String(raw.revision || ""),
+    files: raw.files && typeof raw.files === "object" ? raw.files : {},
+  };
+}
+
+function saveState(root, state) {
+  fs.mkdirSync(path.join(root, META_DIR), { recursive: true });
+  const files = {};
+  for (const k of Object.keys(state.files || {}).sort()) {
+    files[k] = { sha256: state.files[k].sha256, size: state.files[k].size || 0 };
+  }
+  const out = {
+    origin: state.origin || ORIGIN,
+    bucket: state.bucket,
+    path: normalizeApiPath(state.path),
+    revision: state.revision || "",
+    files,
+  };
+  fs.writeFileSync(metaPath(root), JSON.stringify(out, null, 2) + "\n");
+}
+
+async function fetchTree(origin, bucket, basePath) {
+  const qs = "bucket=" + encodeURIComponent(bucket) + "&path=" + encodeURIComponent(normalizeApiPath(basePath));
+  return (await request(origin, "GET", "/api/fs/tree?" + qs)).data;
+}
+
+async function fetchFile(origin, bucket, apiPath) {
+  const qs = "bucket=" + encodeURIComponent(bucket) + "&path=" + encodeURIComponent(apiPath);
+  const res = await fetch(origin + "/api/fs/file?" + qs, { headers: authHeaders() });
+  if (!res.ok) throw new Error("GET " + apiPath + " failed: " + res.status + " " + (await res.text()));
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function mapLimit(items, limit, fn) {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function pruneEmptyParents(root, rel) {
+  let dir = path.dirname(localAbs(root, rel));
+  while (dir !== root && dir.startsWith(root + path.sep)) {
+    try {
+      if (fs.readdirSync(dir).length > 0) break;
+      fs.rmdirSync(dir);
+    } catch {
+      break;
+    }
+    dir = path.dirname(dir);
+  }
+}
+
+async function cloneRepo(sourceArg, targetArg) {
+  requireToken();
+  const src = parseSource(sourceArg);
+  const remote = await fetchTree(ORIGIN, src.bucket, src.path);
+  const files = filesFromTree(remote);
+  const defaultName = src.path === "/" ? src.bucket : path.posix.basename(src.path);
+  const target = path.resolve(targetArg || defaultName);
+  if (fs.existsSync(target)) {
+    if (!fs.statSync(target).isDirectory()) throw new Error("Destination exists and is not a directory: " + target);
+    if (fs.readdirSync(target).length > 0) throw new Error("Destination directory is not empty: " + target);
+  } else {
+    fs.mkdirSync(target, { recursive: true });
+  }
+  const list = Object.keys(files).sort();
+  await mapLimit(list, CONCURRENCY, async (rel) => {
+    const abs = localAbs(target, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const data = await fetchFile(ORIGIN, src.bucket, joinApi(src.path, rel));
+    if (files[rel].sha256 && sha256Buffer(data) !== files[rel].sha256) {
+      throw new Error("Checksum mismatch downloading " + rel);
+    }
+    fs.writeFileSync(abs, data);
+  });
+  saveState(target, { origin: ORIGIN, bucket: src.bucket, path: src.path, revision: remote.revision, files });
+  console.log("Cloned " + src.bucket + ":" + src.path + " (" + list.length + " file(s)) into " + target);
+}
+
+async function pullRepo(root) {
+  const state = loadState(root);
+  const remote = await fetchTree(state.origin, state.bucket, state.path);
+  if (remote.revision === state.revision) {
+    console.log("Already up to date.");
+    return;
+  }
+  const remoteFiles = filesFromTree(remote);
+  const { files: localFiles } = scanLocal(root);
+  const localChanged = new Set(diffFiles(state.files, localFiles));
+  const remoteChanged = diffFiles(state.files, remoteFiles);
+
+  const toDownload = [];
+  const toDelete = [];
+  const conflicts = [];
+
+  for (const rel of remoteChanged) {
+    const rf = remoteFiles[rel];
+    const lf = localFiles[rel];
+    const sameAsRemote = (!rf && !lf) || (rf && lf && rf.sha256 === lf.sha256);
+    if (sameAsRemote) continue;
+    if (localChanged.has(rel)) {
+      if (rf) {
+        toDownload.push({ rel, dest: rel + ".remote", sha256: rf.sha256 });
+        conflicts.push(rel + " (saved upstream to " + rel + ".remote)");
+      } else {
+        conflicts.push(rel + " (deleted upstream, modified locally — kept local file)");
+      }
+      continue;
+    }
+    if (rf) toDownload.push({ rel, dest: rel, sha256: rf.sha256 });
+    else toDelete.push(rel);
+  }
+
+  for (const rel of toDelete) {
+    const abs = localAbs(root, rel);
+    if (fs.existsSync(abs)) {
+      fs.unlinkSync(abs);
+      pruneEmptyParents(root, rel);
+    }
+  }
+  await mapLimit(toDownload, CONCURRENCY, async (item) => {
+    const abs = localAbs(root, item.dest);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    const data = await fetchFile(state.origin, state.bucket, joinApi(state.path, item.rel));
+    if (item.sha256 && sha256Buffer(data) !== item.sha256) {
+      throw new Error("Checksum mismatch downloading " + item.rel);
+    }
+    fs.writeFileSync(abs, data);
+  });
+
+  saveState(root, { ...state, revision: remote.revision, files: remoteFiles });
+  const updated = toDownload.filter((i) => i.dest === i.rel).length;
+  console.log(
+    "Pulled " +
+      updated +
+      " file(s), " +
+      toDelete.length +
+      " deleted (" +
+      state.bucket +
+      ":" +
+      state.path +
+      " @ " +
+      String(remote.revision || "").slice(0, 12) +
+      ")",
+  );
+  if (conflicts.length) {
+    console.log("Conflicts:");
+    for (const c of conflicts) console.log("  " + c);
+    console.log("Merge the conflicting file(s), delete any *.remote files, then run `push`.");
+  }
+}
+
+async function pushRepo(root, opts = {}) {
+  const state = loadState(root);
+  const { files: localFiles, remoteConflicts } = scanLocal(root);
+  if (remoteConflicts.length) {
+    throw new Error(
+      "Unresolved conflict file(s):\n  " +
+        remoteConflicts.join("\n  ") +
+        "\nMerge and delete *.remote files before pushing.",
+    );
+  }
+
+  const changed = diffFiles(state.files, localFiles);
+  if (changed.length === 0) {
+    const remote = await fetchTree(state.origin, state.bucket, state.path);
+    if (remote.revision !== state.revision) {
+      throw new Error("Upstream changed; run `pull` first.");
+    }
+    console.log("Everything up to date.");
+    return;
+  }
+
+  const changes = [];
+  for (const rel of changed) {
+    const apiPath = joinApi(state.path, rel);
+    if (!localFiles[rel]) {
+      changes.push({ op: "delete", path: apiPath });
+    } else {
+      const data = fs.readFileSync(localAbs(root, rel));
+      changes.push({
+        op: "put",
+        path: apiPath,
+        encoding: "base64",
+        content: data.toString("base64"),
+        sha256: sha256Buffer(data),
+      });
+    }
+  }
+
+  let resp;
+  try {
+    resp = (
+      await request(state.origin, "POST", "/api/fs/sync", {
+        bucket: state.bucket,
+        path: state.path,
+        expected_revision: state.revision,
+        message: opts.message || "",
+        changes,
+      })
+    ).data;
+  } catch (err) {
+    if (err && err.status === 409) {
+      throw new Error("Upstream changed; run `pull` to merge before pushing.");
+    }
+    throw err;
+  }
+
+  const newFiles = filesFromTree(resp);
+  saveState(root, { ...state, revision: resp.revision || "", files: newFiles });
+  const applied = resp.applied || {};
+  let line =
+    "Pushed " +
+    (applied.written || 0) +
+    " file(s), " +
+    (applied.deleted || 0) +
+    " deleted to " +
+    state.bucket +
+    ":" +
+    state.path +
+    " @ " +
+    String(resp.revision || "").slice(0, 12);
+  if (resp.commit) line += " (commit " + String(resp.commit).slice(0, 8) + ")";
+  console.log(line);
+}
+
+function statusRepo(root) {
+  const state = loadState(root);
+  const { files: localFiles, remoteConflicts } = scanLocal(root);
+  const changed = diffFiles(state.files, localFiles);
+  console.log("On " + state.bucket + ":" + state.path + " (base " + String(state.revision || "").slice(0, 12) + ")");
+  if (remoteConflicts.length) {
+    console.log("Unresolved conflicts (delete *.remote after merging):");
+    for (const c of remoteConflicts) console.log("  ! " + c);
+  }
+  if (changed.length === 0 && remoteConflicts.length === 0) {
+    console.log("Working tree clean");
+    return;
+  }
+  if (changed.length) {
+    console.log("Changes to push:");
+    for (const rel of changed) {
+      const label = !state.files[rel] ? "A" : !localFiles[rel] ? "D" : "M";
+      console.log("  " + label + " " + rel);
+    }
+  }
+}
+
+function parseSyncFlags(args, allowMessage) {
+  let dir = "";
+  let message = "";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-C" || a === "--dir") {
+      if (!args[i + 1]) throw new Error("Missing value for " + a);
+      dir = args[++i];
+    } else if (allowMessage && (a === "-m" || a === "--message")) {
+      if (!args[i + 1]) throw new Error("Missing value for " + a);
+      message = args[++i];
+    } else if (allowMessage && a.startsWith("--message=")) {
+      message = a.slice("--message=".length);
+    } else {
+      throw new Error("Unknown argument: " + a);
+    }
+  }
+  return { dir, message };
+}
+
+function usage() {
+  return [
+    "Usage: STACHE_TOKEN=... STACHE_ORIGIN=... stache.mjs <command> [args...]",
+    "",
+    "Directory sync:",
+    "  clone <bucket>:/<path> [dir]   Download a directory locally",
+    "  pull [-C dir]                  Merge upstream changes (conflicts saved as *.remote)",
+    "  push [-C dir] [-m message]     Push local delta (fails if upstream changed)",
+    "  status [-C dir]                Show local changes and unresolved *.remote conflicts",
+    "",
+    "Single operations (STACHE_BUCKET required unless noted):",
+    "  buckets | ls [path] | cat <path> | put <path> | mkdir <path>",
+    "  mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
+    "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
+  ].join("\n");
+}
+
+async function main() {
+  const [cmd, ...args] = process.argv.slice(2);
+  switch (cmd) {
+    case "buckets":
+      console.log((await request(ORIGIN, "GET", "/api/buckets")).text);
+      break;
+    case "ls":
+      console.log(
+        (await request(ORIGIN, "GET", "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/"))).text,
+      );
+      break;
+    case "cat": {
+      const data = await fetchFile(ORIGIN, needBucket(), args[0] || "");
+      process.stdout.write(data);
+      break;
+    }
+    case "put": {
+      requireToken();
+      const chunks = [];
+      for await (const c of process.stdin) chunks.push(c);
+      const res = await fetch(
+        ORIGIN + "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || ""),
+        { method: "PUT", headers: authHeaders(), body: Buffer.concat(chunks) },
+      );
+      const text = await res.text();
+      if (!res.ok) throw new Error("put failed: " + res.status + " " + text);
+      console.log(text);
+      break;
+    }
+    case "mkdir":
+      console.log((await request(ORIGIN, "POST", "/api/fs/dir", { bucket: needBucket(), path: args[0] })).text);
+      break;
+    case "mv":
+      console.log((await request(ORIGIN, "POST", "/api/fs/move", { bucket: needBucket(), from: args[0], to: args[1] })).text);
+      break;
+    case "cp":
+      console.log(
+        (await request(ORIGIN, "POST", "/api/fs/copy", { bucket: needBucket(), from: args[0], to: args[1], recursive: args.includes("-r") })).text,
+      );
+      break;
+    case "rm":
+      console.log(
+        (
+          await request(
+            ORIGIN,
+            "DELETE",
+            "/api/fs?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "") + (args.includes("-r") ? "&recursive=1" : ""),
+          )
+        ).text,
+      );
+      break;
+    case "search":
+      console.log(
+        (await request(ORIGIN, "GET", "/api/search?bucket=" + encodeURIComponent(needBucket()) + "&q=" + encodeURIComponent(args[0] || ""))).text,
+      );
+      break;
+    case "shares":
+      console.log((await request(ORIGIN, "GET", "/api/shares?bucket=" + encodeURIComponent(needBucket()))).text);
+      break;
+    case "share": {
+      const positional = args.filter((a) => !a.startsWith("--"));
+      const body = { bucket: needBucket(), path: positional[0], public: args.includes("--public") };
+      const fileIdx = args.indexOf("--file");
+      if (fileIdx >= 0 && args[fileIdx + 1]) body.file = args[fileIdx + 1];
+      const slugIdx = args.indexOf("--slug");
+      if (slugIdx >= 0 && args[slugIdx + 1]) body.slug = args[slugIdx + 1];
+      console.log((await request(ORIGIN, "POST", "/api/shares", body)).text);
+      break;
+    }
+    case "unshare":
+      console.log((await request(ORIGIN, "DELETE", "/api/shares/" + encodeURIComponent(args[0] || ""))).text);
+      break;
+    case "clone":
+      await cloneRepo(args[0], args[1]);
+      break;
+    case "pull": {
+      const { dir } = parseSyncFlags(args, false);
+      await pullRepo(dir ? path.resolve(dir) : findRepoRoot());
+      break;
+    }
+    case "push": {
+      const opts = parseSyncFlags(args, true);
+      await pushRepo(opts.dir ? path.resolve(opts.dir) : findRepoRoot(), opts);
+      break;
+    }
+    case "status": {
+      const { dir } = parseSyncFlags(args, false);
+      statusRepo(dir ? path.resolve(dir) : findRepoRoot());
+      break;
+    }
+    default:
+      console.log(usage());
+      if (cmd && cmd !== "-h" && cmd !== "--help") process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err && err.message ? err.message : String(err));
+  process.exit(1);
+});

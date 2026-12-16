@@ -113,7 +113,7 @@ For `/s/<bucket>/<path>`:
 Access is evaluated on every request:
 
 - **Read a path:** allowed if bucket admin, or a covering share's access rule matches the identity (public, authenticated member, email glob, or role). View identities are additionally restricted to their signed bucket + path prefix.
-- **Write a path:** allowed if bucket admin, or a covering share has `access.write: true` and the identity matches its access rule (inside the granted prefix for view identities). Read-only token scope always denies writes.
+- **Write a path:** allowed if bucket admin, or a covering share has `access.write: true` and the identity matches its access rule (inside the granted prefix for view identities). Read-only token scope always denies writes. `POST /api/fs/sync` requires write access to its sync root and restricts every batch change to that root's subtree.
 - **Read/write state:** read follows share read access (or bucket admin). Write requires `state.write` match, bucket admin, or share writer, plus mutation CSRF/scope checks.
 - **MCP:** Bearer-only. Actor permissions are the same as HTTP, with read-only scopes blocking all mutating tools.
 - **Content origin APIs:** limited to path-scoped FS/SQLite/search/access for the viewer's grant; bucket/share/token/state/history/MCP routes are shell-only.

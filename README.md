@@ -225,7 +225,8 @@ https://<PUBLIC_ORIGIN>/mcp
 - **Auth:** OAuth 2.1 + PKCE with dynamic client registration (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`), or `Authorization: Bearer stache_…`. Browser session cookies are never accepted on `/mcp`.
 - **Token scopes:** `full` tokens can read and write; read-only scopes (`read`, `readonly`, `read-only`, `read_only`) block mutations across HTTP, MCP tools, and collab, and cannot manage tokens or approve devices. Tokens can also be restricted to one bucket and/or path prefix (for example `team` + `/crm`) for least-privilege agents.
 - **Agents as teammates:** SQLite audit triggers can call `stache_actor()` / `stache_actor_via()` for tamper-proof attribution; hosted apps subscribe to `GET /api/fs/watch` (SSE) for live human+agent updates; folder-level `AGENTS.md` files teach agents local rules.
-- **Discovery:** `GET /llms.txt` (and `/AGENTS.md`) returns the live API guide; `GET /cli` serves a zero-dependency Node CLI helper; `GET /skills/stache-apps/SKILL.md` returns the interactive app starter kit.
+- **Discovery:** `GET /llms.txt` (and `/AGENTS.md`) returns the live API guide; `GET /cli` serves a zero-dependency Node CLI helper with directory sync (`clone`, `pull`, `push`, `status`); `GET /skills/stache-apps/SKILL.md` returns the interactive app starter kit.
+- **Directory sync:** save `/cli` as `stache.mjs`, then `stache clone team:/crm ./crm`, edit locally, and `stache push -m "message"`. Push uploads only the delta guarded by `expected_revision` (`POST /api/fs/sync`); if upstream changed, push fails with `409` so you must `stache pull` to merge first (same-file conflicts are saved as `<file>.remote` and block push until merged and deleted).
 
 ### MCP Tools & Resources
 
@@ -279,6 +280,7 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
 - **Hidden/protected paths:** `.stache/` is never exposed publicly or in non-admin listings; `.git/`, symlinks, `.env`, `.dev.vars`, and `.npmrc` are rejected everywhere.
 - **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes).
 - **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
+- **Directory sync:** `GET /api/fs/tree?bucket=<bucket>&path=<dir>` returns a recursive file manifest (`files` with per-file sha256/size plus a `revision`); `POST /api/fs/sync` applies atomic `put`/`delete` batches guarded by `expected_revision` and returns the new manifest. The `/cli` helper wraps this as `clone`, `pull`, `push`, and `status`, keeping local sync metadata in `.stache/sync.json`.
 - **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest, and internal API slugs are auto-generated with a 12-char base36 suffix (admins can override). Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
 - **SQLite safety:** queries are read-only, writes run inside an automatic transaction, and the SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, embedded transaction statements, and `VACUUM INTO`.
 
@@ -334,6 +336,8 @@ GET  /api/access?bucket=team&path=/dir
 GET  /api/fs/list?bucket=team&path=/
 GET  /api/fs/stat?bucket=team&path=/file
 GET|HEAD|PUT /api/fs/file?bucket=team&path=/file    If-Match / If-None-Match CAS, Range
+GET  /api/fs/tree?bucket=team&path=/dir              recursive file manifest + sha256 + revision
+POST /api/fs/sync                                    atomic delta push guarded by expected_revision
 POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/js
 DELETE /api/fs?bucket=team&path=/x&recursive=1
 POST /api/fs/sqlite/query, /api/fs/sqlite/exec      live/historical query, CAS/FK/RETURNING

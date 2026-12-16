@@ -72,6 +72,8 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.shellMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
+	s.shellMux.HandleFunc("GET /api/fs/tree", s.handleFSTree)
+	s.shellMux.HandleFunc("POST /api/fs/sync", s.handleFSSync)
 	s.shellMux.HandleFunc("POST /api/fs/js", s.handleFSJS)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
 	s.shellMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
@@ -178,6 +180,8 @@ func (s *Server) registerRoutes() {
 	s.contentMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.contentMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
 	s.contentMux.HandleFunc("DELETE /api/fs", s.handleFSDelete)
+	s.contentMux.HandleFunc("GET /api/fs/tree", s.handleFSTree)
+	s.contentMux.HandleFunc("POST /api/fs/sync", s.handleFSSync)
 	s.contentMux.HandleFunc("POST /api/fs/sqlite/query", s.handleSQLiteQuery)
 	s.contentMux.HandleFunc("POST /api/fs/sqlite/exec", s.handleSQLiteExec)
 	s.contentMux.HandleFunc("POST /api/fs/sqlite/batch", s.handleSQLiteBatch)
@@ -200,6 +204,8 @@ func limitRequestBody(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/fs/file" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
 		limit = maxUploadBytes + 1
+	case r.URL.Path == "/api/fs/sync" && r.Method == http.MethodPost:
+		limit = maxSyncBytes + 1
 	case r.URL.Path == "/mcp":
 		limit = 64 << 20
 	case r.URL.Path == "/api/fs/js":

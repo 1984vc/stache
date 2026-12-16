@@ -2,7 +2,7 @@
 
 All routes are served by the Go `stache` binary. When `CONTENT_ORIGIN` and `STACHE_CONTENT_LISTEN` are configured, the shell origin and content origin expose different route sets (noted below). Otherwise both run on one listener.
 
-All JSON errors have the shape `{"error":"code","message":"optional detail"}` unless noted. Request bodies are limited per route (8 MiB default; 50 MiB for file uploads; 16 MiB for JavaScript scripts; 64 MiB for MCP).
+All JSON errors have the shape `{"error":"code","message":"optional detail"}` unless noted. Request bodies are limited per route (8 MiB default; 50 MiB for file uploads; 100 MiB for `/api/fs/sync` batches; 16 MiB for JavaScript scripts; 64 MiB for MCP).
 
 ## Authentication
 
@@ -86,6 +86,8 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
 | `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |
+| `GET` | `/api/fs/tree?bucket=&path=` | path read | Recursive file manifest (`files` + `sha256` + `revision`) |
+| `POST` | `/api/fs/sync` | path write + CSRF | Atomic `put`/`delete` delta batch guarded by `expected_revision` |
 | `POST` | `/api/fs/js` | bucket admin + CSRF | Run transactional JavaScript script |
 | `POST` | `/api/fs/sqlite/query` | path read (or bucket admin for `sha`) | Read-only SQL query (live or historical commit) |
 | `POST` | `/api/fs/sqlite/exec` | path write + CSRF | Transactional SQL writes (FK on, RETURNING) |
@@ -119,6 +121,7 @@ Only these routes are registered on the content origin when split:
 - `GET /_open` (view-grant handshake; sets `stache_view` cookie)
 - `GET /api/access`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/file` (+ `HEAD`)
 - `PUT /api/fs/file`, `POST /api/fs/dir`, `/api/fs/move`, `/api/fs/copy`, `DELETE /api/fs`
+- `GET /api/fs/tree`, `POST /api/fs/sync`
 - `POST /api/fs/sqlite/query`, `/api/fs/sqlite/exec`, `/api/fs/sqlite/batch`
 - `GET /api/fs/sqlite/schema`, `/api/fs/watch` (SSE)
 - `GET /api/search`
@@ -188,6 +191,39 @@ DELETE /api/fs?bucket=team&path=/docs/b.md&recursive=1
 ```
 
 `DELETE` on a non-empty directory without `recursive=1` returns `409 not_empty`. Non-admin share writers cannot delete or move the shared root.
+
+Directory sync manifest and delta push:
+
+```http
+GET /api/fs/tree?bucket=team&path=/crm
+→ {"bucket":"team","path":"/crm","revision":"<sha256 over sorted files>","files":[
+  {"path":"/crm/index.html","size":1234,"sha256":"...","contentType":"text/html; charset=utf-8","updatedAt":"..."},
+  {"path":"/crm/notes/todo.md","size":12,"sha256":"...","contentType":"text/markdown; charset=utf-8","updatedAt":"..."}
+]}
+```
+
+```http
+POST /api/fs/sync
+{
+  "bucket": "team",
+  "path": "/crm",
+  "expected_revision": "<revision from clone/pull>",
+  "message": "update CRM notes",
+  "changes": [
+    {"op":"put","path":"/crm/notes/todo.md","content":"# Todo\n","encoding":"utf8","sha256":"<new sha>"},
+    {"op":"put","path":"/crm/data.bin","encoding":"base64","content":"AAEC/w=="},
+    {"op":"delete","path":"/crm/notes/old.md"}
+  ]
+}
+→ {"bucket":"team","path":"/crm","revision":"<new revision>","files":[...],
+   "applied":{"written":2,"deleted":1},"committed":true,"commit":"<bucket git sha>"}
+```
+
+- Sync roots must be directories, either bucket-admin paths or a directory share the caller can read/write. Every change path must stay inside `path`; `.stache`/`.git`/`.env` paths and deleting the root itself are rejected.
+- `put` content defaults to UTF-8 text; use `"encoding":"base64"` for binary. Optional `sha256` verifies uploaded bytes. Parent directories are created automatically on `put` and pruned when emptied by `delete`.
+- `expected_revision` is checked under the bucket store lock before any mutation: if upstream changed, `POST /api/fs/sync` returns `409` (`conflict`) with `{path, expected, actual}` and applies nothing.
+- On success the response includes the full new manifest/revision. For unscoped bucket admins with git history enabled, sync also creates a bucket git commit using `message` (or `sync: update /path`). Watch events are emitted for every written/deleted file.
+- The `/cli` helper wraps this API as `clone`, `pull`, `push`, and `status`; it stores sync metadata in `<clone>/.stache/sync.json`, rejects `push` if upstream changed, and saves same-file pull conflicts as `<file>.remote` (which blocks `push` until merged and deleted).
 
 JavaScript:
 
@@ -462,4 +498,4 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 - HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.
 - `GET /robots.txt` disallows crawling (`User-agent: * / Disallow: /`).
-- `GET /cli` serves a zero-dependency Node script driven by `STACHE_ORIGIN`, `STACHE_TOKEN`, and `STACHE_BUCKET`, supporting `buckets`, `ls`, `cat`, `put`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, and `unshare`.
+- `GET /cli` serves a zero-dependency Node script driven by `STACHE_ORIGIN`, `STACHE_TOKEN`, and `STACHE_BUCKET`, supporting directory sync (`clone`, `pull`, `push`, `status`) plus `buckets`, `ls`, `cat`, `put`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, and `unshare`.

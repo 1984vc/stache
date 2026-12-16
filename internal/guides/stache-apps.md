@@ -39,6 +39,10 @@ Files stored in a bucket can be downloaded raw, byte-for-byte over HTTP—don't 
 - For direct downloads in an app, link to `/api/fs/file?bucket=...&path=...` with an HTML `download` attribute (or `fetch()` it as a blob). URL-encode the path query parameter.
 - For agents, prefer raw HTTP downloads for large or binary files; MCP `read_file` returns file content as JSON text and works best for text files or line pagination.
 
+### Directory sync for agents
+
+For editing a whole folder locally, use the zero-dependency Node helper served at `GET /cli` (save as `stache.mjs`): `stache clone <bucket>:/<path> ./dir`, edit files locally, `stache status`, and `stache push -m "message"`. If upstream changed, `push` fails (`409`) so you must `stache pull` to merge upstream first (same-file conflicts are saved as `<file>.remote` and block `push` until merged and deleted). Under the hood this uses `GET /api/fs/tree` (recursive file manifest + `revision`) and `POST /api/fs/sync` (atomic `put`/`delete` delta guarded by `expected_revision`). It respects shares, token bucket/path scopes, and read-only scopes just like other FS APIs.
+
 ---
 
 ## 2. Data Modeling Rules (Human + Agent Friendly)
