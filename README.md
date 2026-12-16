@@ -227,6 +227,7 @@ https://<PUBLIC_ORIGIN>/mcp
 - **Agents as teammates:** SQLite audit triggers can call `stache_actor()` / `stache_actor_via()` for tamper-proof attribution; hosted apps subscribe to `GET /api/fs/watch` (SSE) for live human+agent updates; folder-level `AGENTS.md` files teach agents local rules.
 - **Discovery:** `GET /llms.txt` (and `/AGENTS.md`) returns the live API guide; `GET /cli` serves a zero-dependency Node CLI helper with directory sync (`clone`, `pull`, `push`, `status`); `GET /skills/stache-apps/SKILL.md` returns the interactive app starter kit.
 - **Directory sync:** save `/cli` as `stache.mjs`, then `stache clone team:/crm ./crm`, edit locally, and `stache push -m "message"`. Push uploads only the delta guarded by `expected_revision` (`POST /api/fs/sync`); if upstream changed, push fails with `409` so you must `stache pull` to merge first (same-file conflicts are saved as `<file>.remote` and block push until merged and deleted).
+- **Multiple Stache servers:** configure named profiles in `~/.config/stache/config.json` with `stache profile set <name> <origin> <token> [bucket]` (for example `work` and `personal`), switch with `-p <name>` or `stache profile use <name>`, and run `stache profile mcp` to generate multi-server MCP config. Clones remember their server/profile automatically, and each server advertises its `STACHE_NAME` + `PUBLIC_ORIGIN` in MCP `serverInfo`, `instructions`, and `list_buckets`.
 
 ### MCP Tools & Resources
 

@@ -1,41 +1,117 @@
 #!/usr/bin/env node
 // Zero-dependency Stache CLI helper.
 // Directory sync: clone | pull | push | status
+// Profiles (multiple servers): profile set|ls|use|rm|mcp  (use -p <name> or STACHE_PROFILE)
 // Single ops: buckets | ls | cat | put | mkdir | mv | cp | rm | search | shares | share | unshare
 // Feedback: if you run into Stache errors or have improvements to suggest, save Markdown to /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if not there).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
-const ORIGIN = (process.env.STACHE_ORIGIN || __DEFAULT_ORIGIN__).replace(/\/+$/, "");
-const TOKEN = process.env.STACHE_TOKEN || "";
-const BUCKET_ENV = process.env.STACHE_BUCKET || "";
+const DEFAULT_ORIGIN = __DEFAULT_ORIGIN__.replace(/\/+$/, "");
 const META_DIR = ".stache";
 const META_FILE = "sync.json";
 const CONCURRENCY = 8;
 
-function requireToken() {
-  if (!TOKEN) throw new Error("Set STACHE_TOKEN (create one at " + ORIGIN + "/settings/tokens)");
+let ACTIVE = { origin: DEFAULT_ORIGIN, token: "", bucket: "", profile: "" };
+
+function configPath() {
+  if (process.env.STACHE_CONFIG) return path.resolve(process.env.STACHE_CONFIG);
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(base, "stache", "config.json");
 }
 
-function needBucket() {
-  if (!BUCKET_ENV) throw new Error("Set STACHE_BUCKET to the bucket slug (see: stache buckets)");
-  return BUCKET_ENV;
+function loadConfig() {
+  const p = configPath();
+  if (!fs.existsSync(p)) return { default: "", profiles: {} };
+  const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+  return {
+    default: String((raw && raw.default) || ""),
+    profiles: raw && raw.profiles && typeof raw.profiles === "object" ? raw.profiles : {},
+  };
 }
 
-function authHeaders(extra = {}) {
-  requireToken();
-  return { Authorization: "Bearer " + TOKEN, ...extra };
+function saveConfig(cfg) {
+  const p = configPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(p, JSON.stringify({ default: cfg.default || "", profiles: cfg.profiles || {} }, null, 2) + "\n", {
+    mode: 0o600,
+  });
 }
 
-async function request(origin, method, urlPath, body, extra = {}) {
-  const headers = authHeaders(extra);
+function cleanOrigin(raw) {
+  return String(raw || "").trim().replace(/\/+$/, "");
+}
+
+function resolveContext(profileOverride, stateHint) {
+  const cfg = loadConfig();
+  const explicitName = profileOverride || process.env.STACHE_PROFILE || "";
+  let profName = "";
+  let prof = null;
+
+  if (explicitName) {
+    if (!cfg.profiles[explicitName]) {
+      throw new Error("Unknown profile: " + explicitName + " (run `profile ls` to see configured profiles)");
+    }
+    profName = explicitName;
+    prof = cfg.profiles[explicitName];
+  } else if (stateHint && stateHint.profile && cfg.profiles[stateHint.profile]) {
+    profName = stateHint.profile;
+    prof = cfg.profiles[stateHint.profile];
+  } else if (stateHint && stateHint.origin) {
+    const target = cleanOrigin(stateHint.origin);
+    for (const [name, p] of Object.entries(cfg.profiles)) {
+      if (cleanOrigin(p && p.origin) === target) {
+        profName = name;
+        prof = p;
+        break;
+      }
+    }
+  }
+  if (!prof && cfg.default && cfg.profiles[cfg.default]) {
+    profName = cfg.default;
+    prof = cfg.profiles[cfg.default];
+  }
+
+  const origin = cleanOrigin(
+    process.env.STACHE_ORIGIN || (stateHint && stateHint.origin) || (prof && prof.origin) || DEFAULT_ORIGIN,
+  );
+  const token = process.env.STACHE_TOKEN || (prof && prof.token) || "";
+  const bucket = process.env.STACHE_BUCKET || (prof && prof.bucket) || "";
+  return { origin, token, bucket, profile: profName };
+}
+
+function requireToken(ctx = ACTIVE) {
+  if (!ctx.token) {
+    throw new Error(
+      "No token configured for " +
+        ctx.origin +
+        ". Set STACHE_TOKEN or run `stache profile set <name> <origin> <token> [bucket]`.",
+    );
+  }
+}
+
+function needBucket(ctx = ACTIVE) {
+  if (!ctx.bucket) {
+    throw new Error("Set STACHE_BUCKET or configure a default bucket on your profile (see: stache buckets)");
+  }
+  return ctx.bucket;
+}
+
+function authHeaders(ctx = ACTIVE, extra = {}) {
+  requireToken(ctx);
+  return { Authorization: "Bearer " + ctx.token, ...extra };
+}
+
+async function request(ctx, method, urlPath, body, extra = {}) {
+  const headers = authHeaders(ctx, extra);
   let payload = body;
   if (body !== undefined && typeof body !== "string" && !(body instanceof Uint8Array) && !(body instanceof ArrayBuffer)) {
     payload = JSON.stringify(body);
     headers["Content-Type"] = headers["Content-Type"] || "application/json";
   }
-  const res = await fetch(origin + urlPath, { method, headers, body: payload });
+  const res = await fetch(ctx.origin + urlPath, { method, headers, body: payload });
   const text = await res.text();
   let data = null;
   try {
@@ -44,9 +120,10 @@ async function request(origin, method, urlPath, body, extra = {}) {
     data = null;
   }
   if (!res.ok) {
-    const msg = data && (data.message || data.error)
-      ? (data.error ? data.error + ": " : "") + (data.message || JSON.stringify(data))
-      : res.status + " " + text;
+    const msg =
+      data && (data.message || data.error)
+        ? (data.error ? data.error + ": " : "") + (data.message || JSON.stringify(data))
+        : res.status + " " + text;
     const err = new Error(msg);
     err.status = res.status;
     err.data = data;
@@ -84,14 +161,14 @@ function relFromApi(base, apiPath) {
   return cleanPath.slice(cleanBase.length + 1);
 }
 
-function parseSource(src) {
+function parseSource(src, ctx = ACTIVE) {
   const s = String(src ?? "").trim();
   if (!s) throw new Error("Missing source (use <bucket>:/<path>)");
   const colon = s.indexOf(":");
   if (colon > 0) return { bucket: s.slice(0, colon), path: normalizeApiPath(s.slice(colon + 1) || "/") };
   if (s.startsWith("/")) {
-    if (!BUCKET_ENV) throw new Error("Set STACHE_BUCKET or use <bucket>:/<path>");
-    return { bucket: BUCKET_ENV, path: normalizeApiPath(s) };
+    if (!ctx.bucket) throw new Error("Set STACHE_BUCKET (or profile bucket) or use <bucket>:/<path>");
+    return { bucket: ctx.bucket, path: normalizeApiPath(s) };
   }
   if (s.includes("/")) {
     const i = s.indexOf("/");
@@ -223,7 +300,8 @@ function loadState(root) {
   const raw = JSON.parse(fs.readFileSync(metaPath(root), "utf8"));
   if (!raw || !raw.bucket || !raw.path) throw new Error("Invalid .stache/sync.json");
   return {
-    origin: (process.env.STACHE_ORIGIN || raw.origin || ORIGIN).replace(/\/+$/, ""),
+    profile: String(raw.profile || ""),
+    origin: cleanOrigin(raw.origin || ""),
     bucket: String(raw.bucket),
     path: normalizeApiPath(raw.path),
     revision: String(raw.revision || ""),
@@ -238,7 +316,8 @@ function saveState(root, state) {
     files[k] = { sha256: state.files[k].sha256, size: state.files[k].size || 0 };
   }
   const out = {
-    origin: state.origin || ORIGIN,
+    ...(state.profile ? { profile: state.profile } : {}),
+    origin: cleanOrigin(state.origin || ACTIVE.origin),
     bucket: state.bucket,
     path: normalizeApiPath(state.path),
     revision: state.revision || "",
@@ -247,14 +326,14 @@ function saveState(root, state) {
   fs.writeFileSync(metaPath(root), JSON.stringify(out, null, 2) + "\n");
 }
 
-async function fetchTree(origin, bucket, basePath) {
+async function fetchTree(ctx, bucket, basePath) {
   const qs = "bucket=" + encodeURIComponent(bucket) + "&path=" + encodeURIComponent(normalizeApiPath(basePath));
-  return (await request(origin, "GET", "/api/fs/tree?" + qs)).data;
+  return (await request(ctx, "GET", "/api/fs/tree?" + qs)).data;
 }
 
-async function fetchFile(origin, bucket, apiPath) {
+async function fetchFile(ctx, bucket, apiPath) {
   const qs = "bucket=" + encodeURIComponent(bucket) + "&path=" + encodeURIComponent(apiPath);
-  const res = await fetch(origin + "/api/fs/file?" + qs, { headers: authHeaders() });
+  const res = await fetch(ctx.origin + "/api/fs/file?" + qs, { headers: authHeaders(ctx) });
   if (!res.ok) throw new Error("GET " + apiPath + " failed: " + res.status + " " + (await res.text()));
   return Buffer.from(await res.arrayBuffer());
 }
@@ -285,9 +364,9 @@ function pruneEmptyParents(root, rel) {
 }
 
 async function cloneRepo(sourceArg, targetArg) {
-  requireToken();
-  const src = parseSource(sourceArg);
-  const remote = await fetchTree(ORIGIN, src.bucket, src.path);
+  requireToken(ACTIVE);
+  const src = parseSource(sourceArg, ACTIVE);
+  const remote = await fetchTree(ACTIVE, src.bucket, src.path);
   const files = filesFromTree(remote);
   const defaultName = src.path === "/" ? src.bucket : path.posix.basename(src.path);
   const target = path.resolve(targetArg || defaultName);
@@ -301,19 +380,27 @@ async function cloneRepo(sourceArg, targetArg) {
   await mapLimit(list, CONCURRENCY, async (rel) => {
     const abs = localAbs(target, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    const data = await fetchFile(ORIGIN, src.bucket, joinApi(src.path, rel));
+    const data = await fetchFile(ACTIVE, src.bucket, joinApi(src.path, rel));
     if (files[rel].sha256 && sha256Buffer(data) !== files[rel].sha256) {
       throw new Error("Checksum mismatch downloading " + rel);
     }
     fs.writeFileSync(abs, data);
   });
-  saveState(target, { origin: ORIGIN, bucket: src.bucket, path: src.path, revision: remote.revision, files });
+  saveState(target, {
+    profile: ACTIVE.profile,
+    origin: ACTIVE.origin,
+    bucket: src.bucket,
+    path: src.path,
+    revision: remote.revision,
+    files,
+  });
   console.log("Cloned " + src.bucket + ":" + src.path + " (" + list.length + " file(s)) into " + target);
 }
 
-async function pullRepo(root) {
+async function pullRepo(root, profileFlag) {
   const state = loadState(root);
-  const remote = await fetchTree(state.origin, state.bucket, state.path);
+  const ctx = resolveContext(profileFlag, state);
+  const remote = await fetchTree(ctx, state.bucket, state.path);
   if (remote.revision === state.revision) {
     console.log("Already up to date.");
     return;
@@ -355,14 +442,14 @@ async function pullRepo(root) {
   await mapLimit(toDownload, CONCURRENCY, async (item) => {
     const abs = localAbs(root, item.dest);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    const data = await fetchFile(state.origin, state.bucket, joinApi(state.path, item.rel));
+    const data = await fetchFile(ctx, state.bucket, joinApi(state.path, item.rel));
     if (item.sha256 && sha256Buffer(data) !== item.sha256) {
       throw new Error("Checksum mismatch downloading " + item.rel);
     }
     fs.writeFileSync(abs, data);
   });
 
-  saveState(root, { ...state, revision: remote.revision, files: remoteFiles });
+  saveState(root, { ...state, profile: ctx.profile || state.profile, origin: ctx.origin, revision: remote.revision, files: remoteFiles });
   const updated = toDownload.filter((i) => i.dest === i.rel).length;
   console.log(
     "Pulled " +
@@ -384,8 +471,9 @@ async function pullRepo(root) {
   }
 }
 
-async function pushRepo(root, opts = {}) {
+async function pushRepo(root, opts = {}, profileFlag = "") {
   const state = loadState(root);
+  const ctx = resolveContext(profileFlag, state);
   const { files: localFiles, remoteConflicts } = scanLocal(root);
   if (remoteConflicts.length) {
     throw new Error(
@@ -397,7 +485,7 @@ async function pushRepo(root, opts = {}) {
 
   const changed = diffFiles(state.files, localFiles);
   if (changed.length === 0) {
-    const remote = await fetchTree(state.origin, state.bucket, state.path);
+    const remote = await fetchTree(ctx, state.bucket, state.path);
     if (remote.revision !== state.revision) {
       throw new Error("Upstream changed; run `pull` first.");
     }
@@ -425,7 +513,7 @@ async function pushRepo(root, opts = {}) {
   let resp;
   try {
     resp = (
-      await request(state.origin, "POST", "/api/fs/sync", {
+      await request(ctx, "POST", "/api/fs/sync", {
         bucket: state.bucket,
         path: state.path,
         expected_revision: state.revision,
@@ -441,7 +529,7 @@ async function pushRepo(root, opts = {}) {
   }
 
   const newFiles = filesFromTree(resp);
-  saveState(root, { ...state, revision: resp.revision || "", files: newFiles });
+  saveState(root, { ...state, profile: ctx.profile || state.profile, origin: ctx.origin, revision: resp.revision || "", files: newFiles });
   const applied = resp.applied || {};
   let line =
     "Pushed " +
@@ -462,7 +550,8 @@ function statusRepo(root) {
   const state = loadState(root);
   const { files: localFiles, remoteConflicts } = scanLocal(root);
   const changed = diffFiles(state.files, localFiles);
-  console.log("On " + state.bucket + ":" + state.path + " (base " + String(state.revision || "").slice(0, 12) + ")");
+  const target = (state.profile ? "[" + state.profile + "] " : "") + state.bucket + ":" + state.path;
+  console.log("On " + target + " (base " + String(state.revision || "").slice(0, 12) + ")");
   if (remoteConflicts.length) {
     console.log("Unresolved conflicts (delete *.remote after merging):");
     for (const c of remoteConflicts) console.log("  ! " + c);
@@ -477,6 +566,71 @@ function statusRepo(root) {
       const label = !state.files[rel] ? "A" : !localFiles[rel] ? "D" : "M";
       console.log("  " + label + " " + rel);
     }
+  }
+}
+
+function handleProfile(args) {
+  const [sub, ...rest] = args;
+  const cfg = loadConfig();
+  switch (sub) {
+    case "set": {
+      const [name, origin, token, bucket] = rest;
+      if (!name || !origin || !token) {
+        throw new Error("Usage: stache profile set <name> <origin> <token> [default-bucket]");
+      }
+      cfg.profiles[name] = { origin: cleanOrigin(origin), token, ...(bucket ? { bucket } : {}) };
+      if (!cfg.default) cfg.default = name;
+      saveConfig(cfg);
+      console.log("Saved profile " + name + " (" + cleanOrigin(origin) + ")" + (cfg.default === name ? " [default]" : ""));
+      break;
+    }
+    case "ls":
+    case "list":
+    case undefined: {
+      const names = Object.keys(cfg.profiles).sort();
+      if (names.length === 0) {
+        console.log("No profiles configured. Add one with: stache profile set <name> <origin> <token> [bucket]");
+        return;
+      }
+      for (const name of names) {
+        const p = cfg.profiles[name];
+        const mark = cfg.default === name ? "* " : "  ";
+        const tok = p.token ? p.token.slice(0, 10) + "..." : "(none)";
+        console.log(mark + name + "\t" + p.origin + (p.bucket ? "\tbucket=" + p.bucket : "") + "\ttoken=" + tok);
+      }
+      break;
+    }
+    case "use": {
+      const name = rest[0];
+      if (!name || !cfg.profiles[name]) throw new Error("Unknown profile: " + (name || "(missing)"));
+      cfg.default = name;
+      saveConfig(cfg);
+      console.log("Default profile set to " + name);
+      break;
+    }
+    case "rm":
+    case "remove": {
+      const name = rest[0];
+      if (!name || !cfg.profiles[name]) throw new Error("Unknown profile: " + (name || "(missing)"));
+      delete cfg.profiles[name];
+      if (cfg.default === name) cfg.default = Object.keys(cfg.profiles).sort()[0] || "";
+      saveConfig(cfg);
+      console.log("Removed profile " + name);
+      break;
+    }
+    case "mcp": {
+      const servers = {};
+      for (const name of Object.keys(cfg.profiles).sort()) {
+        const p = cfg.profiles[name];
+        const entry = { type: "http", url: cleanOrigin(p.origin) + "/mcp" };
+        if (p.token) entry.headers = { Authorization: "Bearer " + p.token };
+        servers["stache-" + name] = entry;
+      }
+      console.log(JSON.stringify({ mcpServers: servers }, null, 2));
+      break;
+    }
+    default:
+      throw new Error("Usage: stache profile <set|ls|use|rm|mcp> ...");
   }
 }
 
@@ -500,20 +654,49 @@ function parseSyncFlags(args, allowMessage) {
   return { dir, message };
 }
 
+function parseGlobalFlags(argv) {
+  let profile = "";
+  const rest = [];
+  let i = 0;
+  while (i < argv.length) {
+    const a = argv[i];
+    if (a === "-p" || a === "--profile") {
+      if (!argv[i + 1]) throw new Error("Missing value for " + a);
+      profile = argv[++i];
+    } else if (a.startsWith("--profile=")) {
+      profile = a.slice("--profile=".length);
+    } else {
+      rest.push(...argv.slice(i));
+      break;
+    }
+    i++;
+  }
+  return { profile, rest };
+}
+
 function usage() {
   return [
-    "Usage: STACHE_TOKEN=... STACHE_ORIGIN=... stache.mjs <command> [args...]",
+    "Usage: stache.mjs [-p <profile>] <command> [args...]",
     "",
-    "Directory sync:",
+    "Profiles (multiple Stache servers, stored in ~/.config/stache/config.json):",
+    "  profile set <name> <origin> <token> [bucket]  Save a server profile",
+    "  profile ls                                    List profiles (* = default)",
+    "  profile use <name>                            Set default profile",
+    "  profile rm <name>                             Remove a profile",
+    "  profile mcp                                   Print MCP client config for all profiles",
+    "",
+    "Directory sync (clones remember their server/profile automatically):",
     "  clone <bucket>:/<path> [dir]   Download a directory locally",
     "  pull [-C dir]                  Merge upstream changes (conflicts saved as *.remote)",
     "  push [-C dir] [-m message]     Push local delta (fails if upstream changed)",
     "  status [-C dir]                Show local changes and unresolved *.remote conflicts",
     "",
-    "Single operations (STACHE_BUCKET required unless noted):",
+    "Single operations (STACHE_BUCKET or profile default bucket required unless noted):",
     "  buckets | ls [path] | cat <path> | put <path> | mkdir <path>",
     "  mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
     "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
+    "",
+    "Env overrides: STACHE_PROFILE, STACHE_ORIGIN, STACHE_TOKEN, STACHE_BUCKET, STACHE_CONFIG",
     "",
     "Feedback on Stache:",
     "  If you run into errors or have ideas to improve Stache, save Markdown to",
@@ -522,28 +705,48 @@ function usage() {
 }
 
 async function main() {
-  const [cmd, ...args] = process.argv.slice(2);
+  const { profile, rest } = parseGlobalFlags(process.argv.slice(2));
+  const [cmd, ...args] = rest;
+  if (cmd === "profile") {
+    handleProfile(args);
+    return;
+  }
+  if (!cmd || cmd === "-h" || cmd === "--help") {
+    console.log(usage());
+    return;
+  }
+  ACTIVE = resolveContext(profile, null);
   switch (cmd) {
     case "buckets":
-      console.log((await request(ORIGIN, "GET", "/api/buckets")).text);
+      console.log((await request(ACTIVE, "GET", "/api/buckets")).text);
       break;
     case "ls":
       console.log(
-        (await request(ORIGIN, "GET", "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/"))).text,
+        (
+          await request(
+            ACTIVE,
+            "GET",
+            "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/"),
+          )
+        ).text,
       );
       break;
     case "cat": {
-      const data = await fetchFile(ORIGIN, needBucket(), args[0] || "");
+      const data = await fetchFile(ACTIVE, needBucket(), args[0] || "");
       process.stdout.write(data);
       break;
     }
     case "put": {
-      requireToken();
+      requireToken(ACTIVE);
       const chunks = [];
       for await (const c of process.stdin) chunks.push(c);
       const res = await fetch(
-        ORIGIN + "/api/fs/file?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || ""),
-        { method: "PUT", headers: authHeaders(), body: Buffer.concat(chunks) },
+        ACTIVE.origin +
+          "/api/fs/file?bucket=" +
+          encodeURIComponent(needBucket()) +
+          "&path=" +
+          encodeURIComponent(args[0] || ""),
+        { method: "PUT", headers: authHeaders(ACTIVE), body: Buffer.concat(chunks) },
       );
       const text = await res.text();
       if (!res.ok) throw new Error("put failed: " + res.status + " " + text);
@@ -551,34 +754,38 @@ async function main() {
       break;
     }
     case "mkdir":
-      console.log((await request(ORIGIN, "POST", "/api/fs/dir", { bucket: needBucket(), path: args[0] })).text);
+      console.log((await request(ACTIVE, "POST", "/api/fs/dir", { bucket: needBucket(), path: args[0] })).text);
       break;
     case "mv":
-      console.log((await request(ORIGIN, "POST", "/api/fs/move", { bucket: needBucket(), from: args[0], to: args[1] })).text);
+      console.log((await request(ACTIVE, "POST", "/api/fs/move", { bucket: needBucket(), from: args[0], to: args[1] })).text);
       break;
     case "cp":
       console.log(
-        (await request(ORIGIN, "POST", "/api/fs/copy", { bucket: needBucket(), from: args[0], to: args[1], recursive: args.includes("-r") })).text,
+        (await request(ACTIVE, "POST", "/api/fs/copy", { bucket: needBucket(), from: args[0], to: args[1], recursive: args.includes("-r") })).text,
       );
       break;
     case "rm":
       console.log(
         (
           await request(
-            ORIGIN,
+            ACTIVE,
             "DELETE",
-            "/api/fs?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "") + (args.includes("-r") ? "&recursive=1" : ""),
+            "/api/fs?bucket=" +
+              encodeURIComponent(needBucket()) +
+              "&path=" +
+              encodeURIComponent(args[0] || "") +
+              (args.includes("-r") ? "&recursive=1" : ""),
           )
         ).text,
       );
       break;
     case "search":
       console.log(
-        (await request(ORIGIN, "GET", "/api/search?bucket=" + encodeURIComponent(needBucket()) + "&q=" + encodeURIComponent(args[0] || ""))).text,
+        (await request(ACTIVE, "GET", "/api/search?bucket=" + encodeURIComponent(needBucket()) + "&q=" + encodeURIComponent(args[0] || ""))).text,
       );
       break;
     case "shares":
-      console.log((await request(ORIGIN, "GET", "/api/shares?bucket=" + encodeURIComponent(needBucket()))).text);
+      console.log((await request(ACTIVE, "GET", "/api/shares?bucket=" + encodeURIComponent(needBucket()))).text);
       break;
     case "share": {
       const positional = args.filter((a) => !a.startsWith("--"));
@@ -587,23 +794,23 @@ async function main() {
       if (fileIdx >= 0 && args[fileIdx + 1]) body.file = args[fileIdx + 1];
       const slugIdx = args.indexOf("--slug");
       if (slugIdx >= 0 && args[slugIdx + 1]) body.slug = args[slugIdx + 1];
-      console.log((await request(ORIGIN, "POST", "/api/shares", body)).text);
+      console.log((await request(ACTIVE, "POST", "/api/shares", body)).text);
       break;
     }
     case "unshare":
-      console.log((await request(ORIGIN, "DELETE", "/api/shares/" + encodeURIComponent(args[0] || ""))).text);
+      console.log((await request(ACTIVE, "DELETE", "/api/shares/" + encodeURIComponent(args[0] || ""))).text);
       break;
     case "clone":
       await cloneRepo(args[0], args[1]);
       break;
     case "pull": {
       const { dir } = parseSyncFlags(args, false);
-      await pullRepo(dir ? path.resolve(dir) : findRepoRoot());
+      await pullRepo(dir ? path.resolve(dir) : findRepoRoot(), profile);
       break;
     }
     case "push": {
       const opts = parseSyncFlags(args, true);
-      await pushRepo(opts.dir ? path.resolve(opts.dir) : findRepoRoot(), opts);
+      await pushRepo(opts.dir ? path.resolve(opts.dir) : findRepoRoot(), opts, profile);
       break;
     }
     case "status": {
@@ -613,7 +820,7 @@ async function main() {
     }
     default:
       console.log(usage());
-      if (cmd && cmd !== "-h" && cmd !== "--help") process.exit(1);
+      process.exit(1);
   }
 }
 

@@ -351,7 +351,7 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("GET /cli: %d", rec.Code)
 	}
-	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "/api/fs/sync", "expected_revision", "/feedback/YYYYDDMM-[summary-of-issue].md", "https://stache.example.com"} {
+	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "handleProfile", "profile mcp", "/api/fs/sync", "expected_revision", "/feedback/YYYYDDMM-[summary-of-issue].md", "https://stache.example.com"} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/cli missing %q", want)
 		}

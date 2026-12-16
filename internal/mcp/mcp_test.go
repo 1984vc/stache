@@ -185,10 +185,10 @@ func TestMCPGuidesAndResources(t *testing.T) {
 		return rec
 	}
 
-	// initialize advertises resources capability and points to stache://guides/apps + get_guide
+	// initialize advertises resources capability, server identity, and points to stache://guides/apps + get_guide
 	rec := call(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"resources":{}`) || !strings.Contains(rec.Body.String(), `stache://guides/apps`) {
-		t.Fatalf("initialize missing resources/guide pointer: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"resources":{}`) || !strings.Contains(rec.Body.String(), `stache://guides/apps`) || !strings.Contains(rec.Body.String(), `"title":"stache.example.com"`) {
+		t.Fatalf("initialize missing resources/identity/guide pointer: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// resources/list exposes stache://guides/apps
@@ -267,7 +267,7 @@ func TestMCPBucketScopingAndCrossMove(t *testing.T) {
 	}
 
 	// Team admin sees team only; non-global bucket admin is allowed to use MCP.
-	if out := call("team", "tools/call", "list_buckets", map[string]any{}); !strings.Contains(out, `\"team\"`) || strings.Contains(out, `\"mdp\"`) {
+	if out := call("team", "tools/call", "list_buckets", map[string]any{}); !strings.Contains(out, `\"team\"`) || strings.Contains(out, `\"mdp\"`) || !strings.Contains(out, `\"origin\": \"https://stache.example.com\"`) {
 		t.Fatalf("team list_buckets: %s", out)
 	}
 	if out := call("team", "tools/call", "write_file", map[string]any{"bucket": "team", "path": "/a.txt", "content": "hello"}); strings.Contains(out, `"isError":true`) {

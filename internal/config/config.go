@@ -11,6 +11,7 @@ import (
 type Config struct {
 	Listen        string
 	DataDir       string
+	InstanceName  string
 	PublicOrigin  string
 	ContentOrigin string
 	AdminEmails   []string
@@ -37,6 +38,7 @@ func FromEnv() (Config, error) {
 	cfg := Config{
 		Listen:             envOr("STACHE_LISTEN", "127.0.0.1:8080"),
 		DataDir:            envOr("STACHE_DATA_DIR", "./data"),
+		InstanceName:       strings.TrimSpace(os.Getenv("STACHE_NAME")),
 		PublicOrigin:       envOr("PUBLIC_ORIGIN", "http://127.0.0.1:8080"),
 		ContentOrigin:      strings.TrimSpace(os.Getenv("CONTENT_ORIGIN")),
 		AdminEmails:        splitCSV(os.Getenv("ADMIN_EMAILS")),
@@ -70,6 +72,9 @@ func (c *Config) Validate() error {
 	}
 	c.publicURL = pub
 	c.PublicOrigin = pub.Scheme + "://" + pub.Host
+	if strings.TrimSpace(c.InstanceName) == "" {
+		c.InstanceName = pub.Hostname()
+	}
 
 	if c.AuthBrokerIssuer == "" && c.AuthBrokerURL != "" {
 		c.AuthBrokerIssuer = strings.TrimRight(c.AuthBrokerURL, "/")
