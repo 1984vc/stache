@@ -209,7 +209,7 @@ https://<PUBLIC_ORIGIN>/mcp
 | **Filesystem** | `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm` *(cross-bucket `mv`/`cp` when admin of both)* |
 | **Files & Search** | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `run_js` |
 | **SQLite** | `sqlite_query` *(live or historical `sha`)*, `sqlite_exec` *(auto-transactional, FK on, `RETURNING`, `expected_sha256` CAS)*, `sqlite_batch` *(atomic multi-statement/row-level locking)*, `sqlite_diff` *(semantic schema/row history diff)*, `sqlite_schema` *(one-call introspection)* |
-| **Sharing** | `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
+| **Sharing** | `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
 | **State & Comments** | `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment` |
 
 Every bucket-scoped tool takes a `bucket` argument. Metadata lives under `.stache/` and is readable by bucket admins through the filesystem APIs but never exposed publicly.
@@ -243,7 +243,7 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
       index.html                  hosted zero-build app at /s/team/crm/
       vc.sqlite                   ordinary SQLite file on disk
       .stache/
-        share.json                share metadata (title, entry, access, state, CSP)
+        share.json                share metadata (title, entry, optional single file, access, state, CSP)
         state.db                  per-share JSON state, comments, Yjs collab tables
   personal/                       separate bucket with its own admins & git history
 ```
@@ -252,7 +252,7 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
 - **Hidden/protected paths:** `.stache/` is never exposed publicly or in non-admin listings; `.git/`, symlinks, `.env`, `.dev.vars`, and `.npmrc` are rejected everywhere.
 - **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes).
 - **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
-- **Sharing:** a share covers a directory and its whole subtree; shares cannot overlap/nest. Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
+- **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest. Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
 - **SQLite safety:** queries are read-only, writes run inside an automatic transaction, and the SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, embedded transaction statements, and `VACUUM INTO`.
 
 ---

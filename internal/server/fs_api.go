@@ -93,7 +93,7 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 		e.Path = apiPath(e.Path)
 		out = append(out, entryOut{
 			Entry:  e,
-			Shared: e.Type == "dir" && e.Share != "",
+			Shared: e.Share != "",
 		})
 	}
 	var sh *shareSummary
@@ -133,7 +133,7 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var shareInfo *shareSummary
-	if st.Type == "dir" && st.Share != "" {
+	if st.Share != "" {
 		if found := b.Store.ResolveShare(st.Share); found != nil {
 			sum := toShareSummaryForViewer(b, *found, isAdmin)
 			shareInfo = &sum

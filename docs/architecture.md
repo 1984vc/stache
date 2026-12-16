@@ -99,6 +99,7 @@ A directory under `<data>` is a bucket only when `.stache/bucket.json` exists an
 {
   "schemaVersion": 1,
   "slug": "team-crm",
+  "file": "",
   "title": "CRM",
   "description": "",
   "kind": "auto",
@@ -123,7 +124,7 @@ A directory under `<data>` is a bucket only when `.stache/bucket.json` exists an
 }
 ```
 
-The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`); human-facing URLs are always path-based (`/s/<bucket>/<path>/`). Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
+The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`); human-facing URLs are always path-based (`/s/<bucket>/<path>/` for directories, `/s/<bucket>/<path>/<file>` for single-file shares). Setting `file` in `share.json` restricts the share to that file only; siblings are denied. Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
 
 Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. Share metadata is tracked so a bucket clone retains share definitions.
 
@@ -197,7 +198,7 @@ All paths are bucket-relative and normalized by `store.CleanPath`. `.stache`, `.
 
 - **Instance admin** (`ADMIN_EMAILS`, static admin token): create buckets and manage bucket metadata/admin lists; can also manage a bucket's metadata. Instance admin does not automatically grant bucket content access unless they are also listed as bucket admin or via admin-token.
 - **Bucket admin** (`bucket.json` emails/roles): full read/write/delete inside that bucket, share management, history, and `.stache` metadata read.
-- **Share access**: a share applies uniformly to its directory subtree. `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab). Non-admins cannot delete or move the shared root.
+- **Share access**: a share applies uniformly to its directory subtree (or to its single `file` target). `public` allows anonymous; `members` allows any authenticated email; `emails` are glob patterns; `roles` match broker/role claims. `write: true` permits mutations under the share (files, dirs, move/copy/delete within the share, SQLite exec, collab). Non-admins cannot delete or move the shared root.
 - **State write**: `state.write` is separate from file/share write and is checked for state PUT/PATCH/DELETE.
 - **View grant**: signed content-origin view identity restricted to one bucket + path prefix and never `.stache`.
 - **Token scope**: read-only scopes block all mutating paths (HTTP, MCP, collab, token/device management). Optional bucket/path scopes restrict tokens to one folder/bucket and block management/scripts/history.

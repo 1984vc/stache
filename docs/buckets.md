@@ -9,7 +9,7 @@ stache groups content into independent **buckets**. Sharing is layered on bucket
 | **Instance admin** | Configured by `ADMIN_EMAILS` (email globs). Can create buckets and manage bucket metadata/admin lists. The static `STACHE_ADMIN_TOKEN` is a local-testing superuser. |
 | **Bucket** | A top-level directory under `<DATA_DIR>/<slug>/` with `.stache/bucket.json`, its own admins, git history, and shares. A directory without valid metadata is ignored. |
 | **Bucket admin** | Emails/globs or roles listed in `bucket.json`. Has full read/write/delete access inside that bucket, can manage shares and history, and can read `.stache` metadata. |
-| **Share** | A binding on a bucket directory (`.stache/share.json`) that grants read or read/write access to that directory subtree at `/s/<bucket>/<path>/`. Shares cannot overlap. |
+| **Share** | A binding in `.stache/share.json` that grants read or read/write access to a directory subtree at `/s/<bucket>/<path>/`, or to a single file when `"file"` is set. Shares cannot overlap. |
 | **Viewer grant** | A signed content-origin cookie (`stache_view`) for a specific bucket + path prefix, created via the shell `/api/open` → content `/_open` handshake. It never grants `.stache` access. |
 | **Token scope** | Personal/OAuth tokens carry a scope. `full` can mutate; read-only aliases (`read`, `readonly`, `read-only`, `read_only`) block writes across HTTP, MCP, collab, and token/device actions. |
 
@@ -52,12 +52,13 @@ Moving a directory carries its `.stache` metadata (share binding and state datab
 
 ## Shares
 
-A share is stored beside the shared content at `<shared-dir>/.stache/share.json`. Sharing the root `/` puts `.stache/share.json` at the bucket root.
+A share is stored beside the shared content at `<shared-dir>/.stache/share.json`. Sharing the root `/` puts `.stache/share.json` at the bucket root. For a single-file share, keep `.stache/share.json` in the containing directory and set `"file": "report.md"` (relative to that directory); only that file is readable.
 
 ```json
 {
   "schemaVersion": 1,
   "slug": "team-crm",
+  "file": "",
   "title": "CRM",
   "description": "",
   "kind": "auto",
@@ -89,9 +90,9 @@ A share is stored beside the shared content at `<shared-dir>/.stache/share.json`
 
 Key rules:
 
-- **URLs are path-based:** `/s/<bucket>/<path>/...`. The share `slug` is an internal key used by `/api/stashes/{slug}/state`, `/comments`, `/collab`, and share management endpoints.
-- **No nested/overlapping shares.** Sharing a directory that contains or is contained by an existing share returns `409 nested_share`. Share the ancestor instead.
-- **Uniform subtree access.** Every descendant inherits the share's access rule and write flag.
+- **URLs are path-based:** `/s/<bucket>/<path>/...` for directories and `/s/<bucket>/<path-to-file>` for single-file shares. The share `slug` is an internal key used by `/api/stashes/{slug}/state`, `/comments`, `/collab`, and share management endpoints.
+- **No nested/overlapping shares.** Sharing a directory that contains or is contained by an existing share returns `409 nested_share`. Share the ancestor instead. A directory can hold one share (folder or single file).
+- **Uniform subtree access.** Every descendant inherits the share's access rule and write flag. A single-file share covers only its specified file; sibling files and directory listings stay private.
 - **Write permission is explicit.** `access.write: true` lets non-admin readers edit/write/delete files inside the share and run SQLite writes/collab. They cannot delete or move the share root or touch `.stache`.
 - **State writes are separate.** `state.write` controls `/api/stashes/{slug}/state` mutations and defaults to the share creator's email. Bucket admins and share writers can also write state.
 - **Metadata is admin-readable only.** Story metadata under `.stache/` is hidden from public serving, non-admin listings, search, and view grants. Bucket admins can inspect it via admin filesystem APIs and MCP.
@@ -104,7 +105,7 @@ For `/s/<bucket>/<path>`:
 1. Bucket lookup matches slug or title (case-insensitive).
 2. Path is validated with normal path rules (no `.stache`, `.git`, symlinks, etc.).
 3. Authorization succeeds if the caller is a bucket admin or the nearest covering share allows the caller. Unauthenticated users see a sign-in gate or `401`; authenticated unauthorized users get `403`.
-4. Directories render `index.html`/`index.md`/`index.markdown`/`README.md` or a listing (`?view=files` forces listing). Markdown is rendered on the fly; `?raw=1` returns raw bytes.
+4. Directories render `index.html`/`index.md`/`index.markdown`/`README.md` or a listing (`?view=files` forces listing). Single-file shares render only their target file. Markdown is rendered on the fly; `?raw=1` returns raw bytes.
 5. When origins are split, the shell frames the content origin through `/api/open`; the resulting `stache_view` cookie is scoped to the share's bucket + path and expires after one hour.
 
 ## Permission checks

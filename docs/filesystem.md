@@ -6,9 +6,9 @@ stache is a plain filesystem on disk with sharing and agent APIs layered on top.
 
 - **Buckets are independent roots.** A bucket lives at `<DATA_DIR>/<slug>/` and is only recognized when `<slug>/.stache/bucket.json` is present and valid. Bucket admins (email globs and/or roles) have full read/write/delete access inside their bucket.
 - **Paths are bucket-relative.** API paths look like `/crm/vc/vc.sqlite` and are prefixed with `?bucket=team` on HTTP or `"bucket": "team"` in JSON/MCP. `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected.
-- **A share is a directory binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`. The share covers that directory and its entire subtree at `/s/team/crm/...`. Shares cannot overlap or nest (`409 nested_share`).
-- **Access is uniform inside a share.** Share rules apply to every descendant. Non-admins with `write: true` can create/edit/delete inside the share (except the shared root itself) and run SQLite writes; read-only shares allow reads and SQLite queries only.
-- **Slugs are API keys, not URLs.** Each share has a slug for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/`.
+- **A share is a directory or single-file binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`; the share covers that directory and its entire subtree at `/s/team/crm/...`. To share one file only, set `"file": "report.md"` (relative to the directory containing `.stache/share.json`); only `/team/crm/report.md` is exposed and siblings stay private. Shares cannot overlap or nest (`409 nested_share`), and one directory holds one share.
+- **Access is uniform inside a share.** Share rules apply to every descendant (or the single shared file). Non-admins with `write: true` can create/edit/delete inside a directory share (except the shared root itself) or edit the single shared file, and run SQLite writes; read-only shares allow reads and SQLite queries only.
+- **Slugs are API keys, not URLs.** Each share has a slug for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares.
 
 ## Layout
 
@@ -49,12 +49,13 @@ Manage buckets with the CLI (`stache bucket create|list`) or `GET|POST /api/buck
 
 ### Share metadata
 
-`<shared-dir>/.stache/share.json`:
+`<shared-dir>/.stache/share.json` (`"file"` omitted/empty for a directory share; set for a single-file share):
 
 ```json
 {
   "schemaVersion": 1,
   "slug": "team-crm",
+  "file": "",
   "title": "CRM",
   "description": "",
   "kind": "auto",
@@ -100,6 +101,8 @@ Access fields:
 | `write: true` | Readers may also mutate files/SQLite/collab inside the share. |
 
 If `public` and `members` are false and both `emails` and `roles` are empty, nobody can access the share (bucket admins still can).
+
+`file` is optional. When non-empty it names the single shared file relative to the metadata directory; `/s/<bucket>/<dir>/` and sibling files are then denied even to readers, and only `/s/<bucket>/<dir>/<file>` (plus `?raw=1` and raw FS APIs for that exact path) is authorized. Moving the file updates the binding; deleting it removes the share metadata.
 
 `state.enabled` defaults to `true`; `state.write` is a separate access rule for `PUT`/`PATCH`/`DELETE /api/stashes/{slug}/state` (creator email by default). `csp.mode` is `artifact` (default), `relaxed`, `strict`, or `off`; `connect` and `images` extend the CSP sources.
 
@@ -220,6 +223,12 @@ curl -s -X POST https://stache.example.com/api/shares \
   -H 'Content-Type: application/json' \
   -d '{"bucket":"team","path":"/","access":{"public":true}}'
 
+# Share a single file only (siblings stay private)
+curl -s -X POST https://stache.example.com/api/shares \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"bucket":"team","path":"/crm","file":"report.md","access":{"public":true}}'
+# → share.url = "/s/team/crm/report.md"
+
 # Unshare (files remain untouched)
 curl -s -X DELETE https://stache.example.com/api/shares/team-crm \
   -H "Authorization: Bearer $STACHE_TOKEN"
@@ -263,7 +272,7 @@ MCP and the embedded `/cli` helper use the same operations:
 - Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`
 - SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `sqlite_batch`, `sqlite_diff`, `sqlite_schema`, `run_js`
 - Context: `get_context` (loads ancestor `AGENTS.md` files; `ls` returns a `contextFiles` hint)
-- Shares: `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
+- Shares: `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
 - State/comments: `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
 
 ## Scoped tokens and live updates

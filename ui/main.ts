@@ -17,6 +17,7 @@ interface Share {
   slug: string;
   bucket?: string;
   path: string;
+  file?: string;
   title: string;
   url: string;
   accessSummary: string;
@@ -397,11 +398,34 @@ function newSpaceModal(onCreated: (slug: string) => void) {
   slugInput.focus();
 }
 
-function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, user: User | null, onChanged: () => void) {
+function shareModal(
+  bucket: Bucket,
+  dirPath: string,
+  existing: Share | null,
+  user: User | null,
+  onChanged: () => void,
+  opts: { initialFile?: string } = {},
+) {
   const errSlot = el("div");
-  const webUrl = `${location.origin}${viewerUrl(bucket.slug, dirPath === "/" ? "" : dirPath, true)}`;
-  const copyInput = el("input", { class: "input mono", readonly: "readonly", value: webUrl }) as HTMLInputElement;
-  const copyBtn = el("button", { class: "btn", type: "button", onClick: () => copyText(webUrl) }, "Copy");
+  const existingFile = existing?.file || "";
+  let targetMode: "folder" | "file" = existing ? (existingFile ? "file" : "folder") : opts.initialFile ? "file" : "folder";
+  const fileInput = el("input", { class: "input mono", placeholder: "report.md or notes/plan.md" }) as HTMLInputElement;
+  fileInput.value = existing ? existingFile : opts.initialFile || "";
+
+  const currentTarget = (): { path: string; isDir: boolean } => {
+    if (existing) return { path: existing.path, isDir: !existing.file };
+    if (targetMode === "file") {
+      const rel = fileInput.value.trim().replace(/^\/+/, "");
+      if (rel) return { path: joinFsPath(dirPath, rel), isDir: false };
+    }
+    return { path: dirPath, isDir: true };
+  };
+  const currentWebUrl = (): string => {
+    const target = currentTarget();
+    return `${location.origin}${viewerUrl(bucket.slug, target.path === "/" ? "" : target.path, target.isDir)}`;
+  };
+  const copyInput = el("input", { class: "input mono", readonly: "readonly", value: currentWebUrl() }) as HTMLInputElement;
+  const copyBtn = el("button", { class: "btn", type: "button", onClick: () => copyText(currentWebUrl()) }, "Copy");
 
   let isPublic = existing ? Boolean(existing.access.public) : false;
   let allowWrite = existing ? Boolean(existing.access.write) : false;
@@ -486,7 +510,66 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
   privRadio.addEventListener("change", syncMode);
   syncMode();
 
+  const folderRadio = el("input", { type: "radio", name: "share-target" }) as HTMLInputElement;
+  const fileRadio = el("input", { type: "radio", name: "share-target" }) as HTMLInputElement;
+  folderRadio.checked = targetMode === "folder";
+  fileRadio.checked = targetMode === "file";
+  const folderCard = el(
+    "label",
+    { class: `radio-card ${targetMode === "folder" ? "selected" : ""}` },
+    folderRadio,
+    el("div", {}, el("strong", {}, "Entire folder"), el("small", {}, "Share this folder and everything inside it.")),
+  );
+  const fileCard = el(
+    "label",
+    { class: `radio-card ${targetMode === "file" ? "selected" : ""}` },
+    fileRadio,
+    el("div", {}, el("strong", {}, "Single file"), el("small", {}, "Share only the specified file; siblings stay private.")),
+  );
+  const fileField = el(
+    "label",
+    { class: "field" },
+    el("span", { class: "field-label" }, "File to share"),
+    fileInput,
+    el("span", { class: "field-hint" }, "Relative to this folder. Only this file is readable."),
+  );
+  const targetBox = existing
+    ? el(
+        "div",
+        { class: "field" },
+        el("span", { class: "field-label" }, existing.file ? "Shared file" : "Shared folder"),
+        el("div", { class: "input mono", style: "padding:8px 10px;overflow-wrap:anywhere" }, existing.path),
+      )
+    : el(
+        "div",
+        { class: "field" },
+        el("span", { class: "field-label" }, "What to share"),
+        el("div", { class: "radio-group" }, folderCard, fileCard),
+        fileField,
+      );
+
+  const modalTitle = el("h3", {}, existing ? "Share settings" : "Share folder");
+  const targetLabel = el("span", { class: "mono muted", style: "font-size:12px" });
   const saveBtn = el("button", { class: "btn primary", type: "submit" }, existing ? "Save sharing" : "Share folder") as HTMLButtonElement;
+
+  const refreshTargetUI = () => {
+    if (!existing) {
+      targetMode = fileRadio.checked ? "file" : "folder";
+      folderCard.classList.toggle("selected", targetMode === "folder");
+      fileCard.classList.toggle("selected", targetMode === "file");
+      fileField.style.display = targetMode === "file" ? "flex" : "none";
+      modalTitle.textContent = targetMode === "file" ? "Share file" : "Share folder";
+      saveBtn.textContent = targetMode === "file" ? "Share file" : "Share folder";
+    }
+    copyInput.value = currentWebUrl();
+    const target = currentTarget();
+    targetLabel.textContent = `${bucket.title || bucket.slug}${target.path === "/" ? "" : target.path}`;
+  };
+  folderRadio.addEventListener("change", refreshTargetUI);
+  fileRadio.addEventListener("change", refreshTargetUI);
+  fileInput.addEventListener("input", refreshTargetUI);
+  refreshTargetUI();
+
   const leftFoot = el("div");
   if (existing) {
     leftFoot.append(
@@ -498,7 +581,7 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
           onClick: async () => {
             const ok = await confirmModal(
               "Stop sharing?",
-              `Remove sharing from ${dirPath}? Non-admins will no longer be able to view it.`,
+              `Remove sharing from ${existing.path}? Non-admins will no longer be able to view it.`,
               "Remove share",
               true,
             );
@@ -524,6 +607,11 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
       onSubmit: async (e: Event) => {
         e.preventDefault();
         errSlot.replaceChildren();
+        const relFile = fileInput.value.trim().replace(/^\/+/, "");
+        if (!existing && targetMode === "file" && !relFile) {
+          errSlot.replaceChildren(el("div", { class: "error", style: "margin:0" }, "Specify the file to share, e.g. report.md."));
+          return;
+        }
         const emails = emailsInput.value.split(",").map((x) => x.trim()).filter(Boolean);
         const roles = rolesInput.value.split(",").map((x) => x.trim()).filter(Boolean);
         const access = isPublic
@@ -544,10 +632,12 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
               body: JSON.stringify({ access }),
             });
           } else {
+            const body: Record<string, unknown> = { bucket: bucket.slug, path: dirPath, access };
+            if (targetMode === "file") body.file = relFile;
             await api("/api/shares", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ bucket: bucket.slug, path: dirPath, access }),
+              body: JSON.stringify(body),
             });
           }
           m.close();
@@ -559,16 +649,12 @@ function shareModal(bucket: Bucket, dirPath: string, existing: Share | null, use
         }
       },
     },
-    el(
-      "div",
-      { class: "modal-head" },
-      el("h3", {}, existing ? "Share settings" : "Share folder"),
-      el("span", { class: "mono muted", style: "font-size:12px" }, `${bucket.title || bucket.slug}${dirPath === "/" ? "" : dirPath}`),
-    ),
+    el("div", { class: "modal-head" }, modalTitle, targetLabel),
     el(
       "div",
       { class: "modal-body" },
       errSlot,
+      targetBox,
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Web link"), el("div", { class: "copy-row" }, copyInput, copyBtn)),
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Who can access"), el("div", { class: "radio-group" }, pubCard, privCard)),
       restrictBox,
@@ -619,6 +705,10 @@ function relWithinShare(sharePath: string, filePath: string): string {
   const fp = normalizeFsPath(filePath);
   if (sp === "/") return fp.replace(/^\/+/, "");
   return fp.slice(sp.length).replace(/^\/+/, "");
+}
+
+function shareFolderFor(share: Share): string {
+  return share.file ? parentFsPath(share.path) : normalizeFsPath(share.path);
 }
 
 // ── Mount TipTap Markdown Editor (collab if shared, local save otherwise) ─
@@ -1167,7 +1257,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
     const browseDir = activeIsDir ? activePath : parentFsPath(activePath);
     const containingShare = findContainingShare(sharesCache, activePath);
-    const exactShare = findExactShare(sharesCache, browseDir);
+    const exactActiveShare = findExactShare(sharesCache, activePath);
     if (containingShare) {
       left.append(
         el(
@@ -1177,7 +1267,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
             style: "cursor:pointer",
             title: "Configure sharing",
             onClick: () =>
-              shareModal(bucket, normalizeFsPath(containingShare.path), containingShare, user, async () => {
+              shareModal(bucket, shareFolderFor(containingShare), containingShare, user, async () => {
                 sharesCache = await listBucketShares(bucket.slug);
                 renderHeader();
               }),
@@ -1247,7 +1337,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           {
             class: "btn sm",
             onClick: () =>
-              shareModal(bucket, browseDir, exactShare, user, async () => {
+              shareModal(bucket, normalizeFsPath(browseDir), exactActiveShare, user, async () => {
                 sharesCache = await listBucketShares(bucket.slug);
                 await fetchDirEntries(bucket.slug, parentFsPath(browseDir), true).catch(() => {});
                 renderTree();
@@ -1255,7 +1345,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
                 await renderCanvas();
               }),
           },
-          exactShare ? "Share settings" : "Share",
+          exactActiveShare ? "Share settings" : "Share",
         ),
         el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
       );
@@ -1307,18 +1397,28 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         right.append(seg);
       }
 
+      const exactFileShare = exactActiveShare?.file ? exactActiveShare : null;
+      const inheritedShare = containingShare && containingShare.path !== activePath ? containingShare : null;
+      const fileShareExisting = exactFileShare || inheritedShare;
       right.append(
         el(
           "button",
           {
             class: "btn sm",
             onClick: () =>
-              shareModal(bucket, browseDir, exactShare || containingShare, user, async () => {
-                sharesCache = await listBucketShares(bucket.slug);
-                renderHeader();
-              }),
+              shareModal(
+                bucket,
+                fileShareExisting ? shareFolderFor(fileShareExisting) : browseDir,
+                fileShareExisting,
+                user,
+                async () => {
+                  sharesCache = await listBucketShares(bucket.slug);
+                  renderHeader();
+                },
+                fileShareExisting ? {} : { initialFile: activePath.split("/").pop() || "" },
+              ),
           },
-          "Share",
+          fileShareExisting ? "Share settings" : "Share",
         ),
         el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
         el("a", { class: "btn sm", href: viewerUrl(bucket.slug, activePath, false), target: "_blank", rel: "noopener" }, "Open ↗"),
@@ -2166,7 +2266,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       const folderRel = isDir ? rel : parentFsPath(rel);
       if (adminBucket) {
         right.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
-      } else {
+      } else if (!accessInfo?.share?.file) {
         right.append(
           el(
             "button",

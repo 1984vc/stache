@@ -273,6 +273,7 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
   "bucket": "team",
   "path": "/crm",
   "slug": "team-crm",
+  "file": "",
   "title": "CRM",
   "description": "",
   "kind": "auto",
@@ -297,12 +298,13 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 ```
 
 - `slug` is optional; auto-generated from bucket+path. Slugs are globally unique across buckets. Changing a slug later returns `400`.
+- `file` is optional: pass a file path relative to `path` (or pass the file itself as `path`) to share a single file. Only that file is readable; siblings and directory listings stay private. The response `path` is the file path and `url` has no trailing slash (e.g. `/s/team/crm/report.md`).
 - `kind`: `auto`, `app`, `markdown`, `static`, `file`, or `collection`.
 - `entryMode`: `auto` or `pinned` (with `entry`); `entry` is stored without a leading slash.
 - `public: bool` is shorthand for `access.public`. `access.write` controls read & write sharing.
-- Overlapping shares return `409 nested_share`. Sharing requires an existing directory (`404` otherwise).
+- Overlapping shares return `409 nested_share`. Sharing requires an existing file or directory (`404` otherwise); target (`path`/`file`) cannot be changed after creation.
 
-Response shape (`shareSummary`): `{bucket, slug, path, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/`. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
+Response shape (`shareSummary`): `{bucket, slug, path, file, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/` for a folder or `/s/team/crm/report.md` for a single-file share. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
 
 `GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; slug/path immutable), `DELETE /api/shares/{slug}` (removes share metadata only; returns `{"unshared":true,"share":{...}}`).
 
@@ -415,7 +417,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `r
 | `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256`, `foreign_keys`; `sqlite_query` accepts historical `sha` |
 | `sqlite_batch` | `bucket`, `path`, `statements` (`[{sql, params}]`), `create`, `expected_sha256`, `foreign_keys` |
 | `sqlite_diff`, `sqlite_schema` | `bucket`, `path` (+ `from_sha`/`to_sha`/`tables`/`max_changes`/`include_schema`; schema accepts historical `sha`) |
-| `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `list_shares` takes `bucket` |
+| `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `share_file` (or `share_directory` with a file path/`file`) scopes to one file; `list_shares` takes `bucket` |
 | `get_state`, `put_state`, `patch_state`, `reset_state` | share `slug`, value/patch, optional `if_match` |
 | `list_comments`, `add_comment`, `resolve_comment` | share `slug`, `id`, `file`, `anchor`, `body`, `resolved` |
 

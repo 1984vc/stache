@@ -81,7 +81,10 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, st *store.Stor
 		return
 	}
 	fullRel := cleanSub
-	if sh.Path != "" {
+	if sh.IsFile() {
+		cleanSub = sh.File
+		fullRel = sh.Path
+	} else if sh.Path != "" {
 		fullRel = sh.Path + "/" + cleanSub
 	}
 	if !st.Exists(fullRel) || st.IsDir(fullRel) {

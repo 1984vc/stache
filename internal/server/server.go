@@ -276,26 +276,44 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	relSub := r.URL.Query().Get("path")
-	if relSub == "" {
-		relSub = sh.Entry
-	}
-	if relSub == "" {
-		relSub = "index.md"
-	}
-	cleanSub, err := store.CleanPath(relSub, false)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
-		return
-	}
-	fullRel := cleanSub
-	if sh.Path != "" {
-		fullRel = sh.Path + "/" + cleanSub
+	var cleanSub, fullRel string
+	if sh.IsFile() {
+		if relSub != "" {
+			clean, err := store.CleanPath(relSub, false)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
+				return
+			}
+			if clean != sh.File {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "This share only covers one file."})
+				return
+			}
+		}
+		cleanSub = sh.File
+		fullRel = sh.Path
+	} else {
+		if relSub == "" {
+			relSub = sh.Entry
+		}
+		if relSub == "" {
+			relSub = "index.md"
+		}
+		clean, err := store.CleanPath(relSub, false)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
+			return
+		}
+		cleanSub = clean
+		fullRel = cleanSub
+		if sh.Path != "" {
+			fullRel = sh.Path + "/" + cleanSub
+		}
 	}
 	if !tokenScopeAllowsPath(id, b, fullRel) {
 		s.writeAccessDenied(w, id)
 		return
 	}
-	s.collab.ServeWS(w, r, b.Store, sh, relSub, id.Email, id.Name)
+	s.collab.ServeWS(w, r, b.Store, sh, cleanSub, id.Email, id.Name)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -487,7 +505,7 @@ func (s *Server) handleMintContentOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	next := r.URL.Query().Get("next")
 	if next == "" {
-		next = publicPathURL(b.Slug, sh.Path)
+		next = publicShareURL(b.Slug, *sh)
 	}
 	if !validContentViewerNext(next) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_next"})

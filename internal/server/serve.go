@@ -349,14 +349,16 @@ func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool) string
 	return sb.String()
 }
 
-func (s *Server) viewerActions(b *buckets.Bucket, rel string, isFile bool) string {
+func (s *Server) viewerActions(b *buckets.Bucket, sh *store.Share, rel string, isFile bool) string {
 	var sb strings.Builder
 	if isFile {
-		parent := parentOf(rel)
-		if parent != "" {
-			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, parent)+"?view=files") + `">Folder</a>`)
-		} else {
-			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, "")+"?view=files") + `">Folder</a>`)
+		if sh == nil || !sh.IsFile() {
+			parent := parentOf(rel)
+			if parent != "" {
+				sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, parent)+"?view=files") + `">Folder</a>`)
+			} else {
+				sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, "")+"?view=files") + `">Folder</a>`)
+			}
 		}
 		rawHref := "/s/" + url.PathEscape(b.Slug) + "/" + encodePathSegments(rel) + "?raw=1"
 		sb.WriteString(`<a href="` + escapeHTML(rawHref) + `">Raw</a>`)
@@ -392,7 +394,7 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 			filepath.Base(rel),
 			string(data),
 			s.viewerCrumbs(b, rel, true),
-			s.viewerActions(b, rel, true),
+			s.viewerActions(b, sh, rel, true),
 		)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "markdown_render_failed"})
@@ -488,8 +490,8 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		Title:       title,
 		BucketTitle: b.Title,
 		Subpath:     apiPath(rel),
-		Nav:         template.HTML(s.viewerCrumbs(b, rel, false)),  //nolint:gosec // escaped
-		Actions:     template.HTML(s.viewerActions(b, rel, false)), //nolint:gosec // escaped
+		Nav:         template.HTML(s.viewerCrumbs(b, rel, false)),      //nolint:gosec // escaped
+		Actions:     template.HTML(s.viewerActions(b, sh, rel, false)), //nolint:gosec // escaped
 		ParentHref:  parentHref,
 		Entries:     rows,
 		AccessLabel: serveShareLabel(sh),

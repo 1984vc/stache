@@ -15,6 +15,7 @@ type shareSummary struct {
 	Bucket        string            `json:"bucket"`
 	Slug          string            `json:"slug"`
 	Path          string            `json:"path"`
+	File          string            `json:"file,omitempty"`
 	Title         string            `json:"title"`
 	Description   string            `json:"description"`
 	Kind          string            `json:"kind"`
@@ -93,6 +94,7 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 		Bucket:        bucketSlug,
 		Slug:          sh.Slug,
 		Path:          apiPath(sh.Path),
+		File:          sh.File,
 		Title:         sh.Title,
 		Description:   sh.Description,
 		Kind:          sh.Kind,
@@ -103,13 +105,13 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 		AccessSummary: describeAccess(sh.Access),
 		State:         sh.State,
 		CSP:           sh.CSP,
-		URL:           publicPathURL(bucketSlug, sh.Path),
+		URL:           publicShareURL(bucketSlug, sh),
 		CreatedAt:     sh.CreatedAt,
 		UpdatedAt:     sh.UpdatedAt,
 	}
 }
 
-// publicPathURL builds the canonical web view URL for a bucket path.
+// publicPathURL builds the canonical web view URL for a bucket directory.
 // Bucket slugs and paths are used directly; there is no share slug in URLs.
 func publicPathURL(bucketSlug, rel string) string {
 	out := "/s/" + url.PathEscape(bucketSlug) + "/"
@@ -117,6 +119,21 @@ func publicPathURL(bucketSlug, rel string) string {
 		out += encodePathSegments(rel) + "/"
 	}
 	return out
+}
+
+func publicFilePathURL(bucketSlug, rel string) string {
+	out := "/s/" + url.PathEscape(bucketSlug) + "/"
+	if rel != "" {
+		out += encodePathSegments(rel)
+	}
+	return out
+}
+
+func publicShareURL(bucketSlug string, sh store.Share) string {
+	if sh.IsFile() {
+		return publicFilePathURL(bucketSlug, sh.Path)
+	}
+	return publicPathURL(bucketSlug, sh.Path)
 }
 
 func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {
@@ -171,7 +188,7 @@ func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Slug == nil || strings.TrimSpace(*body.Slug) == "" {
-		cleanPath, err := store.CleanPath(*body.Path, true)
+		cleanPath, err := store.ResolveShareTarget(*body.Path, body.File)
 		if err != nil {
 			writeStoreError(w, err)
 			return
@@ -182,7 +199,7 @@ func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", *body.Slug, otherBucket.Slug)})
 		return
 	}
-	sh, created, err := b.Store.ShareDirectory(*body.Path, body.ShareInput, id.Email)
+	sh, created, err := b.Store.SharePath(*body.Path, body.ShareInput, id.Email)
 	if err != nil {
 		writeStoreError(w, err)
 		return

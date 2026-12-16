@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -246,21 +247,26 @@ func (tx *Tx) Commit() ([]Stat, error) {
 			delPaths = append(delPaths, rel)
 		}
 		sort.Strings(delPaths)
-		removedDir := false
+		refreshShares := false
 		for _, rel := range delPaths {
 			if strings.HasPrefix(rel, metaDirName) {
 				continue
 			}
 			abs := tx.store.absPath(rel)
 			if info, err := os.Lstat(abs); err == nil && info.IsDir() {
-				removedDir = true
+				refreshShares = true
+			} else if sh := tx.store.ShareAtPath(rel); sh != nil && sh.IsFile() {
+				metaFile := filepath.Join(tx.store.shareMetadataDir(sh.anchorPath()), shareFile)
+				if err := os.Remove(metaFile); err == nil || errors.Is(err, os.ErrNotExist) {
+					refreshShares = true
+				}
 			}
 			tx.store.evict(abs)
 			if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		}
-		if removedDir {
+		if refreshShares {
 			_ = tx.store.RefreshShares()
 		}
 	}

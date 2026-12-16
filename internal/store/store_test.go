@@ -324,3 +324,192 @@ func TestCopyAndMoveAutoCreateParentDirs(t *testing.T) {
 		t.Fatalf("MoveFromStore same rel path did not move file across buckets")
 	}
 }
+
+func TestSingleFileShareIsolationMetadataAndMoves(t *testing.T) {
+	root := t.TempDir()
+	s, err := New(root)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for path, body := range map[string]string{
+		"team/q4/report.md":   "# Report\n",
+		"team/q4/sibling.txt": "sibling secret",
+		"team/q4/sub/plan.md": "# Plan\n",
+	} {
+		if _, err := s.WriteFile(path, []byte(body), ""); err != nil {
+			t.Fatalf("WriteFile %s: %v", path, err)
+		}
+	}
+
+	slug := "q4-report"
+	pub := true
+	sh, created, err := s.SharePath("team/q4/report.md", ShareInput{Slug: &slug, Public: &pub}, "alice@example.com")
+	if err != nil || !created {
+		t.Fatalf("SharePath file: created=%v err=%v", created, err)
+	}
+	if !sh.IsFile() || sh.File != "report.md" || sh.Path != "team/q4/report.md" || !sh.Access.Public {
+		t.Fatalf("unexpected file share: %+v", sh)
+	}
+	raw, err := s.ReadFileAdmin("team/q4/.stache/share.json")
+	if err != nil || !strings.Contains(string(raw), `"file": "report.md"`) {
+		t.Fatalf("share.json missing file field: %s err=%v", string(raw), err)
+	}
+
+	// Reload from disk: the file share persists and only authorizes that exact file.
+	s2, err := New(root)
+	if err != nil {
+		t.Fatalf("New reload: %v", err)
+	}
+	loaded := s2.ResolveShare(slug)
+	if loaded == nil || loaded.Path != "team/q4/report.md" || loaded.File != "report.md" || !loaded.IsFile() {
+		t.Fatalf("reloaded share: %+v", loaded)
+	}
+	if got := s2.ShareForPath("team/q4/report.md"); got == nil || got.Slug != slug {
+		t.Fatalf("ShareForPath target: %+v", got)
+	}
+	for _, sibling := range []string{"team/q4", "team/q4/sibling.txt", "team/q4/sub", "team/q4/sub/plan.md"} {
+		if got := s2.ShareForPath(sibling); got != nil {
+			t.Fatalf("file share must not cover %s: %+v", sibling, got)
+		}
+	}
+
+	// List and Stat mark the shared file (and not siblings).
+	entries, err := s2.List("team/q4")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	marked := map[string]string{}
+	for _, e := range entries {
+		marked[e.Name] = e.Share
+	}
+	if marked["report.md"] != slug || marked["sibling.txt"] != "" || marked["sub"] != "" {
+		t.Fatalf("unexpected list share markers: %+v", marked)
+	}
+	st, err := s2.Stat("team/q4/report.md")
+	if err != nil || st.Share != slug {
+		t.Fatalf("Stat shared file: %+v %v", st, err)
+	}
+
+	// Updating access keeps the single-file target.
+	write := true
+	updated, err := s2.UpdateShare(slug, ShareInput{Access: &Access{Public: true, Write: write, Emails: []string{}, Roles: []string{}}}, "alice@example.com")
+	if err != nil || updated.Path != "team/q4/report.md" || updated.File != "report.md" || !updated.Access.Write {
+		t.Fatalf("UpdateShare: %+v %v", updated, err)
+	}
+
+	// Another file share in the same directory and an overlapping directory share are rejected.
+	otherSlug := "q4-sibling"
+	if _, _, err := s2.SharePath("team/q4/sibling.txt", ShareInput{Slug: &otherSlug}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
+		t.Fatalf("expected ErrNestedShare for sibling file in same dir, got %v", err)
+	}
+	if _, _, err := s2.ShareDirectory("team/q4", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
+		t.Fatalf("expected ErrNestedShare for containing directory, got %v", err)
+	}
+	if _, _, err := s2.SharePath("team", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
+		t.Fatalf("expected ErrNestedShare for ancestor directory, got %v", err)
+	}
+
+	// Renaming the shared file keeps the share attached to its new path.
+	if err := s2.Move("team/q4/report.md", "team/q4/renamed.md"); err != nil {
+		t.Fatalf("Move rename: %v", err)
+	}
+	moved := s2.ResolveShare(slug)
+	if moved == nil || moved.Path != "team/q4/renamed.md" || moved.File != "renamed.md" {
+		t.Fatalf("share after rename: %+v", moved)
+	}
+	if s2.ShareForPath("team/q4/report.md") != nil {
+		t.Fatalf("old path should no longer be shared")
+	}
+	raw, _ = s2.ReadFileAdmin("team/q4/.stache/share.json")
+	if !strings.Contains(string(raw), `"file": "renamed.md"`) || strings.Contains(string(raw), `"file": "report.md"`) {
+		t.Fatalf("share.json not updated after rename: %s", string(raw))
+	}
+
+	// Moving the file to another directory moves its metadata beside it.
+	if err := s2.Move("team/q4/renamed.md", "team/other/final.md"); err != nil {
+		t.Fatalf("Move across dirs: %v", err)
+	}
+	final := s2.ResolveShare(slug)
+	if final == nil || final.Path != "team/other/final.md" || final.File != "final.md" {
+		t.Fatalf("share after cross-dir move: %+v", final)
+	}
+	if _, err := os.Stat(filepath.Join(root, "team/q4/.stache/share.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old metadata should be removed, got err=%v", err)
+	}
+	raw, err = s2.ReadFileAdmin("team/other/.stache/share.json")
+	if err != nil || !strings.Contains(string(raw), `"file": "final.md"`) {
+		t.Fatalf("new metadata missing: %s err=%v", string(raw), err)
+	}
+
+	// Deleting the target removes the share metadata and share.
+	if err := s2.Delete("team/other/final.md", false); err != nil {
+		t.Fatalf("Delete target: %v", err)
+	}
+	if s2.ResolveShare(slug) != nil {
+		t.Fatalf("share should be gone after deleting target")
+	}
+	if _, err := os.Stat(filepath.Join(root, "team/other/.stache/share.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("share.json should be removed on target delete, got err=%v", err)
+	}
+}
+
+func TestManualSingleFileShareJSONAndFileSelection(t *testing.T) {
+	root := t.TempDir()
+	for path, body := range map[string]string{
+		"notes/a.md":   "# A\n",
+		"notes/b.txt":  "B",
+		"tools/run.sh": "#!/bin/sh\n",
+		"tools/secret": "no",
+	} {
+		abs := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(abs, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	shareJSON := `{
+  "schemaVersion": 1,
+  "slug": "manual-notes",
+  "file": "a.md",
+  "title": "Notes",
+  "kind": "auto",
+  "entry": "",
+  "entryMode": "auto",
+  "tags": [],
+  "access": {"public": true, "members": false, "emails": [], "roles": []},
+  "state": {"enabled": true, "maxBytes": 262144, "write": null},
+  "csp": {"mode": "artifact", "scriptHashes": [], "connect": [], "images": []}
+}
+`
+	if err := os.MkdirAll(filepath.Join(root, "notes/.stache"), 0o755); err != nil {
+		t.Fatalf("mkdir .stache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "notes/.stache/share.json"), []byte(shareJSON), 0o644); err != nil {
+		t.Fatalf("write share json: %v", err)
+	}
+	s, err := New(root)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sh := s.ResolveShare("manual-notes")
+	if sh == nil || !sh.IsFile() || sh.Path != "notes/a.md" || sh.File != "a.md" {
+		t.Fatalf("manual share: %+v", sh)
+	}
+	if s.ShareForPath("notes/b.txt") != nil || s.ShareForPath("notes") != nil {
+		t.Fatalf("manual share leaked sibling/dir")
+	}
+
+	// ShareInput.File selects a single file relative to a directory path.
+	slug := "tools-run"
+	file := "run.sh"
+	pub := true
+	createdShare, created, err := s.SharePath("tools", ShareInput{Slug: &slug, File: &file, Public: &pub}, "alice@example.com")
+	if err != nil || !created || !createdShare.IsFile() || createdShare.Path != "tools/run.sh" || createdShare.File != "run.sh" {
+		t.Fatalf("share file selection: share=%+v created=%v err=%v", createdShare, created, err)
+	}
+	if s.ShareForPath("tools/secret") != nil {
+		t.Fatalf("selected file share leaked unselected sibling")
+	}
+}
