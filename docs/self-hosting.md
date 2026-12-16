@@ -124,18 +124,45 @@ sudo -u stache /data/stache/bin/stache bucket create --data /data/stache/data \
 
 The data directory and `stache.env` should be owned by the service user with restrictive permissions (`chmod 600 stache.env`). `app.db` contains sessions, tokens, OAuth data, and the signing secret; back it up securely.
 
-## 4. Run with Docker Compose + Cloudflare Tunnels
+## 4. Run with Docker
 
-The repo ships [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docker-compose.yml) with two outbound `cloudflared` connectors.
+The repo ships [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docker-compose.yml). Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry:
+
+```text
+ghcr.io/1984vc/stache:latest
+ghcr.io/1984vc/stache:main
+ghcr.io/1984vc/stache:v1.2.3
+```
+
+Tags are produced by [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) on pushes to `main`, `v*` tags, and manual dispatch. The image runs as uid `10001`, uses `/data` as the data volume, and bundles `git`, `ripgrep`, `ca-certificates`, and `tzdata`. If the GHCR package is private, make it public in the repository's package settings so others can pull it.
+
+**Standalone:**
+
+```bash
+docker run -d --name stache -p 8080:8080 \
+  -v stache-data:/data \
+  -e PUBLIC_ORIGIN=https://stache.example.com \
+  -e CONTENT_ORIGIN=https://content.example.com \
+  -e ADMIN_EMAILS=you@example.com \
+  -e GOOGLE_CLIENT_ID=... -e GOOGLE_CLIENT_SECRET=... \
+  ghcr.io/1984vc/stache:latest
+```
+
+For split content hosting, also publish `8081` and set `STACHE_CONTENT_LISTEN=0.0.0.0:8081`. Create buckets with `docker exec stache stache bucket create --data /data --slug team --title Team --admins '*@example.com'`.
+
+**Docker Compose + two Cloudflare Tunnels:**
+
+The Compose file pairs stache with two outbound `cloudflared` connectors.
 
 1. Create two tunnels in Cloudflare Zero Trust → Networks → Tunnels:
    - **Shell:** `stache.example.com` → `http://stache:8080`
    - **Content:** `content.example.com` → `http://stache:8081`
 2. Copy `.env.example` to `.env` and fill in origins, admin emails, OAuth credentials, and `CLOUDFLARE_TUNNEL_TOKEN_SHELL` / `CLOUDFLARE_TUNNEL_TOKEN_CONTENT`.
-3. Start:
+3. Start with the published image (add `STACHE_IMAGE=ghcr.io/1984vc/stache:latest` to `.env`) or build locally:
 
    ```bash
-   docker compose up -d --build
+   docker compose up -d --no-build
+   # or: docker compose up -d --build
    ```
 
 4. Create the first bucket in the container:
@@ -145,7 +172,12 @@ The repo ships [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docke
      --slug team --title Team --admins '*@example.com'
    ```
 
-The Compose file uses required interpolation for `PUBLIC_ORIGIN`, `CONTENT_ORIGIN`, and both tunnel tokens. The data volume is `stache-data:/data`.
+The Compose file uses required interpolation for `PUBLIC_ORIGIN`, `CONTENT_ORIGIN`, and both tunnel tokens. The data volume is `stache-data:/data`. To build and push images, configure the repository secrets below:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `DOCKERHUB_USERNAME` | repository secret (optional) | Docker Hub username; enables `docker.io/<user>/stache` alongside GHCR |
+| `DOCKERHUB_TOKEN` | repository secret (optional) | Docker Hub access token with push permission |
 
 ## 5. Two-origin isolation (recommended)
 
@@ -210,6 +242,10 @@ A fork without `INSTABOX_API_KEY` skips deploy/snapshot and still passes build/t
 ### Release binaries (optional workflow)
 
 When tagged (`v*`), the release workflow builds static binaries for Linux/macOS (`amd64`/`arm64`) with the version embedded, generates `SHA256SUMS`, and attaches them to a GitHub Release. Use the appropriate archive for your host and verify checksums before running.
+
+### Docker image workflow
+
+[`.github/workflows/docker.yml`](../.github/workflows/docker.yml) builds multi-arch images with `docker/build-push-action` and pushes to `ghcr.io/<owner>/stache` using `GITHUB_TOKEN` (`packages: write`), with no extra secrets required. Main pushes publish `latest`, `main`, and `sha-<short>` tags; version tags publish semver tags. Add optional `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets to also publish `docker.io/<user>/stache`.
 
 ## 8. Backups and upgrades
 

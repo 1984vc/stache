@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+ARG VERSION=dev
 
 # 1. Build the embedded TypeScript UI and TipTap/Yjs editor bundle.
 FROM node:22-alpine AS ui
@@ -8,20 +9,29 @@ RUN npm ci --no-audit --no-fund
 COPY ui ./ui
 COPY editor ./editor
 COPY scripts/build-ui.mjs ./scripts/build-ui.mjs
-RUN node scripts/build-ui.mjs
+RUN npm run build:ui
 
 # 2. Build the CGO-free Go binary with the UI embedded.
 FROM golang:1.27-alpine AS build
+ARG VERSION
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY --from=ui /src/internal/ui/dist ./internal/ui/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/stache ./cmd/stache
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+      -ldflags="-s -w -X github.com/1984vc/1984-stache/internal/version.Version=${VERSION}" \
+      -o /out/stache ./cmd/stache
 
 # 3. Minimal runtime: git for history, ripgrep for fast search.
 FROM alpine:3.22
+ARG VERSION
+LABEL org.opencontainers.image.title="stache" \
+      org.opencontainers.image.description="Self-hosted artifact and agent workspace in a single CGO-free Go binary" \
+      org.opencontainers.image.source="https://github.com/1984vc/stache" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
 RUN apk add --no-cache ca-certificates git ripgrep tzdata \
  && addgroup -S stache \
  && adduser -S -G stache -u 10001 -h /data stache \
@@ -34,5 +44,7 @@ ENV STACHE_LISTEN=0.0.0.0:8080 \
     STACHE_DATA_DIR=/data
 VOLUME ["/data"]
 EXPOSE 8080 8081
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/health | grep -q '"ok":true' || exit 1
 ENTRYPOINT ["stache"]
 CMD ["serve"]

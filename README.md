@@ -165,9 +165,35 @@ Run `stache serve` under systemd (or another supervisor) behind a reverse proxy 
 
 See [`docs/self-hosting.md`](docs/self-hosting.md) for environment variables, Google OAuth / broker auth, Cloudflare Tunnel, systemd, and CI/CD setup.
 
-### Option B: Docker Compose + Two Cloudflare Tunnels
+### Option B: Docker
 
-The repo ships a multi-stage [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml) pairing **stache** with two outbound `cloudflared` connectors — zero open inbound ports required.
+Published images are available from GitHub Container Registry:
+
+```text
+ghcr.io/1984vc/stache:latest   # plus main, v1.2.3, 1.2, and sha-<commit> tags
+```
+
+Tags are built automatically for `linux/amd64` and `linux/arm64` on pushes to `main` and `v*` tags (see [`.github/workflows/docker.yml`](.github/workflows/docker.yml)). Images include `git`, `ripgrep`, `ca-certificates`, and `tzdata`, run as a non-root user, and store all data under `/data`.
+
+**Standalone Docker:**
+
+```bash
+docker run -d --name stache -p 8080:8080 \
+  -v stache-data:/data \
+  -e PUBLIC_ORIGIN=http://localhost:8080 \
+  -e ADMIN_EMAILS=you@example.com \
+  -e DEV_MODE=1 \
+  ghcr.io/1984vc/stache:latest
+```
+
+Use `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` (or broker auth) instead of `DEV_MODE=1` in production, and put TLS/reverse proxy or a tunnel in front. Create your first bucket with:
+
+```bash
+docker exec stache stache bucket create --data /data \
+  --slug team --title Team --admins 'you@example.com'
+```
+
+**Docker Compose + two Cloudflare Tunnels:** the repo also ships [`docker-compose.yml`](docker-compose.yml) pairing **stache** with two outbound `cloudflared` connectors — zero open inbound ports required.
 
 1. Create two tunnels in Cloudflare Zero Trust → Networks → Tunnels:
    - **Shell:** `stache.example.com` → `http://stache:8080`
@@ -178,7 +204,8 @@ The repo ships a multi-stage [`Dockerfile`](Dockerfile) and [`docker-compose.yml
    ```
    Set `PUBLIC_ORIGIN`, `CONTENT_ORIGIN`, `ADMIN_EMAILS`, your Google OIDC (or broker) credentials, and `CLOUDFLARE_TUNNEL_TOKEN_SHELL` / `CLOUDFLARE_TUNNEL_TOKEN_CONTENT`.
    *(Google OAuth redirect URI: `${PUBLIC_ORIGIN}/auth/callback`.)*
-3. Start:
+3. Start (set `STACHE_IMAGE=ghcr.io/1984vc/stache:latest` in `.env` and use `--no-build` to run the published image, or build locally):
+
    ```bash
    docker compose up -d --build
    ```

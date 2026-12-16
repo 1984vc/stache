@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: stache:local
+    image: ${STACHE_IMAGE:-stache:local}
     restart: unless-stopped
     environment:
       STACHE_LISTEN: 0.0.0.0:8080
