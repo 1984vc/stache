@@ -625,7 +625,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 </head>
 <body><div class="card">
 <h1>Authorize {{.ClientName}}</h1>
-<p>Signed in as <strong>{{.Email}}</strong>. Allow this application to access Stache on your behalf?</p>
+<p>Signed in as <strong>{{.EmailOffStart}}{{.Email}}{{.EmailOffEnd}}</strong>. Allow this application to access Stache on your behalf?</p>
 <form method="POST" action="/oauth/authorize">
 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <input type="hidden" name="client_id" value="{{.ClientID}}">
@@ -693,10 +693,12 @@ func (h *Handler) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	_ = consentTmpl.Execute(w, map[string]string{
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	_ = consentTmpl.Execute(w, map[string]any{
 		"ClientName":    cli.ClientName,
 		"Email":         p.Email,
+		"EmailOffStart": template.HTML("<!--email_off-->"),
+		"EmailOffEnd":   template.HTML("<!--/email_off-->"),
 		"ClientID":      clientID,
 		"RedirectURI":   redirectURI,
 		"CodeChallenge": challenge,

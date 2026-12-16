@@ -482,6 +482,9 @@ func TestAuthMutationsAndConsentCSRF(t *testing.T) {
 	if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("missing clickjacking headers: %q %q", rec.Header().Get("X-Frame-Options"), rec.Header().Get("Content-Security-Policy"))
 	}
+	if strings.Contains(rec.Header().Get("Content-Security-Policy"), "form-action") {
+		t.Fatalf("CSP must not restrict form-action (breaks cross-origin 302 redirect to OAuth redirect_uri in Chromium/Safari): %q", rec.Header().Get("Content-Security-Policy"))
+	}
 	if rec.Header().Get("Referrer-Policy") != "same-origin" {
 		t.Fatalf("Referrer-Policy = %q, want same-origin (no-referrer causes browsers to send Origin: null on form POST)", rec.Header().Get("Referrer-Policy"))
 	}
