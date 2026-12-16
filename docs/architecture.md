@@ -124,7 +124,7 @@ A directory under `<data>` is a bucket only when `.stache/bucket.json` exists an
 }
 ```
 
-The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`); human-facing URLs are always path-based (`/s/<bucket>/<path>/` for directories, `/s/<bucket>/<path>/<file>` for single-file shares). Setting `file` in `share.json` restricts the share to that file only; siblings are denied. Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
+The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`) and is auto-generated with a 12-char base36 suffix (admins can override it); human-facing URLs are always path-based (`/s/<bucket>/<path>/` for directories, `/s/<bucket>/<path>/<file>` for single-file shares). Setting `file` in `share.json` restricts the share to that file only; siblings are denied. Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
 
 Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. Share metadata is tracked so a bucket clone retains share definitions.
 

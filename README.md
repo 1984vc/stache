@@ -252,7 +252,7 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
 - **Hidden/protected paths:** `.stache/` is never exposed publicly or in non-admin listings; `.git/`, symlinks, `.env`, `.dev.vars`, and `.npmrc` are rejected everywhere.
 - **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes).
 - **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
-- **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest. Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
+- **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest, and internal API slugs are auto-generated with a 12-char base36 suffix (admins can override). Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
 - **SQLite safety:** queries are read-only, writes run inside an automatic transaction, and the SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, embedded transaction statements, and `VACUUM INTO`.
 
 ---

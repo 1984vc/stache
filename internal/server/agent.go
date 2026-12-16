@@ -54,7 +54,7 @@ Stache is a set of independent filesystem buckets (for example "team" and "mdp")
 - Bucket admins have full read/write access inside their bucket. A user who administers two buckets can move or copy files between them; all other tools are scoped to one bucket.
 - Every filesystem, SQLite, JavaScript, search, history, share, state, comments, and collab operation takes a bucket (HTTP '?bucket=' / JSON "bucket", MCP "bucket" argument). Missing buckets are rejected.
 - Interactive HTML apps hosted at '/s/<bucket>/<dir>/index.html' can call same-origin '/api/fs/sqlite/query', '/api/fs/sqlite/exec', '/api/fs/list', '/api/fs/file', and '/api/access' directly (using the viewer's session cookie automatically; include 'X-Stache-CSRF: 1' on mutating requests like sqlite/exec or PUT/DELETE). Write operations require either bucket admin access or a share with 'access.write: true'.
-- Sharing a directory attaches an access rule to that bucket path. To share a single file only (siblings stay private), set 'file' in '.stache/share.json' to the file path relative to the metadata directory, or call POST /api/shares with a file path or {"path":"/dir","file":"report.md"}. The canonical web view URL is path-based: '/s/<bucket>/<path>' for a file and '/s/<bucket>/<dir>/' for a directory; there is no share slug in URLs and shares cannot overlap/nest.
+- Sharing a directory attaches an access rule to that bucket path. To share a single file only (siblings stay private), set 'file' in '.stache/share.json' to the file path relative to the metadata directory, or call POST /api/shares with a file path or {"path":"/dir","file":"report.md"}. The canonical web view URL is path-based: '/s/<bucket>/<path>' for a file and '/s/<bucket>/<dir>/' for a directory; there is no share slug in URLs and shares cannot overlap/nest. Share slugs are internal API keys and are auto-generated with a 12-char base36 suffix; omit slug unless an admin explicitly asks to override it.
 - '/s/<bucket>/<path>' is the human-facing viewer: Markdown renders on the fly, directories render index.md/index.html when present and otherwise a file listing, and access follows the share rule on the path or its nearest shared ancestor (public, signed-in members, email globs such as '*@1984.vc', or roles). Bucket admins can preview all paths in their bucket.
 - Raw file downloads: GET or HEAD '/api/fs/file?bucket=team&path=/file' streams the exact bytes (Content-Type, ETag, Range, conditional requests) for direct download/streaming; send 'Authorization: Bearer <token>' for private paths, or use the content-origin viewer/session cookie (public shares need no auth on the content origin). '/s/<bucket>/<path>?raw=1' also returns raw bytes for viewer paths. In HTML use '<a href="/api/fs/file?bucket=...&path=..." download>'; prefer raw HTTP downloads over MCP 'read_file' for large or binary files.
 - Every shared directory (and the directory containing a single-file share) has a hidden '.stache/' metadata directory containing 'share.json' (title, entry, optional single-file '"file"' target, access control, write rules, CSP) and 'state.db'. Bucket admins can list/stat/read '.stache/' files through the admin filesystem API and MCP (read-only; change shares with the shares API). It is never served publicly or shown in listings/search.
@@ -109,7 +109,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - POST /api/fs/sqlite/diff  {"bucket": "team", "path": "...", "from_sha": "...", "to_sha": "...", "tables": [], "max_changes": 200}  (shell origin, bucket admin)
 - GET  /api/fs/sqlite/schema?bucket=team&path=...&sha=... (live on shell/content; sha bucket-admin only)
 - GET  /api/fs/watch?bucket=team&path=/crm  (SSE change stream)
-- GET|POST /api/shares (list/create with {"bucket":"team","path":"/dir","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}); add "file":"report.md" or pass a file path to share a single file only; GET|PATCH|DELETE /api/shares/:slug
+- GET|POST /api/shares (list/create with {"bucket":"team","path":"/dir","access":{"public":false,"members":false,"emails":["*@1984.vc"],"roles":[]}}); add "file":"report.md" or pass a file path to share a single file only; slug is auto-generated unless an admin explicitly passes an override; GET|PATCH|DELETE /api/shares/:slug
 - GET /s/:bucket/:path  rendered web viewer (markdown/directory/index); ?raw=1 raw markdown; ?view=files force directory listing
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
@@ -124,6 +124,7 @@ func (s *Server) handleCLIScript(w http.ResponseWriter, r *http.Request) {
 	script := fmt.Sprintf(`#!/usr/bin/env node
 // Minimal zero-dependency Stache CLI helper for %s
 // Usage: STACHE_TOKEN=... STACHE_BUCKET=team node stache.mjs <buckets|ls|cat|put|mkdir|mv|cp|rm|search|share|shares|unshare> ...
+// share: stache share <path> [--public] [--file <relative file>] [--slug <admin override; usually omit>]
 const ORIGIN = process.env.STACHE_ORIGIN || %q;
 const TOKEN = process.env.STACHE_TOKEN || "";
 const BUCKET = process.env.STACHE_BUCKET || "";
@@ -183,9 +184,16 @@ switch (cmd) {
   case "shares":
     console.log(await api("GET", "/api/shares?bucket=" + encodeURIComponent(needBucket())));
     break;
-  case "share":
-    console.log(await api("POST", "/api/shares", JSON.stringify({ bucket: needBucket(), path: args[0], slug: args[1], public: args.includes("--public") }), { "Content-Type": "application/json" }));
+  case "share": {
+    const positional = args.filter((a) => !a.startsWith("--"));
+    const body = { bucket: needBucket(), path: positional[0], public: args.includes("--public") };
+    const fileIdx = args.indexOf("--file");
+    if (fileIdx >= 0 && args[fileIdx + 1]) body.file = args[fileIdx + 1];
+    const slugIdx = args.indexOf("--slug");
+    if (slugIdx >= 0 && args[slugIdx + 1]) body.slug = args[slugIdx + 1];
+    console.log(await api("POST", "/api/shares", JSON.stringify(body), { "Content-Type": "application/json" }));
     break;
+  }
   case "unshare":
     console.log(await api("DELETE", "/api/shares/" + encodeURIComponent(args[0] || "")));
     break;

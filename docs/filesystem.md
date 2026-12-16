@@ -8,7 +8,7 @@ stache is a plain filesystem on disk with sharing and agent APIs layered on top.
 - **Paths are bucket-relative.** API paths look like `/crm/vc/vc.sqlite` and are prefixed with `?bucket=team` on HTTP or `"bucket": "team"` in JSON/MCP. `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected.
 - **A share is a directory or single-file binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`; the share covers that directory and its entire subtree at `/s/team/crm/...`. To share one file only, set `"file": "report.md"` (relative to the directory containing `.stache/share.json`); only `/team/crm/report.md` is exposed and siblings stay private. Shares cannot overlap or nest (`409 nested_share`), and one directory holds one share.
 - **Access is uniform inside a share.** Share rules apply to every descendant (or the single shared file). Non-admins with `write: true` can create/edit/delete inside a directory share (except the shared root itself) or edit the single shared file, and run SQLite writes; read-only shares allow reads and SQLite queries only.
-- **Slugs are API keys, not URLs.** Each share has a slug for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares.
+- **Slugs are API keys, not URLs.** Each share gets an auto-generated slug (with a 12-char base36 suffix; admins can override it) for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares.
 
 ## Layout
 
@@ -234,7 +234,7 @@ curl -s -X DELETE https://stache.example.com/api/shares/team-crm \
   -H "Authorization: Bearer $STACHE_TOKEN"
 ```
 
-`POST /api/shares` creates a share or updates the existing share on that path. `PATCH /api/shares/{slug}` updates metadata/access; the slug cannot be changed. `DELETE /api/shares/{slug}` removes the share metadata only.
+`POST /api/shares` creates a share or updates the existing share on that path. `PATCH /api/shares/{slug}` updates metadata/access; admins can also override the slug there. `DELETE /api/shares/{slug}` removes the share metadata only.
 
 ## Search and history
 

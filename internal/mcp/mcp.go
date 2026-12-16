@@ -130,7 +130,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"resources": map[string]any{},
 				},
 				"serverInfo":   map[string]any{"name": "stache", "version": version.Version},
-				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and JavaScript tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec/sqlite_batch/sqlite_diff/sqlite_schema, run_js, get_context (loads folder AGENTS.md instructions for a path), share_directory/share_file/update_share/unshare_directory, and state/comments tools. Use GET /api/fs/watch (SSE) or the app starter kit EventSource listener for live updates. Files can also be downloaded raw over HTTP with GET or HEAD /api/fs/file?bucket=...&path=... (exact bytes, Content-Type, ETag, Range; Bearer token or viewer/session cookie; public shares on the content origin need no auth) or /s/<bucket>/<path>?raw=1; prefer raw HTTP downloads for large or binary files instead of read_file JSON. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins); set its `file` field (or use share_file / share_directory with a file path) to share a single file only so siblings stay private. When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
+				"instructions": "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and JavaScript tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec/sqlite_batch/sqlite_diff/sqlite_schema, run_js, get_context (loads folder AGENTS.md instructions for a path), share_directory/share_file/update_share/unshare_directory, and state/comments tools. Use GET /api/fs/watch (SSE) or the app starter kit EventSource listener for live updates. Files can also be downloaded raw over HTTP with GET or HEAD /api/fs/file?bucket=...&path=... (exact bytes, Content-Type, ETag, Range; Bearer token or viewer/session cookie; public shares on the content origin need no auth) or /s/<bucket>/<path>?raw=1; prefer raw HTTP downloads for large or binary files instead of read_file JSON. Share slugs are internal API keys; omit slug when creating shares unless the user explicitly asks for one — Stache auto-generates a unique slug with a 12-char base36 suffix. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins); set its `file` field (or use share_file / share_directory with a file path) to share a single file only so siblings stay private. When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit.",
 			},
 		})
 	case "ping":
@@ -1161,13 +1161,23 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 
 	case "update_share":
 		var a struct {
-			Slug string `json:"slug"`
+			Slug    string `json:"slug"`
+			NewSlug string `json:"new_slug"`
 			store.ShareInput
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, sh, err := h.requireShare(actor, a.Slug)
 		if err != nil {
 			return fail(err)
+		}
+		if strings.TrimSpace(a.NewSlug) != "" {
+			a.ShareInput.Slug = &a.NewSlug
+		}
+		if a.ShareInput.Slug != nil && strings.TrimSpace(*a.ShareInput.Slug) != "" && strings.TrimSpace(*a.ShareInput.Slug) != sh.Slug {
+			newSlug := strings.TrimSpace(*a.ShareInput.Slug)
+			if other, existing := h.buckets.FindShare(newSlug); existing != nil && other != nil {
+				return fail(fmt.Errorf("share slug %q already exists in bucket %q", newSlug, other.Slug))
+			}
 		}
 		updated, err := b.Store.UpdateShare(sh.Slug, a.ShareInput, actor.Email)
 		if err != nil {
@@ -1545,23 +1555,16 @@ func publicShareViewerURL(bucketSlug string, sh *store.Share) string {
 }
 
 func (h *Handler) shareSlugFor(b *buckets.Bucket, cleanPath string) string {
-	base := store.Slugify(b.Slug + "-" + cleanPath)
-	if cleanPath == "" {
-		base = store.Slugify(b.Slug + "-root")
-	}
-	if existing := b.Store.ResolveShare(base); existing != nil && existing.Path == cleanPath {
-		return base
-	}
-	if !h.buckets.SlugInUse(base) {
-		return base
+	if existing := b.Store.ShareAtPath(cleanPath); existing != nil {
+		return existing.Slug
 	}
 	for i := 0; i < 10; i++ {
-		cand := base + "-" + newID()[:4]
-		if !h.buckets.SlugInUse(cand) {
-			return cand
+		candidate := store.AutoShareSlug(b.Slug, cleanPath)
+		if !h.buckets.SlugInUse(candidate) {
+			return candidate
 		}
 	}
-	return base + "-" + newID()
+	return store.AutoShareSlug(b.Slug, cleanPath)
 }
 
 func bucketMap(b *buckets.Bucket) map[string]any {
@@ -1637,9 +1640,9 @@ func toolDefinitions() []toolDef {
 		{Name: "sqlite_batch", Description: "Execute parameterized SQL statements atomically in one transaction. Each statement supports RETURNING rows. Use for multi-row CRM updates with row-level optimistic locking instead of whole-file CAS conflicts.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "statements": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"sql": str("SQL statement"), "params": paramsT}, "required": []string{"sql"}}}, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "bucket", "path", "statements")},
 		{Name: "sqlite_diff", Description: "Compute a semantic SQLite schema and row diff between two git commits, or between a commit and the current working file. Returns schema changes, per-table inserted/updated/deleted rows with exact column changes, and full counts even when truncated. Bucket admins only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "from_sha": str("Older commit SHA (default: latest commit touching path / parent of to_sha)"), "to_sha": str("Newer commit SHA (omit to compare against the working file)"), "tables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "max_changes": intT("Max stored row changes (default 200, max 2000)"), "include_schema": boolT("Include schema DDL changes (default true)")}, "bucket", "path")},
 		{Name: "sqlite_schema", Description: "Inspect SQLite schema metadata in one call: PRAGMA user_version, tables (columns, PK, foreign keys, indexes, row counts), views, and triggers. Pass sha to inspect a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sha": str("Optional git commit SHA for a historical snapshot (bucket admin)")}, "bucket", "path")},
-		{Name: "share_directory", Description: "Share a directory as a stache inside a bucket, or pass a file path (or file field) to share a single file only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory or file path"), "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional URL slug"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
-		{Name: "share_file", Description: "Share a single file (only that file is readable; siblings stay private).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path, or directory path with file"), "file": str("Optional file path relative to path"), "slug": str("Optional URL slug"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
-		{Name: "update_share", Description: "Update an existing share's metadata or access.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
+		{Name: "share_directory", Description: "Share a directory as a stache inside a bucket, or pass a file path (or file field) to share a single file only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory or file path"), "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate (recommended — do not set unless the user explicitly asks)"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
+		{Name: "share_file", Description: "Share a single file (only that file is readable; siblings stay private).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path, or directory path with file"), "file": str("Optional file path relative to path"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate (recommended — do not set unless the user explicitly asks)"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
+		{Name: "update_share", Description: "Update an existing share's metadata or access. Pass new_slug only when an admin explicitly wants to rename the internal API slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "new_slug": str("Optional admin override to rename the internal API slug; omit unless explicitly asked"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
 		{Name: "get_share", Description: "Inspect a share by slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "list_shares", Description: "List shares in a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT}, "bucket")},
 		{Name: "unshare_directory", Description: "Remove a directory's share binding (files remain).", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},

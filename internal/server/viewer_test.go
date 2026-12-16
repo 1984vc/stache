@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -497,5 +498,80 @@ func TestShareFileByDirectPath(t *testing.T) {
 	rec = doReq(srv, "GET", "staches.example.com", "/s/main/other/single.txt", nil, nil)
 	if rec.Code != 200 || rec.Body.String() != "single" {
 		t.Fatalf("direct file share content: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestShareAutoSlugAndAdminOverride(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/slugdir/a.txt", []byte("a"), admin); rec.Code != 200 {
+		t.Fatalf("put a.txt: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/slugdir/b.txt", []byte("b"), admin); rec.Code != 200 {
+		t.Fatalf("put b.txt: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/slugdir/a.txt","public":true}`), admin)
+	if rec.Code != 201 {
+		t.Fatalf("create auto-slug share: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Share struct {
+			Slug string `json:"slug"`
+		} `json:"share"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	slug := created.Share.Slug
+	prefix := "main-slugdir-a-txt-"
+	if !strings.HasPrefix(slug, prefix) || len(slug) != len(prefix)+12 {
+		t.Fatalf("expected auto slug %s<12 base36>, got %q", prefix, slug)
+	}
+	for _, r := range slug[len(prefix):] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
+			t.Fatalf("slug suffix not base36: %q", slug)
+		}
+	}
+
+	// Re-POSTing the same path without slug updates in place and keeps the slug.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/slugdir/a.txt","title":"A"}`), admin)
+	if rec.Code != 200 {
+		t.Fatalf("update auto-slug share: %d %s", rec.Code, rec.Body.String())
+	}
+	var updated struct {
+		Share struct {
+			Slug string `json:"slug"`
+		} `json:"share"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil || updated.Share.Slug != slug {
+		t.Fatalf("slug should stay %q, got %q err=%v", slug, updated.Share.Slug, err)
+	}
+
+	// Admins can override the slug via PATCH.
+	rec = doReq(srv, "PATCH", "stache.example.com", "/api/shares/"+slug,
+		[]byte(`{"slug":"custom-slug"}`), admin)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"slug":"custom-slug"`) {
+		t.Fatalf("override slug: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/shares/custom-slug", nil, admin); rec.Code != 200 {
+		t.Fatalf("new slug lookup: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/shares/"+slug, nil, admin); rec.Code != 404 {
+		t.Fatalf("old slug should be gone, got %d", rec.Code)
+	}
+
+	// Duplicate override in the same bucket is rejected.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/slugdir/b.txt","slug":"custom-slug","public":true}`), admin)
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "already_exists") {
+		t.Fatalf("expected duplicate slug conflict, got %d %s", rec.Code, rec.Body.String())
 	}
 }

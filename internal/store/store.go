@@ -1007,14 +1007,51 @@ func slugify(value string) string {
 	return out
 }
 
-func randomSuffix() string {
-	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-	buf := make([]byte, 4)
-	_, _ = rand.Read(buf)
-	for i := range buf {
-		buf[i] = alphabet[int(buf[i])%len(alphabet)]
+const shareSlugSuffixLen = 12
+
+func randomBase36(n int) string {
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+	out := make([]byte, 0, n)
+	buf := make([]byte, 32)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			continue
+		}
+		for _, b := range buf {
+			if b >= 252 { // 252 = 7 * 36, avoids modulo bias
+				continue
+			}
+			out = append(out, alphabet[int(b)%36])
+			if len(out) == n {
+				break
+			}
+		}
 	}
-	return string(buf)
+	return string(out)
+}
+
+// AutoShareSlug returns a generated slug of the form
+// <bucket>-<path>-<12-char base36 suffix>. Callers should check global
+// uniqueness and retry if needed; collisions are vanishingly unlikely.
+func AutoShareSlug(bucketSlug, target string) string {
+	target = strings.Trim(target, "/")
+	base := slugify(bucketSlug + "-" + target)
+	if target == "" {
+		base = slugify(strings.TrimSpace(bucketSlug) + "-root")
+	}
+	base = strings.Trim(base, "-")
+	if base == "" {
+		base = "files"
+	}
+	return base + "-" + randomBase36(shareSlugSuffixLen)
+}
+
+func autoShareSlugFromBase(base string) string {
+	base = strings.Trim(slugify(base), "-")
+	if base == "" {
+		base = "files"
+	}
+	return base + "-" + randomBase36(shareSlugSuffixLen)
 }
 
 func overlaps(a, b string) bool {
@@ -1192,8 +1229,15 @@ func (s *Store) SharePath(path string, input ShareInput, actor string) (Share, b
 	created := false
 	if existing != nil {
 		slug = existing.Slug
-		if input.Slug != nil && *input.Slug != "" && *input.Slug != existing.Slug {
-			return Share{}, false, fmt.Errorf("%w: path is already shared as %q", ErrBadRequest, existing.Slug)
+		if input.Slug != nil && strings.TrimSpace(*input.Slug) != "" && strings.TrimSpace(*input.Slug) != existing.Slug {
+			candidate := strings.TrimSpace(*input.Slug)
+			if err := validateSlug(candidate); err != nil {
+				return Share{}, false, err
+			}
+			if s.ResolveShare(candidate) != nil {
+				return Share{}, false, fmt.Errorf("%w: slug already exists", ErrExists)
+			}
+			slug = candidate
 		}
 		if hasFileInput {
 			cleanExistingFile := existing.File
@@ -1216,10 +1260,15 @@ func (s *Store) SharePath(path string, input ShareInput, actor string) (Share, b
 			}
 		} else {
 			base := slugify(filepath.Base(target))
-			if input.Exact && s.ResolveShare(base) == nil {
-				slug = base
-			} else {
-				slug = base + "-" + randomSuffix()
+			for i := 0; i < 10; i++ {
+				candidate := autoShareSlugFromBase(base)
+				if s.ResolveShare(candidate) == nil {
+					slug = candidate
+					break
+				}
+			}
+			if slug == "" {
+				slug = autoShareSlugFromBase(base)
 			}
 		}
 		for _, other := range s.Shares() {
@@ -1284,8 +1333,16 @@ func (s *Store) UpdateShare(pathOrSlug string, input ShareInput, actor string) (
 	if existing == nil {
 		return Share{}, ErrNotFound
 	}
-	if input.Slug != nil && *input.Slug != "" && *input.Slug != existing.Slug {
-		return Share{}, fmt.Errorf("%w: changing slug is not supported", ErrBadRequest)
+	newSlug := existing.Slug
+	if input.Slug != nil && strings.TrimSpace(*input.Slug) != "" && strings.TrimSpace(*input.Slug) != existing.Slug {
+		candidate := strings.TrimSpace(*input.Slug)
+		if err := validateSlug(candidate); err != nil {
+			return Share{}, err
+		}
+		if s.ResolveShare(candidate) != nil {
+			return Share{}, fmt.Errorf("%w: slug already exists", ErrExists)
+		}
+		newSlug = candidate
 	}
 	if input.File != nil && strings.TrimSpace(*input.File) != "" {
 		clean, err := CleanPath(*input.File, false)
@@ -1304,7 +1361,7 @@ func (s *Store) UpdateShare(pathOrSlug string, input ShareInput, actor string) (
 	share.Anchor = existing.Anchor
 	share.Anchored = true
 	share.File = existing.File
-	share.Slug = existing.Slug
+	share.Slug = newSlug
 	share.SchemaVersion = 1
 	if err := s.writeShareFile(share); err != nil {
 		return Share{}, err

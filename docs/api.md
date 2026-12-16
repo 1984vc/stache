@@ -297,7 +297,7 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 }
 ```
 
-- `slug` is optional; auto-generated from bucket+path. Slugs are globally unique across buckets. Changing a slug later returns `400`.
+- `slug` is optional and auto-generated as `<bucket>-<path>-<12-char base36 suffix>`; callers/agents should omit it unless explicitly asked to set an override. Slugs are globally unique across buckets. Admins can rename one later with `PATCH /api/shares/{slug}` (`{"slug":"..."}`) or MCP `update_share` (`new_slug`).
 - `file` is optional: pass a file path relative to `path` (or pass the file itself as `path`) to share a single file. Only that file is readable; siblings and directory listings stay private. The response `path` is the file path and `url` has no trailing slash (e.g. `/s/team/crm/report.md`).
 - `kind`: `auto`, `app`, `markdown`, `static`, `file`, or `collection`.
 - `entryMode`: `auto` or `pinned` (with `entry`); `entry` is stored without a leading slash.
@@ -306,7 +306,7 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 
 Response shape (`shareSummary`): `{bucket, slug, path, file, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/` for a folder or `/s/team/crm/report.md` for a single-file share. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
 
-`GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; slug/path immutable), `DELETE /api/shares/{slug}` (removes share metadata only; returns `{"unshared":true,"share":{...}}`).
+`GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; path immutable, admins may override `slug`), `DELETE /api/shares/{slug}` (removes share metadata only; returns `{"unshared":true,"share":{...}}`).
 
 ## State API
 

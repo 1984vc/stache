@@ -513,3 +513,63 @@ func TestManualSingleFileShareJSONAndFileSelection(t *testing.T) {
 		t.Fatalf("selected file share leaked unselected sibling")
 	}
 }
+
+func TestAutoShareSlugAndAdminOverride(t *testing.T) {
+	root := t.TempDir()
+	s, err := New(root)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := s.WriteFile("docs/a.md", []byte("# A\n"), ""); err != nil {
+		t.Fatalf("write docs: %v", err)
+	}
+	pub := true
+	sh, created, err := s.SharePath("docs", ShareInput{Public: &pub}, "alice@example.com")
+	if err != nil || !created {
+		t.Fatalf("auto share: created=%v err=%v", created, err)
+	}
+	prefix := "docs-"
+	if !strings.HasPrefix(sh.Slug, prefix) || len(sh.Slug) != len(prefix)+12 {
+		t.Fatalf("expected docs-<12 base36>, got %q", sh.Slug)
+	}
+	for _, r := range sh.Slug[len(prefix):] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
+			t.Fatalf("slug suffix is not base36: %q", sh.Slug)
+		}
+	}
+
+	// Re-sharing the same path without a slug updates in place and keeps the slug.
+	same, created2, err := s.SharePath("docs", ShareInput{}, "alice@example.com")
+	if err != nil || created2 || same.Slug != sh.Slug {
+		t.Fatalf("re-share path should keep slug: created=%v slug=%q err=%v", created2, same.Slug, err)
+	}
+
+	// Admins can override the slug on update.
+	custom := "my-docs"
+	updated, err := s.UpdateShare(sh.Slug, ShareInput{Slug: &custom}, "alice@example.com")
+	if err != nil || updated.Slug != custom {
+		t.Fatalf("override slug: %+v %v", updated, err)
+	}
+	if s.ResolveShare(sh.Slug) != nil || s.ResolveShare(custom) == nil {
+		t.Fatalf("old slug should resolve to nil and new slug should resolve")
+	}
+
+	// Re-sharing by path with an explicit new slug also renames it.
+	renamed := "docs-custom"
+	renamedShare, created3, err := s.SharePath("docs", ShareInput{Slug: &renamed}, "alice@example.com")
+	if err != nil || created3 || renamedShare.Slug != renamed {
+		t.Fatalf("rename via share path: created=%v share=%+v err=%v", created3, renamedShare, err)
+	}
+	if s.ResolveShare(custom) != nil || s.ResolveShare(renamed) == nil {
+		t.Fatalf("rename via share path did not update slug index")
+	}
+
+	// Duplicate slug in the same bucket is rejected.
+	if _, err := s.WriteFile("other/x.txt", []byte("x"), ""); err != nil {
+		t.Fatalf("write other: %v", err)
+	}
+	dup := renamed
+	if _, _, err := s.SharePath("other", ShareInput{Slug: &dup}, "alice@example.com"); !errors.Is(err, ErrExists) {
+		t.Fatalf("expected ErrExists for duplicate slug, got %v", err)
+	}
+}

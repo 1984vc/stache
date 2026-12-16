@@ -548,6 +548,22 @@ function shareModal(
         fileField,
       );
 
+  const slugInput = el("input", { class: "input mono", placeholder: existing ? existing.slug : "Auto-generated (leave blank)" }) as HTMLInputElement;
+  slugInput.value = existing ? existing.slug : "";
+  const slugField = el(
+    "label",
+    { class: "field" },
+    el("span", { class: "field-label" }, "Slug (optional)"),
+    slugInput,
+    el(
+      "span",
+      { class: "field-hint" },
+      existing
+        ? "Internal API key. Admins can override it; leave blank to keep the current slug."
+        : "Internal API key. Leave blank to auto-generate; admins can override it.",
+    ),
+  );
+
   const modalTitle = el("h3", {}, existing ? "Share settings" : "Share folder");
   const targetLabel = el("span", { class: "mono muted", style: "font-size:12px" });
   const saveBtn = el("button", { class: "btn primary", type: "submit" }, existing ? "Save sharing" : "Share folder") as HTMLButtonElement;
@@ -625,15 +641,19 @@ function shareModal(
         }
         saveBtn.disabled = true;
         try {
+          const slugValue = slugInput.value.trim();
           if (existing) {
+            const patch: Record<string, unknown> = { access };
+            if (slugValue && slugValue !== existing.slug) patch.slug = slugValue;
             await api(`/api/shares/${encodeURIComponent(existing.slug)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ access }),
+              body: JSON.stringify(patch),
             });
           } else {
             const body: Record<string, unknown> = { bucket: bucket.slug, path: dirPath, access };
             if (targetMode === "file") body.file = relFile;
+            if (slugValue) body.slug = slugValue;
             await api("/api/shares", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -655,6 +675,7 @@ function shareModal(
       { class: "modal-body" },
       errSlot,
       targetBox,
+      slugField,
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Web link"), el("div", { class: "copy-row" }, copyInput, copyBtn)),
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Who can access"), el("div", { class: "radio-group" }, pubCard, privCard)),
       restrictBox,
