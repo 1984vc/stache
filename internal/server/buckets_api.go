@@ -65,7 +65,10 @@ func (s *Server) handleBucketGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"bucket": bucketToSummary(b, id, s)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":    bucketToSummary(b, id, s),
+		"canDelete": s.isAdmin(id),
+	})
 }
 
 func (s *Server) handleBucketCreate(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +106,18 @@ func (s *Server) handleBucketUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := s.authenticate(r)
 	writeJSON(w, http.StatusOK, map[string]any{"bucket": bucketToSummary(b, id, s)})
+}
+
+func (s *Server) handleBucketDelete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminMutation(w, r); !ok {
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(r.PathValue("bucket")))
+	if err := s.buckets.Delete(slug); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": slug})
 }
 
 // bucketFromQuery extracts the required bucket parameter for scoped operations.

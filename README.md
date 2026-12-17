@@ -306,6 +306,10 @@ Environment variables (flags: `-listen`, `-content-listen`, `-data`, `-public-or
 | `DEV_MODE` | `0` | Enables `/dev/login` (local development only) |
 | `STACHE_ADMIN_TOKEN` | *(empty)* | Static admin bearer token (local testing only) |
 | `STACHE_GIT_HISTORY` | `1` | Set `0` to disable per-bucket git auto-commits |
+| `OPENROUTER_API_KEY` | *(empty)* | Optional OpenRouter API key for the admin-only markdown editor AI assistant (empty disables it) |
+| `OPENROUTER_MODEL` | `deepseek/deepseek-chat` | Model forced by the server for all editor AI requests |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible upstream base URL |
+| `OPENROUTER_MAX_TOKENS` | `4096` | Maximum completion tokens per editor AI request |
 
 CLI commands built into the binary: `stache serve`, `stache bucket create|list`, `stache token create`, `stache version`.
 
@@ -330,7 +334,11 @@ POST /oauth/register, /oauth/authorize, /oauth/token, /oauth/revoke
 POST /mcp                                 Bearer-only Streamable HTTP MCP
 
 # Buckets
-GET|POST /api/buckets, GET|PATCH /api/buckets/{bucket}
+GET|POST /api/buckets, GET|PATCH|DELETE /api/buckets/{bucket}
+
+# Editor AI (shell origin only, instance admins only)
+GET  /api/ai/status                                    {enabled, model}
+POST /api/ai/chat                                      SSE proxy to OpenRouter with TipTap tools
 
 # Filesystem, SQLite & JavaScript (bucket-scoped)
 GET  /api/access?bucket=team&path=/dir

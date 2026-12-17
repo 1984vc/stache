@@ -48,6 +48,10 @@ The binary reads environment variables (and a few flags for `serve`):
 | `DEV_MODE` | `0` | Enable `/dev/login` (never in production) |
 | `STACHE_ADMIN_TOKEN` | *(empty)* | Static admin Bearer token (local testing only) |
 | `STACHE_GIT_HISTORY` | `1` | Set `0` to disable per-bucket git repositories/auto-commits |
+| `OPENROUTER_API_KEY` | *(empty)* | OpenRouter key for the admin-only markdown editor AI assistant; empty disables the feature |
+| `OPENROUTER_MODEL` | `deepseek/deepseek-chat` | Model forced server-side for all editor AI chat requests |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible upstream base URL |
+| `OPENROUTER_MAX_TOKENS` | `4096` | Upper bound on `max_tokens` per completion |
 
 Flags accepted by `stache serve` override env values: `-listen`, `-content-listen`, `-data`, `-public-origin`, `-content-origin`, `-dev`, `-admin-token`.
 

@@ -119,6 +119,14 @@ a:hover { text-decoration: underline; }
   gap: 2px;
 }
 
+.sb-space-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+}
+.sb-space-row:hover { background: var(--hover); }
+.sb-space-row.active { background: var(--accent-soft); }
 .sb-space {
   display: flex;
   align-items: center;
@@ -131,12 +139,45 @@ a:hover { text-decoration: underline; }
   cursor: pointer;
   border: 0;
   background: transparent;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   text-align: left;
   font-family: inherit;
 }
-.sb-space:hover { background: var(--hover); color: var(--text); text-decoration: none; }
-.sb-space.active { background: var(--accent-soft); color: var(--text); }
+.sb-space-row:hover .sb-space,
+.sb-space-row.active .sb-space { color: var(--text); text-decoration: none; }
+.sb-space-more {
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  flex: 0 0 26px;
+  font-size: 15px;
+  line-height: 1;
+}
+.sb-space-row:hover .sb-space-more,
+.sb-space-row.active .sb-space-more,
+.sb-space-more:focus-visible {
+  opacity: 1;
+}
+.sb-space-more:hover {
+  background: var(--panel2);
+  color: var(--text);
+  text-decoration: none;
+}
+.danger-card {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+.danger-card h3 {
+  color: #f87171;
+}
 .sb-space-icon {
   width: 22px;
   height: 22px;

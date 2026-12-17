@@ -333,6 +333,31 @@ func (m *Manager) Update(slug string, input UpdateInput) (*Bucket, error) {
 	return &cp, nil
 }
 
+// Delete permanently removes a bucket and its entire directory on disk.
+func (m *Manager) Delete(slug string) error {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if err := store.ValidateSlug(slug); err != nil {
+		return fmt.Errorf("%w: %v", store.ErrBadRequest, err)
+	}
+	if err := m.Refresh(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := m.buckets[slug]
+	if b == nil {
+		return store.ErrNotFound
+	}
+	if m.evictHook != nil {
+		m.evictHook(b.Path)
+	}
+	if err := os.RemoveAll(b.Path); err != nil {
+		return err
+	}
+	delete(m.buckets, slug)
+	return nil
+}
+
 func writeMeta(dir string, meta Meta) error {
 	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {

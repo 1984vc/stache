@@ -95,7 +95,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 
 ## HTTP API (Bucket scoped)
 
-- GET|POST /api/buckets, GET|PATCH /api/buckets/:bucket
+- GET|POST /api/buckets, GET|PATCH|DELETE /api/buckets/:bucket
 - GET  /api/fs/list?bucket=team&path=/
 - GET  /api/fs/stat?bucket=team&path=/file
 - GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (GET/HEAD stream exact raw bytes; supports Range, ETag, If-Match, If-None-Match: *)
@@ -117,6 +117,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
 - GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}
+- Editor AI (shell origin, instance admins only): GET /api/ai/status, POST /api/ai/chat (SSE OpenRouter proxy with local TipTap editing tools)
 - GET /skills/stache-apps/SKILL.md (alias /guides/apps)  embedded skill & starter kit for zero-build HTML + SQLite apps
 
 ## Feedback on Stache

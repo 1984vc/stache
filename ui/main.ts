@@ -44,6 +44,7 @@ interface EditorModule {
     toolbar: HTMLElement;
     stash: string;
     path: string;
+    filePath?: string;
     user: { email: string; name: string };
     onStatus?: (status: string, detail?: string) => void;
   }): Promise<EditorHandle>;
@@ -51,6 +52,7 @@ interface EditorModule {
     mount: HTMLElement;
     toolbar: HTMLElement;
     initialMarkdown: string;
+    filePath?: string;
     onSave: (markdown: string) => Promise<void>;
     onStatus?: (status: string, detail?: string) => void;
   }): Promise<EditorHandle>;
@@ -747,7 +749,8 @@ async function mountMarkdownEditor(opts: {
   const canvas = el("div", { class: "ed-canvas" });
   const scroll = el("div", { class: "ed-scroll" }, canvas);
   const rawPanel = el("div", { class: "ed-raw", id: "ed-raw", hidden: "hidden" }, el("textarea", { spellcheck: "false" }));
-  const stage = el("div", { class: "stache-editor-stage" }, toolbar, scroll, rawPanel);
+  const body = el("div", { class: "ed-body" }, scroll, rawPanel);
+  const stage = el("div", { class: "stache-editor-stage" }, toolbar, body);
   container.replaceChildren(stage);
 
   onStatus("connecting", "Loading editor...");
@@ -761,6 +764,7 @@ async function mountMarkdownEditor(opts: {
       toolbar,
       stash: containing.slug,
       path: relSub,
+      filePath,
       user,
       onStatus,
     });
@@ -773,6 +777,7 @@ async function mountMarkdownEditor(opts: {
     mount: canvas,
     toolbar,
     initialMarkdown,
+    filePath,
     onSave: async (markdown: string) => {
       await api(`/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(filePath)}`, {
         method: "PUT",
@@ -1048,10 +1053,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     spacesWrap.replaceChildren();
     for (const b of buckets) {
       const letter = (b.title || b.slug).slice(0, 1).toUpperCase();
+      const isActive = activeBucket?.slug === b.slug;
       const btn = el(
         "button",
         {
-          class: `sb-space ${activeBucket?.slug === b.slug ? "active" : ""}`,
+          class: `sb-space ${isActive ? "active" : ""}`,
           onClick: () => {
             searchInput.value = "";
             searchQuery = "";
@@ -1062,7 +1068,17 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         el("span", { class: "sb-space-icon" }, letter),
         el("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, b.title || b.slug),
       );
-      spacesWrap.append(btn);
+      const more = el(
+        "a",
+        {
+          class: "sb-space-more",
+          href: `/settings/buckets/${encodeURIComponent(b.slug)}`,
+          title: `${b.title || b.slug} settings`,
+          "aria-label": `${b.title || b.slug} settings`,
+        },
+        "⋯",
+      );
+      spacesWrap.append(el("div", { class: `sb-space-row ${isActive ? "active" : ""}` }, btn, more));
     }
   }
 
@@ -2514,6 +2530,318 @@ async function renderActivate(root: HTMLElement, user: User | null) {
   );
 }
 
+// ── Bucket Settings Page ─────────────────────────────────────────────────
+
+async function renderBucketSettings(root: HTMLElement, user: User | null, slug: string) {
+  const wrap = el("main", { class: "wrap" });
+  root.replaceChildren(simpleTopbar(user), wrap);
+  if (!user) {
+    wrap.append(el("div", { class: "card" }, el("div", { class: "empty" }, "Sign in to manage bucket settings.")));
+    return;
+  }
+
+  let bucket: Bucket;
+  let canDelete = false;
+  try {
+    const res = await api<{ bucket: Bucket; canDelete?: boolean }>(`/api/buckets/${encodeURIComponent(slug)}`);
+    bucket = res.bucket;
+    canDelete = !!res.canDelete;
+  } catch (err: any) {
+    wrap.append(
+      el("a", { class: "btn sm", href: "/", style: "margin-bottom:14px" }, "← Back to workspace"),
+      el("div", { class: "error" }, err.message || "Bucket not found."),
+    );
+    return;
+  }
+
+  const headerTitle = el("h2", { style: "margin:0" }, `${bucket.title || bucket.slug} settings`);
+  wrap.append(
+    el(
+      "div",
+      { class: "row", style: "justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px" },
+      el("div", { class: "row", style: "align-items:center;gap:10px" }, headerTitle, el("span", { class: "badge mono" }, `/${bucket.slug}`)),
+      el("a", { class: "btn sm", href: workspaceUrl(bucket.slug, "/") }, `← Back to ${bucket.title || bucket.slug}`),
+    ),
+  );
+
+  // 1. General (Title & Description)
+  const generalMsg = el("div");
+  const titleInput = el("input", { class: "input", value: bucket.title || "", placeholder: bucket.slug }) as HTMLInputElement;
+  const descInput = el("input", { class: "input", value: bucket.description || "", placeholder: "Short description for this bucket" }) as HTMLInputElement;
+  const saveGeneralBtn = el(
+    "button",
+    {
+      class: "btn primary sm",
+      type: "submit",
+    },
+    "Save changes",
+  );
+  wrap.append(
+    el(
+      "form",
+      {
+        class: "card",
+        style: "padding:18px;margin-bottom:16px",
+        onSubmit: async (e: Event) => {
+          e.preventDefault();
+          generalMsg.replaceChildren();
+          try {
+            const updated = await api<{ bucket: Bucket }>(`/api/buckets/${encodeURIComponent(bucket.slug)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                title: titleInput.value.trim() || bucket.slug,
+                description: descInput.value.trim(),
+              }),
+            });
+            bucket = updated.bucket;
+            headerTitle.textContent = `${bucket.title || bucket.slug} settings`;
+            generalMsg.replaceChildren(el("div", { class: "notice", style: "margin:0 0 12px" }, "Saved."));
+          } catch (err: any) {
+            generalMsg.replaceChildren(el("div", { class: "error", style: "margin:0 0 12px" }, err.message));
+          }
+        },
+      },
+      el("h3", { style: "margin:0 0 12px;font-size:15px" }, "General"),
+      generalMsg,
+      el("label", { class: "field", style: "margin-bottom:10px" }, el("span", { class: "field-label" }, "Title"), titleInput),
+      el("label", { class: "field", style: "margin-bottom:14px" }, el("span", { class: "field-label" }, "Description"), descInput),
+      saveGeneralBtn,
+    ),
+  );
+
+  // 2. Admins (Emails & Roles)
+  const adminsMsg = el("div");
+  const emailsInput = el("input", {
+    class: "input",
+    value: (bucket.admins?.emails || []).join(", "),
+    placeholder: "you@example.com, *@1984.vc",
+  }) as HTMLInputElement;
+  const rolesInput = el("input", {
+    class: "input",
+    value: (bucket.admins?.roles || []).join(", "),
+    placeholder: "Optional broker roles (comma-separated)",
+  }) as HTMLInputElement;
+  wrap.append(
+    el(
+      "form",
+      {
+        class: "card",
+        style: "padding:18px;margin-bottom:16px",
+        onSubmit: async (e: Event) => {
+          e.preventDefault();
+          adminsMsg.replaceChildren();
+          const emails = emailsInput.value.split(",").map((x) => x.trim()).filter(Boolean);
+          const roles = rolesInput.value.split(",").map((x) => x.trim()).filter(Boolean);
+          try {
+            const updated = await api<{ bucket: Bucket }>(`/api/buckets/${encodeURIComponent(bucket.slug)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ admins: { emails, roles } }),
+            });
+            bucket = updated.bucket;
+            emailsInput.value = (bucket.admins?.emails || []).join(", ");
+            rolesInput.value = (bucket.admins?.roles || []).join(", ");
+            adminsMsg.replaceChildren(el("div", { class: "notice", style: "margin:0 0 12px" }, "Admins updated."));
+          } catch (err: any) {
+            adminsMsg.replaceChildren(el("div", { class: "error", style: "margin:0 0 12px" }, err.message));
+          }
+        },
+      },
+      el("h3", { style: "margin:0 0 6px;font-size:15px" }, "Admins"),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12.5px" }, "Bucket admins have full read/write/share access inside this bucket. At least one email glob or role is required."),
+      adminsMsg,
+      el("label", { class: "field", style: "margin-bottom:10px" }, el("span", { class: "field-label" }, "Admin emails or globs"), emailsInput),
+      el("label", { class: "field", style: "margin-bottom:14px" }, el("span", { class: "field-label" }, "Admin roles"), rolesInput),
+      el("button", { class: "btn primary sm", type: "submit" }, "Save admins"),
+    ),
+  );
+
+  // 3. Shares in this bucket
+  const sharesBody = el("div", { class: "muted", style: "font-size:13px" }, "Loading shares...");
+  wrap.append(
+    el(
+      "div",
+      { class: "card", style: "padding:18px;margin-bottom:16px" },
+      el("h3", { style: "margin:0 0 12px;font-size:15px" }, "Shares"),
+      sharesBody,
+    ),
+  );
+  async function loadShares() {
+    try {
+      const res = await api<{ shares: (Share & { url?: string })[] }>(`/api/shares?bucket=${encodeURIComponent(bucket.slug)}`);
+      const list = res.shares || [];
+      if (list.length === 0) {
+        sharesBody.replaceChildren(el("div", { class: "muted" }, "No active shares in this bucket."));
+        return;
+      }
+      const tbody = el("tbody");
+      for (const sh of list) {
+        const shareUrl = sh.url || `/s/${encodeURIComponent(bucket.slug)}${sh.path}`;
+        const accessLabel = sh.access?.public ? "Public" : sh.access?.members ? "Members" : "Restricted";
+        const writeLabel = sh.access?.write ? "Read & write" : "Read-only";
+        tbody.append(
+          el(
+            "tr",
+            {},
+            el("td", { class: "mono" }, el("a", { href: shareUrl, target: "_blank", rel: "noopener" }, sh.path)),
+            el("td", {}, el("span", { class: `badge ${sh.access?.public ? "pub" : ""}` }, accessLabel), " ", el("span", { class: "badge" }, writeLabel)),
+            el(
+              "td",
+              { style: "text-align:right" },
+              el(
+                "button",
+                {
+                  class: "btn danger sm",
+                  onClick: async () => {
+                    await api(`/api/shares/${encodeURIComponent(sh.slug)}`, { method: "DELETE" });
+                    void loadShares();
+                  },
+                },
+                "Unshare",
+              ),
+            ),
+          ),
+        );
+      }
+      sharesBody.replaceChildren(
+        el(
+          "table",
+          { class: "tbl" },
+          el("thead", {}, el("tr", {}, el("th", {}, "Path"), el("th", {}, "Access"), el("th", {}))),
+          tbody,
+        ),
+      );
+    } catch (err: any) {
+      sharesBody.replaceChildren(el("div", { class: "error", style: "margin:0" }, err.message));
+    }
+  }
+  void loadShares();
+
+  // 4. Agent & CLI quick setup
+  const tokSlot = el("div");
+  const tokName = el("input", { class: "input", placeholder: `e.g. ${bucket.slug} agent` }) as HTMLInputElement;
+  const tokScope = el(
+    "select",
+    { class: "input" },
+    el("option", { value: "full" }, "Full (read & write)"),
+    el("option", { value: "read" }, "Read-only"),
+  ) as HTMLSelectElement;
+  const cloneCmd = `node stache.mjs clone ${bucket.slug}:/ ./${bucket.slug}`;
+  const copyBtn = el(
+    "button",
+    {
+      class: "btn sm",
+      type: "button",
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(cloneCmd);
+          copyBtn.textContent = "Copied";
+          setTimeout(() => {
+            copyBtn.textContent = "Copy";
+          }, 1500);
+        } catch {}
+      },
+    },
+    "Copy",
+  );
+  wrap.append(
+    el(
+      "div",
+      { class: "card", style: "padding:18px;margin-bottom:16px" },
+      el("h3", { style: "margin:0 0 10px;font-size:15px" }, "Agent & CLI"),
+      el(
+        "div",
+        { class: "row", style: "align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap" },
+        el("code", { class: "mono", style: "flex:1;padding:7px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;font-size:12.5px;overflow-x:auto" }, cloneCmd),
+        copyBtn,
+      ),
+      tokSlot,
+      el(
+        "div",
+        { class: "row", style: "flex-wrap:wrap;gap:8px" },
+        tokName,
+        tokScope,
+        el(
+          "button",
+          {
+            class: "btn primary sm",
+            type: "button",
+            onClick: async () => {
+              tokSlot.replaceChildren();
+              try {
+                const res = await api<{ token: string }>("/api/tokens", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    name: tokName.value.trim() || `${bucket.slug} token`,
+                    scope: tokScope.value,
+                    bucket: bucket.slug,
+                  }),
+                });
+                tokSlot.replaceChildren(el("div", { class: "notice mono", style: "margin:0 0 10px" }, `Copy now (shown once): ${res.token}`));
+                tokName.value = "";
+              } catch (err: any) {
+                tokSlot.replaceChildren(el("div", { class: "error", style: "margin:0 0 10px" }, err.message));
+              }
+            },
+          },
+          `Create token for ${bucket.slug}`,
+        ),
+      ),
+    ),
+  );
+
+  // 5. Danger Zone (instance admins only)
+  if (canDelete) {
+    const delMsg = el("div");
+    const confirmInput = el("input", {
+      class: "input",
+      placeholder: `Type ${bucket.slug} to confirm`,
+    }) as HTMLInputElement;
+    const delBtn = el(
+      "button",
+      {
+        class: "btn danger",
+        type: "button",
+        disabled: true,
+        onClick: async () => {
+          if (confirmInput.value.trim() !== bucket.slug) return;
+          delBtn.setAttribute("disabled", "true");
+          delMsg.replaceChildren();
+          try {
+            await api(`/api/buckets/${encodeURIComponent(bucket.slug)}`, { method: "DELETE" });
+            location.href = "/";
+          } catch (err: any) {
+            delBtn.removeAttribute("disabled");
+            delMsg.replaceChildren(el("div", { class: "error", style: "margin:0 0 10px" }, err.message));
+          }
+        },
+      },
+      "Delete bucket",
+    ) as HTMLButtonElement;
+    confirmInput.addEventListener("input", () => {
+      delBtn.disabled = confirmInput.value.trim() !== bucket.slug;
+    });
+    wrap.append(
+      el(
+        "div",
+        { class: "card danger-card", style: "padding:18px" },
+        el("h3", { style: "margin:0 0 6px;font-size:15px" }, "Danger zone"),
+        el(
+          "p",
+          { class: "muted", style: "margin:0 0 12px;font-size:13px" },
+          `Permanently delete the `,
+          el("strong", { class: "mono" }, bucket.slug),
+          ` bucket and all of its files, shares, state, and git history. This cannot be undone.`,
+        ),
+        delMsg,
+        el("div", { class: "row", style: "flex-wrap:wrap;gap:8px" }, confirmInput, delBtn),
+      ),
+    );
+  }
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────
 
 async function boot() {
@@ -2529,6 +2857,9 @@ async function boot() {
   const p = location.pathname;
   if (p.startsWith("/settings/tokens")) {
     await renderTokens(root, user);
+  } else if (p.startsWith("/settings/buckets/")) {
+    const slug = decodeURIComponent(p.slice("/settings/buckets/".length).split("/")[0] || "");
+    await renderBucketSettings(root, user, slug);
   } else if (p.startsWith("/activate")) {
     await renderActivate(root, user);
   } else if (p.startsWith("/s/")) {

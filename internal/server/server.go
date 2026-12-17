@@ -26,6 +26,8 @@ type Server struct {
 	auth       *auth.Handler
 	authFn     Authenticator
 	watchHub   *watch.Hub
+	aiClient   *http.Client
+	aiLimiter  *aiLimiter
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
@@ -43,6 +45,8 @@ func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, a
 		collab:     collab.NewManager(stateCache, cfg.PublicOrigin),
 		auth:       ah,
 		watchHub:   watch.NewHub(),
+		aiClient:   newAIHTTPClient(),
+		aiLimiter:  newAILimiter(),
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
 	}
@@ -61,6 +65,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("POST /api/buckets", s.handleBucketCreate)
 	s.shellMux.HandleFunc("GET /api/buckets/{bucket}", s.handleBucketGet)
 	s.shellMux.HandleFunc("PATCH /api/buckets/{bucket}", s.handleBucketUpdate)
+	s.shellMux.HandleFunc("DELETE /api/buckets/{bucket}", s.handleBucketDelete)
 
 	// Admin filesystem API (shell host only; scoped by bucket)
 	s.shellMux.HandleFunc("GET /api/fs/list", s.handleFSList)
@@ -82,6 +87,10 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /api/fs/sqlite/schema", s.handleSQLiteSchema)
 	s.shellMux.HandleFunc("GET /api/fs/watch", s.handleFSWatch)
 
+	// Editor AI assistant (shell host only, instance admins only)
+	s.shellMux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
+	s.shellMux.HandleFunc("POST /api/ai/chat", s.handleAIChat)
+
 	// Search & Git history API (shell host only)
 	s.shellMux.HandleFunc("GET /api/search", s.handleSearchAPI)
 	s.shellMux.HandleFunc("GET /api/history", s.handleHistoryLog)
@@ -93,6 +102,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.Handle("GET /assets/", ui.AssetsHandler())
 	s.shellMux.HandleFunc("GET /{$}", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /settings/tokens", ui.ServeShellHTML)
+	s.shellMux.HandleFunc("GET /settings/buckets/{bucket}", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /activate", ui.ServeShellHTML)
 	if s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /s/", ui.ServeShellHTML)

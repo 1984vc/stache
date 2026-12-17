@@ -245,3 +245,40 @@ func TestBucketsCrossMoveSharedDirCarriesShareAndState(t *testing.T) {
 		t.Fatalf("moved share state: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestBucketDeleteRequiresInstanceAdmin(t *testing.T) {
+	srv := newBucketTestServer(t)
+	super := map[string]string{"X-Test-User": "super"}
+	team := map[string]string{"X-Test-User": "team"}
+
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/buckets",
+		[]byte(`{"slug":"temp","title":"Temp","admins":{"emails":["team@example.com","super@example.com"]}}`), super); rec.Code != 201 {
+		t.Fatalf("create bucket: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=temp&path=/note.md", []byte("bye"), team); rec.Code != 200 {
+		t.Fatalf("seed file: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Bucket settings shell route renders HTML.
+	if rec := doReq(srv, "GET", "stache.example.com", "/settings/buckets/temp", nil, super); rec.Code != 200 || !strings.Contains(rec.Body.String(), "<!doctype html>") {
+		t.Fatalf("settings page: %d", rec.Code)
+	}
+	// GET /api/buckets/{bucket} reports canDelete based on instance admin status.
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/buckets/temp", nil, team); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canDelete":false`) {
+		t.Fatalf("team get bucket: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/buckets/temp", nil, super); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canDelete":true`) {
+		t.Fatalf("super get bucket: %d %s", rec.Code, rec.Body.String())
+	}
+	// Non-instance-admin bucket admin cannot delete the bucket.
+	if rec := doReq(srv, "DELETE", "stache.example.com", "/api/buckets/temp", nil, team); rec.Code != http.StatusForbidden {
+		t.Fatalf("team delete bucket should be 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Instance admin can delete the bucket and all its files.
+	if rec := doReq(srv, "DELETE", "stache.example.com", "/api/buckets/temp", nil, super); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"deleted":"temp"`) {
+		t.Fatalf("super delete bucket: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/buckets/temp", nil, super); rec.Code != http.StatusNotFound {
+		t.Fatalf("deleted bucket still exists: %d %s", rec.Code, rec.Body.String())
+	}
+}

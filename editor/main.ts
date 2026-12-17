@@ -18,9 +18,77 @@ import * as Y from "yjs";
 import { Awareness } from "y-protocols/awareness";
 import { prosemirrorJSONToYXmlFragment } from "@tiptap/y-tiptap";
 import { StacheCollabProvider, type ProviderStatus } from "./provider";
+import { createAIPanel } from "./ai-panel";
 import "./editor.css";
 
 const FIELD = "default";
+
+interface AIAttachment {
+  destroy(): void;
+}
+
+/**
+ * Ask the server whether editor AI is enabled for this admin, then mount the
+ * toolbar toggle and lazy chat panel inside the editor's `.ed-body` row.
+ */
+async function attachAI(
+  editor: Editor,
+  manager: MarkdownManager,
+  toolbar: HTMLElement,
+  filePath?: string,
+): Promise<AIAttachment> {
+  const noop: AIAttachment = { destroy() {} };
+  let status: { enabled?: boolean; model?: string } | null = null;
+  try {
+    const res = await fetch("/api/ai/status", { headers: { Accept: "application/json" } });
+    if (!res.ok) return noop;
+    status = await res.json();
+  } catch {
+    return noop;
+  }
+  if (!status?.enabled) return noop;
+  const stage = toolbar.parentElement;
+  const host = (stage?.querySelector(".ed-body") as HTMLElement | null) || stage;
+  if (!host) return noop;
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "ed-btn ed-ai-toggle";
+  button.textContent = "AI";
+  button.title = "Toggle AI assistant (Ctrl/Cmd+K)";
+  toolbar.appendChild(button);
+
+  const panel = createAIPanel({
+    editor,
+    manager,
+    filePath,
+    host,
+    model: status.model || "AI",
+    onOpenChange: (open) => button.classList.toggle("on", open),
+  });
+
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    panel.toggle();
+  });
+
+  const dom = editor.view.dom;
+  const onKeyDown = (event: KeyboardEvent) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      panel.toggle();
+    }
+  };
+  dom.addEventListener("keydown", onKeyDown);
+
+  return {
+    destroy() {
+      dom.removeEventListener("keydown", onKeyDown);
+      panel.destroy();
+      button.remove();
+    },
+  };
+}
 
 export interface StartEditorOptions {
   /** Element the ProseMirror view mounts into. */
@@ -29,6 +97,8 @@ export interface StartEditorOptions {
   toolbar: HTMLElement;
   stash: string;
   path: string;
+  /** Full bucket-relative path, shown to the AI assistant. */
+  filePath?: string;
   user: { email: string; name: string };
   onStatus?: (status: ProviderStatus, detail?: string) => void;
 }
@@ -254,8 +324,21 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
   editor.on("transaction", syncToolbar);
   syncToolbar();
 
+  let destroyed = false;
+  let ai: AIAttachment | null = null;
+  void attachAI(editor, manager, toolbar, options.filePath || path).then((handle) => {
+    if (destroyed) {
+      handle.destroy();
+      return;
+    }
+    ai = handle;
+  });
+
   return {
     destroy() {
+      destroyed = true;
+      ai?.destroy();
+      ai = null;
       editor?.destroy();
       editor = null;
       provider.destroy();
@@ -280,6 +363,8 @@ export interface StartLocalEditorOptions {
   mount: HTMLElement;
   toolbar: HTMLElement;
   initialMarkdown: string;
+  /** Display path, shown to the AI assistant. */
+  filePath?: string;
   onSave: (markdown: string) => Promise<void>;
   onStatus?: (status: ProviderStatus, detail?: string) => void;
 }
@@ -431,8 +516,21 @@ export async function startLocalMarkdownEditor(options: StartLocalEditorOptions)
   syncToolbar();
   options.onStatus?.("saved");
 
+  let destroyed = false;
+  let ai: AIAttachment | null = null;
+  void attachAI(editor, manager, toolbar, options.filePath).then((handle) => {
+    if (destroyed) {
+      handle.destroy();
+      return;
+    }
+    ai = handle;
+  });
+
   return {
     destroy() {
+      destroyed = true;
+      ai?.destroy();
+      ai = null;
       if (timer !== null) window.clearTimeout(timer);
       editor.destroy();
     },

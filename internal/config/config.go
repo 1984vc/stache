@@ -30,28 +30,38 @@ type Config struct {
 	// Intended for local testing only; leave empty in production.
 	AdminToken string
 
+	// Editor AI assistant (OpenRouter-compatible API). Disabled when the key is empty.
+	OpenRouterAPIKey    string
+	OpenRouterModel     string
+	OpenRouterBaseURL   string
+	OpenRouterMaxTokens int
+
 	publicURL  *url.URL
 	contentURL *url.URL
 }
 
 func FromEnv() (Config, error) {
 	cfg := Config{
-		Listen:             envOr("STACHE_LISTEN", "127.0.0.1:8080"),
-		DataDir:            envOr("STACHE_DATA_DIR", "./data"),
-		InstanceName:       strings.TrimSpace(os.Getenv("STACHE_NAME")),
-		PublicOrigin:       envOr("PUBLIC_ORIGIN", "http://127.0.0.1:8080"),
-		ContentOrigin:      strings.TrimSpace(os.Getenv("CONTENT_ORIGIN")),
-		AdminEmails:        splitCSV(os.Getenv("ADMIN_EMAILS")),
-		DevMode:            envBool("DEV_MODE"),
-		GoogleClientID:     strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
-		GoogleClientSecret: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
-		GoogleHostedDomain: strings.TrimSpace(os.Getenv("GOOGLE_HOSTED_DOMAIN")),
-		AuthBrokerURL:      strings.TrimSpace(os.Getenv("AUTH_BROKER_URL")),
-		AuthBrokerIssuer:   strings.TrimSpace(firstNonEmpty(os.Getenv("AUTH_BROKER_ISSUER"), os.Getenv("AUTH_ISSUER"))),
-		AuthBrokerClientID: strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
-		AuthBrokerSecret:   strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
-		SessionSecret:      strings.TrimSpace(os.Getenv("SESSION_SECRET")),
-		AdminToken:         strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
+		Listen:              envOr("STACHE_LISTEN", "127.0.0.1:8080"),
+		DataDir:             envOr("STACHE_DATA_DIR", "./data"),
+		InstanceName:        strings.TrimSpace(os.Getenv("STACHE_NAME")),
+		PublicOrigin:        envOr("PUBLIC_ORIGIN", "http://127.0.0.1:8080"),
+		ContentOrigin:       strings.TrimSpace(os.Getenv("CONTENT_ORIGIN")),
+		AdminEmails:         splitCSV(os.Getenv("ADMIN_EMAILS")),
+		DevMode:             envBool("DEV_MODE"),
+		GoogleClientID:      strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		GoogleClientSecret:  strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
+		GoogleHostedDomain:  strings.TrimSpace(os.Getenv("GOOGLE_HOSTED_DOMAIN")),
+		AuthBrokerURL:       strings.TrimSpace(os.Getenv("AUTH_BROKER_URL")),
+		AuthBrokerIssuer:    strings.TrimSpace(firstNonEmpty(os.Getenv("AUTH_BROKER_ISSUER"), os.Getenv("AUTH_ISSUER"))),
+		AuthBrokerClientID:  strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
+		AuthBrokerSecret:    strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
+		SessionSecret:       strings.TrimSpace(os.Getenv("SESSION_SECRET")),
+		AdminToken:          strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
+		OpenRouterAPIKey:    strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
+		OpenRouterModel:     envOr("OPENROUTER_MODEL", "deepseek/deepseek-chat"),
+		OpenRouterBaseURL:   envOr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+		OpenRouterMaxTokens: envInt("OPENROUTER_MAX_TOKENS", 4096),
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -89,6 +99,20 @@ func (c *Config) Validate() error {
 		}
 		c.contentURL = cont
 		c.ContentOrigin = cont.Scheme + "://" + cont.Host
+	}
+
+	if strings.TrimSpace(c.OpenRouterBaseURL) == "" {
+		c.OpenRouterBaseURL = "https://openrouter.ai/api/v1"
+	}
+	c.OpenRouterBaseURL = strings.TrimRight(strings.TrimSpace(c.OpenRouterBaseURL), "/")
+	if u, err := url.Parse(c.OpenRouterBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("OPENROUTER_BASE_URL must be a valid http(s) URL, got %q", c.OpenRouterBaseURL)
+	}
+	if strings.TrimSpace(c.OpenRouterModel) == "" {
+		c.OpenRouterModel = "deepseek/deepseek-chat"
+	}
+	if c.OpenRouterMaxTokens <= 0 {
+		c.OpenRouterMaxTokens = 4096
 	}
 	return nil
 }
@@ -167,6 +191,18 @@ func envOr(key, fallback string) string {
 func envBool(key string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	var n int
+	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }
 
 func splitCSV(raw string) []string {
