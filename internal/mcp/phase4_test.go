@@ -198,4 +198,47 @@ func TestMCPReadFileFastPathAndPagination(t *testing.T) {
 	if strings.Contains(paged, "line1") || strings.Contains(paged, "line3") {
 		t.Fatalf("paged read returned unrequested lines: %s", paged)
 	}
+	if !strings.Contains(paged, "2: line2") {
+		t.Fatalf("expected numbered line in paged read: %s", paged)
+	}
+}
+
+func TestMCPEditMultiHunkDefaultBucketAndOutline(t *testing.T) {
+	h, _ := newMCPTestHandler(t, false, func(r *http.Request) *Actor {
+		if r.Header.Get("Authorization") == "Bearer good" {
+			return &Actor{Email: "admin@1984.vc", Name: "Admin", IsAdmin: true}
+		}
+		return nil
+	})
+	md := "# Spec\n\n## Goals\n- fast\n\n## Open\n- tbd\n"
+	// Single-bucket actor can omit bucket on file calls.
+	if out := mcpCall(t, h, "good", "write_file", map[string]any{"path": "/spec.md", "content": md}); strings.Contains(out, `"isError":true`) {
+		t.Fatalf("write without bucket: %s", out)
+	}
+	readOut := mcpCall(t, h, "good", "read_file", map[string]any{"path": "/spec.md", "outline": true})
+	if strings.Contains(readOut, `"isError":true`) || !strings.Contains(readOut, `\"headings\"`) || !strings.Contains(readOut, "3: ## Goals") {
+		t.Fatalf("read outline: %s", readOut)
+	}
+
+	// Multi-hunk edit + after_heading insert returns unified diff.
+	editOut := mcpCall(t, h, "good", "edit_file", map[string]any{
+		"path": "/spec.md",
+		"edits": []map[string]any{
+			{"old_text": "- fast", "new_text": "- very fast"},
+			{"insert": "after_heading", "heading": "Goals", "new_text": "- safe"},
+		},
+	})
+	if strings.Contains(editOut, `"isError":true`) || !strings.Contains(editOut, `+- very fast`) || !strings.Contains(editOut, `+- safe`) {
+		t.Fatalf("multi-hunk edit: %s", editOut)
+	}
+
+	// grep_files with context and glob_files with sort=mtime.
+	grepOut := mcpCall(t, h, "good", "grep_files", map[string]any{"pattern": "very fast", "context": 1})
+	if strings.Contains(grepOut, `"isError":true`) || !strings.Contains(grepOut, `## Goals`) {
+		t.Fatalf("grep with context: %s", grepOut)
+	}
+	globOut := mcpCall(t, h, "good", "glob_files", map[string]any{"pattern": "**/*.md", "sort": "mtime"})
+	if strings.Contains(globOut, `"isError":true`) || !strings.Contains(globOut, `/spec.md`) || !strings.Contains(globOut, `\"truncated\": false`) {
+		t.Fatalf("glob with sort: %s", globOut)
+	}
 }

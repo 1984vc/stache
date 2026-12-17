@@ -41,6 +41,31 @@ func TestGlobAndGrep(t *testing.T) {
 	if truncated || len(matches) != 2 {
 		t.Fatalf("expected 2 matches, got %+v (truncated=%v)", matches, truncated)
 	}
+
+	// Context lines + files_only.
+	ctxMatches, _, err := Grep(context.Background(), st, GrepOptions{
+		Pattern: "needle", BasePath: "/docs", Include: "*.md", CaseSensitive: true, Context: 1, Limit: 10,
+	})
+	if err != nil || len(ctxMatches) != 1 || len(ctxMatches[0].Before) != 1 || ctxMatches[0].Before[0] != "hello world" {
+		t.Fatalf("expected 1 match with context before, got %+v err=%v", ctxMatches, err)
+	}
+	filesOnly, _, err := Grep(context.Background(), st, GrepOptions{
+		Pattern: "needle", BasePath: "/docs", CaseSensitive: false, FilesOnly: true, Limit: 10,
+	})
+	if err != nil || len(filesOnly) != 3 {
+		t.Fatalf("expected 3 unique files, got %+v err=%v", filesOnly, err)
+	}
+	for _, m := range filesOnly {
+		if m.Line != 0 || m.Text != "" {
+			t.Fatalf("files_only should omit line/text: %+v", m)
+		}
+	}
+
+	// GlobWithOptions truncation.
+	limited, trunc, err := GlobWithOptions(st, GlobOptions{BasePath: "/", Pattern: "**/*", Limit: 2})
+	if err != nil || !trunc || len(limited) != 2 {
+		t.Fatalf("expected truncated glob of 2, got len=%d trunc=%v err=%v", len(limited), trunc, err)
+	}
 }
 
 func TestGrepCannotBypassHiddenExclusionsViaInclude(t *testing.T) {

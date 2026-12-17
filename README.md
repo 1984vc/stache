@@ -345,6 +345,9 @@ GET  /api/access?bucket=team&path=/dir
 GET  /api/fs/list?bucket=team&path=/
 GET  /api/fs/stat?bucket=team&path=/file
 GET|HEAD|PUT /api/fs/file?bucket=team&path=/file    If-Match / If-None-Match CAS, Range
+GET  /api/fs/read?bucket=team&path=/file            windowed text read (line numbers, outline, binary guard)
+POST /api/fs/edit                                    atomic multi-hunk / line-range / heading edit + diff
+GET  /api/fs/glob?bucket=team&pattern=**/*.md       glob paths (sort=name|mtime)
 GET  /api/fs/tree?bucket=team&path=/dir              recursive file manifest + sha256 + revision
 POST /api/fs/sync                                    atomic delta push guarded by expected_revision
 POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/js

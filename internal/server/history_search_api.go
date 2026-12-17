@@ -31,6 +31,8 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	contextLines, _ := strconv.Atoi(r.URL.Query().Get("context"))
+	filesOnly := r.URL.Query().Get("files_only") == "1" || strings.EqualFold(r.URL.Query().Get("files_only"), "true")
 	matches, truncated, err := search.Grep(r.Context(), b.Store, search.GrepOptions{
 		Pattern:       q,
 		BasePath:      rel,
@@ -38,6 +40,8 @@ func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
 		CaseSensitive: r.URL.Query().Get("case") == "1",
 		Literal:       r.URL.Query().Get("regex") != "1",
 		Limit:         limit,
+		Context:       contextLines,
+		FilesOnly:     filesOnly,
 	})
 	if err != nil {
 		writeStoreError(w, err)

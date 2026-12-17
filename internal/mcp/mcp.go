@@ -1,10 +1,8 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,6 +21,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/sqlitefs"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
+	"github.com/1984vc/1984-stache/internal/textedit"
 	"github.com/1984vc/1984-stache/internal/version"
 	"github.com/1984vc/1984-stache/internal/watch"
 )
@@ -46,6 +45,17 @@ type Handler struct {
 	stateCache *state.StoreCache
 	authFn     BearerAuthenticator
 	watchHub   *watch.Hub
+	onWrite    func(storeRoot, rel string)
+}
+
+func (h *Handler) SetExternalWriteHook(fn func(storeRoot, rel string)) {
+	h.onWrite = fn
+}
+
+func (h *Handler) notifyExternalWrite(b *buckets.Bucket, rel string) {
+	if h.onWrite != nil && b != nil && rel != "" {
+		h.onWrite(b.Path, rel)
+	}
 }
 
 func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, authFn BearerAuthenticator, watchHubs ...*watch.Hub) *Handler {
@@ -357,11 +367,37 @@ func actorMatchesAccess(a store.Access, actor *Actor) bool {
 	return false
 }
 
-func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoot, write bool) (*buckets.Bucket, string, bool, error) {
+func (h *Handler) resolveBucketSlug(actor *Actor, slug string) (string, error) {
 	slug = strings.TrimSpace(slug)
-	if slug == "" {
-		return nil, "", false, errors.New("bucket is required")
+	if slug != "" {
+		return slug, nil
 	}
+	if actor != nil && strings.TrimSpace(actor.TokenBucket) != "" {
+		return strings.TrimSpace(actor.TokenBucket), nil
+	}
+	if h.buckets != nil {
+		var owned []string
+		for _, b := range h.buckets.List() {
+			if h.isBucketAdmin(actor, b) {
+				owned = append(owned, b.Slug)
+			}
+		}
+		if len(owned) == 1 {
+			return owned[0], nil
+		}
+		if len(owned) > 1 {
+			return "", fmt.Errorf("bucket is required (available: %s)", strings.Join(owned, ", "))
+		}
+	}
+	return "", errors.New("bucket is required")
+}
+
+func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoot, write bool) (*buckets.Bucket, string, bool, error) {
+	resolved, err := h.resolveBucketSlug(actor, slug)
+	if err != nil {
+		return nil, "", false, err
+	}
+	slug = resolved
 	b := h.buckets.Get(strings.ToLower(slug))
 	if b == nil {
 		return nil, "", false, fmt.Errorf("bucket %q not found", slug)
@@ -405,10 +441,11 @@ func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoo
 }
 
 func (h *Handler) requireBucket(actor *Actor, slug string) (*buckets.Bucket, error) {
-	slug = strings.TrimSpace(slug)
-	if slug == "" {
-		return nil, errors.New("bucket is required")
+	resolved, err := h.resolveBucketSlug(actor, slug)
+	if err != nil {
+		return nil, err
 	}
+	slug = resolved
 	b := h.buckets.Get(slug)
 	if b == nil {
 		return nil, fmt.Errorf("bucket %q not found", slug)
@@ -696,10 +733,14 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 
 	case "read_file":
 		var a struct {
-			Bucket string `json:"bucket"`
-			Path   string `json:"path"`
-			Offset int    `json:"offset"`
-			Limit  int    `json:"limit"`
+			Bucket      string `json:"bucket"`
+			Path        string `json:"path"`
+			Offset      int    `json:"offset"`
+			Limit       int    `json:"limit"`
+			EndLine     int    `json:"end_line"`
+			MaxBytes    int    `json:"max_bytes"`
+			LineNumbers *bool  `json:"line_numbers"`
+			Outline     bool   `json:"outline"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, false)
@@ -715,44 +756,42 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		sum := sha256.Sum256(data)
-		sha := hex.EncodeToString(sum[:])
-		// Fast path for full-file reads: avoid splitting the file into lines
-		// and avoid a second full-file hash/stat pass.
-		if a.Offset <= 1 && a.Limit <= 0 {
-			total := bytes.Count(data, []byte("\n")) + 1
-			return map[string]any{
-				"bucket":     b.Slug,
-				"path":       "/" + rel,
-				"sha256":     sha,
-				"size":       len(data),
-				"totalLines": total,
-				"offset":     1,
-				"content":    string(data),
-			}, false
+		lineNumbers := true
+		if a.LineNumbers != nil {
+			lineNumbers = *a.LineNumbers
 		}
-		lines := strings.Split(string(data), "\n")
-		total := len(lines)
-		start := 0
-		if a.Offset > 1 {
-			start = a.Offset - 1
+		res := textedit.ReadWindow(data, textedit.ReadOptions{
+			Offset:      a.Offset,
+			Limit:       a.Limit,
+			EndLine:     a.EndLine,
+			MaxBytes:    a.MaxBytes,
+			LineNumbers: lineNumbers,
+			Outline:     a.Outline,
+		})
+		out := map[string]any{
+			"bucket":      b.Slug,
+			"path":        "/" + rel,
+			"sha256":      res.SHA256,
+			"size":        res.Size,
+			"contentType": store.ContentTypeFor(rel),
 		}
-		if start > total {
-			start = total
+		if res.Binary {
+			out["binary"] = true
+			out["message"] = fmt.Sprintf("Binary file (%d bytes); use GET /api/fs/file?bucket=%s&path=/%s to download raw bytes.", res.Size, b.Slug, rel)
+			return out, false
 		}
-		end := total
-		if a.Limit > 0 && start+a.Limit < end {
-			end = start + a.Limit
+		out["totalLines"] = res.TotalLines
+		out["offset"] = res.Offset
+		out["endLine"] = res.EndLine
+		out["truncated"] = res.Truncated
+		if res.NextOffset > 0 {
+			out["nextOffset"] = res.NextOffset
 		}
-		return map[string]any{
-			"bucket":     b.Slug,
-			"path":       "/" + rel,
-			"sha256":     sha,
-			"size":       len(data),
-			"totalLines": total,
-			"offset":     start + 1,
-			"content":    strings.Join(lines[start:end], "\n"),
-		}, false
+		out["content"] = res.Content
+		if len(res.Headings) > 0 {
+			out["headings"] = res.Headings
+		}
+		return out, false
 
 	case "write_file":
 		var a struct {
@@ -772,59 +811,121 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			return fail(err)
 		}
 		h.publishEvent(actor, b.Slug, rel, "write", st.SHA256)
+		h.notifyExternalWrite(b, rel)
 		return map[string]any{"bucket": b.Slug, "file": st}, false
 
 	case "edit_file":
 		var a struct {
-			Bucket         string  `json:"bucket"`
-			Path           string  `json:"path"`
-			OldText        string  `json:"old_text"`
-			NewText        string  `json:"new_text"`
-			ReplaceAll     bool    `json:"replace_all"`
-			ExpectedSHA256 *string `json:"expected_sha256"`
+			Bucket         string          `json:"bucket"`
+			Path           string          `json:"path"`
+			OldText        string          `json:"old_text"`
+			NewText        string          `json:"new_text"`
+			ReplaceAll     bool            `json:"replace_all"`
+			StartLine      int             `json:"start_line"`
+			EndLine        int             `json:"end_line"`
+			Insert         string          `json:"insert"`
+			Heading        string          `json:"heading"`
+			Edits          []textedit.Edit `json:"edits"`
+			ExpectedSHA256 *string         `json:"expected_sha256"`
+			DryRun         bool            `json:"dry_run"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
 		}
-		a.Path = rel
-		if a.OldText == "" {
-			return fail(errors.New("old_text is required"))
+		edits := a.Edits
+		if len(edits) == 0 && (a.OldText != "" || a.StartLine != 0 || a.EndLine != 0 || strings.TrimSpace(a.Insert) != "") {
+			edits = []textedit.Edit{{
+				OldText:    a.OldText,
+				NewText:    a.NewText,
+				ReplaceAll: a.ReplaceAll,
+				StartLine:  a.StartLine,
+				EndLine:    a.EndLine,
+				Insert:     a.Insert,
+				Heading:    a.Heading,
+			}}
+		}
+		if len(edits) == 0 {
+			return fail(errors.New("provide old_text/new_text, start_line/end_line, insert, or edits[]"))
 		}
 		tx := b.Store.BeginTx()
 		if a.ExpectedSHA256 != nil {
-			if err := tx.ExpectSHA256(a.Path, *a.ExpectedSHA256); err != nil {
+			if err := tx.ExpectSHA256(rel, *a.ExpectedSHA256); err != nil {
 				return fail(err)
 			}
 		}
-		raw, err := tx.ReadFile(a.Path)
+		raw, err := tx.ReadFile(rel)
 		if err != nil {
 			return fail(err)
 		}
-		text := string(raw)
-		count := strings.Count(text, a.OldText)
-		if count == 0 {
-			return fail(errors.New("old_text not found in file"))
+		if len(raw) > textedit.MaxTextEditBytes {
+			return fail(fmt.Errorf("file exceeds text edit limit (%d bytes); use write_file or PUT /api/fs/file", textedit.MaxTextEditBytes))
 		}
-		if count > 1 && !a.ReplaceAll {
-			return fail(fmt.Errorf("old_text matched %d times; provide more context or set replace_all=true", count))
+		if textedit.IsBinary(raw) {
+			return fail(errors.New("cannot run text edits on a binary file"))
 		}
-		var updated string
-		if a.ReplaceAll {
-			updated = strings.ReplaceAll(text, a.OldText, a.NewText)
-		} else {
-			updated = strings.Replace(text, a.OldText, a.NewText, 1)
+		if a.ExpectedSHA256 != nil {
+			if st, err := b.Store.Stat(rel); err == nil && st.SHA256 != *a.ExpectedSHA256 {
+				return fail(&store.ConflictError{Path: rel, Expected: *a.ExpectedSHA256, Actual: st.SHA256})
+			}
 		}
-		if err := tx.WriteFile(a.Path, []byte(updated)); err != nil {
+		before := string(raw)
+		applied, err := textedit.ApplyEdits(before, edits, a.ExpectedSHA256 != nil)
+		if err != nil {
+			if ee, ok := textedit.IsEditError(err); ok {
+				res := map[string]any{"error": ee.Code, "message": ee.Message}
+				if ee.Hint != "" {
+					res["hint"] = ee.Hint
+				}
+				if len(ee.Lines) > 0 {
+					res["lines"] = ee.Lines
+				}
+				return res, true
+			}
+			return fail(err)
+		}
+		diff := textedit.UnifiedDiff("/"+rel, before, applied.Content, 3)
+		if a.DryRun {
+			st, err := b.Store.Stat(rel)
+			if err != nil {
+				return fail(err)
+			}
+			return map[string]any{
+				"bucket":       b.Slug,
+				"path":         "/" + rel,
+				"sha256":       st.SHA256,
+				"size":         len(applied.Content),
+				"totalLines":   applied.TotalLines,
+				"applied":      applied.Applied,
+				"replacements": applied.Replacements,
+				"matchMode":    applied.MatchMode,
+				"diff":         diff,
+				"dryRun":       true,
+			}, false
+		}
+		if err := tx.WriteFile(rel, []byte(applied.Content)); err != nil {
 			return fail(err)
 		}
 		stats, err := tx.Commit()
 		if err != nil {
 			return fail(err)
 		}
-		h.publishEvent(actor, b.Slug, rel, "edit", stats[0].SHA256)
-		return map[string]any{"bucket": b.Slug, "replacements": count, "file": stats[0]}, false
+		st := stats[0]
+		h.publishEvent(actor, b.Slug, rel, "edit", st.SHA256)
+		h.notifyExternalWrite(b, rel)
+		return map[string]any{
+			"bucket":       b.Slug,
+			"path":         "/" + rel,
+			"sha256":       st.SHA256,
+			"size":         st.Size,
+			"totalLines":   applied.TotalLines,
+			"applied":      applied.Applied,
+			"replacements": applied.Replacements,
+			"matchMode":    applied.MatchMode,
+			"diff":         diff,
+			"file":         st,
+		}, false
 
 	case "glob_files":
 		var a struct {
@@ -832,6 +933,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Pattern string `json:"pattern"`
 			Path    string `json:"path"`
 			Limit   int    `json:"limit"`
+			Sort    string `json:"sort"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, err := h.requireBucket(actor, a.Bucket)
@@ -841,11 +943,16 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err := h.checkScopedBasePath(actor, a.Path); err != nil {
 			return fail(err)
 		}
-		matches, err := search.Glob(b.Store, a.Path, a.Pattern, a.Limit)
+		matches, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
+			BasePath:    a.Path,
+			Pattern:     a.Pattern,
+			Limit:       a.Limit,
+			SortByMtime: strings.EqualFold(a.Sort, "mtime"),
+		})
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "matches": matches}, false
+		return map[string]any{"bucket": b.Slug, "matches": matches, "truncated": truncated}, false
 
 	case "grep_files":
 		var a struct {
@@ -856,6 +963,8 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			CaseSensitive *bool  `json:"case_sensitive"`
 			Literal       bool   `json:"literal"`
 			Limit         int    `json:"limit"`
+			Context       int    `json:"context"`
+			FilesOnly     bool   `json:"files_only"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, err := h.requireBucket(actor, a.Bucket)
@@ -876,6 +985,8 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			CaseSensitive: cs,
 			Literal:       a.Literal,
 			Limit:         a.Limit,
+			Context:       a.Context,
+			FilesOnly:     a.FilesOnly,
 		})
 		if err != nil {
 			return fail(err)
@@ -909,7 +1020,9 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		if !a.DryRun {
 			for _, st := range res.Written {
-				h.publishEvent(actor, b.Slug, strings.TrimPrefix(st.Path, "/"), "js", st.SHA256)
+				rel := strings.TrimPrefix(st.Path, "/")
+				h.publishEvent(actor, b.Slug, rel, "js", st.SHA256)
+				h.notifyExternalWrite(b, rel)
 			}
 		}
 		return res, false
@@ -1634,11 +1747,24 @@ func toolDefinitions() []toolDef {
 		{Name: "mv", Description: "Move or rename a file/directory within a bucket (auto-creating missing destination parent directories), or between two buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket move"), "to_bucket": str("Destination bucket for cross-bucket move"), "from": str("Source path"), "to": str("Destination path")}, "from", "to")},
 		{Name: "cp", Description: "Copy a file/directory within a bucket (auto-creating missing destination parent directories), or between two buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket copy"), "to_bucket": str("Destination bucket for cross-bucket copy"), "from": str("Source path"), "to": str("Destination path"), "recursive": boolT("Copy directory recursively")}, "from", "to")},
 		{Name: "rm", Description: "Remove a file or directory within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Target path"), "recursive": boolT("Remove non-empty directory")}, "bucket", "path")},
-		{Name: "read_file", Description: "Read a text file within a bucket (bucket admins can read .stache/share.json). Returns content as JSON text; for large or binary files prefer a raw HTTP download: GET /api/fs/file?bucket=...&path=... (supports HEAD/Range).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "offset": intT("1-based start line"), "limit": intT("Max lines")}, "bucket", "path")},
-		{Name: "write_file", Description: "Write a text file within a bucket with optional expected_sha256 or create_only CAS.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "content": str("File content"), "expected_sha256": str("Optional expected current sha256 for CAS"), "create_only": boolT("Fail if file already exists")}, "bucket", "path", "content")},
-		{Name: "edit_file", Description: "Replace exact text in a file within a bucket with optimistic concurrency.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "old_text": str("Exact text to find"), "new_text": str("Replacement text"), "replace_all": boolT("Replace all occurrences"), "expected_sha256": str("Optional expected current sha256")}, "bucket", "path", "old_text", "new_text")},
-		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory"), "limit": intT("Max matches")}, "bucket", "pattern")},
-		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches")}, "bucket", "pattern")},
+		{Name: "read_file", Description: "Read a text file within a bucket (bucket admins can read .stache/share.json). Lines are prefixed with '<line>: ' by default (omit those prefixes in edit_file; pass line_numbers=false for raw text). Caps at 2000 lines / 128 KiB by default and guards against binary files (for binary or large downloads prefer GET /api/fs/file?bucket=...&path=...). Pass outline=true for a Markdown heading table with line numbers.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "offset": intT("1-based start line"), "limit": intT("Max lines (default 2000, max 10000)"), "end_line": intT("Optional 1-based inclusive end line"), "max_bytes": intT("Max response bytes (default 131072, max 524288)"), "line_numbers": boolT("Prefix each line with '<line>: ' (default true)"), "outline": boolT("Include Markdown heading outline with line numbers")}, "path")},
+		{Name: "write_file", Description: "Write a text file within a bucket with optional expected_sha256 or create_only CAS.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "content": str("File content"), "expected_sha256": str("Optional expected current sha256 for CAS"), "create_only": boolT("Fail if file already exists")}, "path", "content")},
+		{Name: "edit_file", Description: "Apply one or more atomic surgical edits to a text file and return a unified diff + new sha256. Supports single old_text/new_text, multi-hunk edits[], 1-based start_line/end_line ranges (requires expected_sha256), and Markdown inserts (top, bottom, after_heading). Automatically retries CRLF, typographic quote/dash, and trailing-whitespace mismatches when unique.", InputSchema: objSchema(map[string]any{
+			"bucket":          bucketT,
+			"path":            str("File path"),
+			"old_text":        str("Exact text to find (single-edit shorthand; omit '<line>: ' prefixes from read_file)"),
+			"new_text":        str("Replacement or inserted text"),
+			"replace_all":     boolT("Replace all occurrences of old_text"),
+			"start_line":      intT("1-based start line to replace (requires expected_sha256)"),
+			"end_line":        intT("1-based inclusive end line to replace (defaults to start_line)"),
+			"insert":          map[string]any{"type": "string", "enum": []string{"top", "bottom", "after_heading"}, "description": "Insert new_text without reading/matching old_text"},
+			"heading":         str("Target Markdown heading when insert=after_heading"),
+			"edits":           map[string]any{"type": "array", "description": "Atomic list of edits applied together (each with old_text/new_text, start_line/end_line/new_text, or insert/new_text)", "items": map[string]any{"type": "object", "properties": map[string]any{"old_text": str("Exact text to find"), "new_text": str("Replacement or inserted text"), "replace_all": boolT("Replace all occurrences"), "start_line": intT("1-based start line"), "end_line": intT("1-based inclusive end line"), "insert": str("top|bottom|after_heading"), "heading": str("Markdown heading for after_heading")}}},
+			"expected_sha256": str("Expected current file sha256 for CAS (required for start_line/end_line)"),
+			"dry_run":         boolT("Preview unified diff without writing"),
+		}, "path")},
+		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory"), "limit": intT("Max matches"), "sort": map[string]any{"type": "string", "enum": []string{"name", "mtime"}, "description": "Sort order (name or mtime descending)"}}, "pattern")},
+		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches"), "context": intT("Lines of surrounding context (0-5)"), "files_only": boolT("Return matching file paths only")}, "pattern")},
 		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. Return a JSON-serializable value with `return` (for example `return rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "bucket", "code")},
 		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file inside a bucket. Pass sha to query a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)"), "sha": str("Optional git commit SHA to query a historical snapshot (bucket admin)")}, "bucket", "path", "sql")},
 		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside a bucket. All statements already run inside an automatic transaction — do not include BEGIN/COMMIT/ROLLBACK. Foreign keys are enforced by default; set foreign_keys=false for table-rebuild migrations. Supports RETURNING/clauses that return rows.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL statement(s) to execute (do not wrap in BEGIN/COMMIT)"), "params": paramsT, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "bucket", "path", "sql")},

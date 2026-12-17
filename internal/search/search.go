@@ -24,36 +24,62 @@ type GrepOptions struct {
 	CaseSensitive bool
 	Literal       bool
 	Limit         int
+	Context       int
+	FilesOnly     bool
 }
 
 type GrepMatch struct {
-	Path string `json:"path"`
-	Line int    `json:"line"`
-	Text string `json:"text"`
+	Path   string   `json:"path"`
+	Line   int      `json:"line,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Before []string `json:"before,omitempty"`
+	After  []string `json:"after,omitempty"`
+}
+
+type GlobOptions struct {
+	BasePath    string
+	Pattern     string
+	Limit       int
+	SortByMtime bool
 }
 
 func Glob(st *store.Store, basePath, pattern string, limit int) ([]string, error) {
+	matches, _, err := GlobWithOptions(st, GlobOptions{
+		BasePath: basePath,
+		Pattern:  pattern,
+		Limit:    limit,
+	})
+	return matches, err
+}
+
+func GlobWithOptions(st *store.Store, opts GlobOptions) ([]string, bool, error) {
+	limit := opts.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	baseRel, err := store.CleanPath(basePath, true)
+	baseRel, err := store.CleanPath(opts.BasePath, true)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	startDir := st.Root()
 	if baseRel != "" {
 		startDir = filepath.Join(st.Root(), filepath.FromSlash(baseRel))
 	}
-	pattern = strings.TrimPrefix(strings.TrimSpace(pattern), "/")
+	pattern := strings.TrimPrefix(strings.TrimSpace(opts.Pattern), "/")
 	if pattern == "" {
 		pattern = "**/*"
 	}
 	re, err := compileGlob(pattern)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	var matches []string
+	type globItem struct {
+		path  string
+		mtime int64
+	}
+	var items []globItem
+	truncated := false
 	err = filepath.WalkDir(startDir, func(abs string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -87,23 +113,53 @@ func Glob(st *store.Store, basePath, pattern string, limit int) ([]string, error
 			if _, err := store.CleanPath(fullRel, false); err != nil {
 				return nil
 			}
-			matches = append(matches, "/"+fullRel)
-			if len(matches) >= limit {
+			var mt int64
+			if opts.SortByMtime {
+				if info, err := d.Info(); err == nil {
+					mt = info.ModTime().UnixNano()
+				}
+			}
+			if !opts.SortByMtime && len(items) >= limit {
+				truncated = true
 				return fs.SkipAll
 			}
+			items = append(items, globItem{path: "/" + fullRel, mtime: mt})
 		}
 		return nil
 	})
 	if err != nil && err != fs.SkipAll {
-		return nil, err
+		return nil, false, err
 	}
-	sort.Strings(matches)
-	return matches, nil
+	if opts.SortByMtime {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].mtime != items[j].mtime {
+				return items[i].mtime > items[j].mtime
+			}
+			return items[i].path < items[j].path
+		})
+		if len(items) > limit {
+			items = items[:limit]
+			truncated = true
+		}
+	} else {
+		sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+	}
+	matches := make([]string, len(items))
+	for i, it := range items {
+		matches[i] = it.path
+	}
+	return matches, truncated, nil
 }
 
 func Grep(ctx context.Context, st *store.Store, opts GrepOptions) ([]GrepMatch, bool, error) {
 	if opts.Limit <= 0 || opts.Limit > 500 {
 		opts.Limit = 100
+	}
+	if opts.Context < 0 {
+		opts.Context = 0
+	}
+	if opts.Context > 5 {
+		opts.Context = 5
 	}
 	baseRel, err := store.CleanPath(opts.BasePath, true)
 	if err != nil {
@@ -120,10 +176,78 @@ func Grep(ctx context.Context, st *store.Store, opts GrepOptions) ([]GrepMatch, 
 		return nil, false, err
 	}
 
+	var (
+		matches   []GrepMatch
+		truncated bool
+	)
 	if rgPath, err := exec.LookPath("rg"); err == nil {
-		return grepWithRG(ctx, rgPath, st.Root(), startDir, opts)
+		matches, truncated, err = grepWithRG(ctx, rgPath, st.Root(), startDir, opts)
+	} else {
+		matches, truncated, err = grepFallback(ctx, st.Root(), startDir, opts)
 	}
-	return grepFallback(ctx, st.Root(), startDir, opts)
+	if err != nil {
+		return nil, false, err
+	}
+	if opts.Context > 0 && !opts.FilesOnly && len(matches) > 0 {
+		attachContext(st.Root(), matches, opts.Context)
+	}
+	return matches, truncated, nil
+}
+
+func attachContext(root string, matches []GrepMatch, ctxLines int) {
+	cache := map[string][]string{}
+	for i := range matches {
+		m := &matches[i]
+		if m.Line <= 0 {
+			continue
+		}
+		lines, ok := cache[m.Path]
+		if !ok {
+			rel := strings.TrimPrefix(m.Path, "/")
+			data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+			if err == nil {
+				lines = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+			}
+			cache[m.Path] = lines
+		}
+		if len(lines) == 0 {
+			continue
+		}
+		idx := m.Line - 1
+		if idx < 0 || idx >= len(lines) {
+			continue
+		}
+		start := idx - ctxLines
+		if start < 0 {
+			start = 0
+		}
+		if start < idx {
+			before := make([]string, 0, idx-start)
+			for k := start; k < idx; k++ {
+				before = append(before, clipLine(lines[k]))
+			}
+			m.Before = before
+		}
+		end := idx + ctxLines
+		if end >= len(lines) {
+			end = len(lines) - 1
+		}
+		if end > idx {
+			after := make([]string, 0, end-idx)
+			for k := idx + 1; k <= end; k++ {
+				after = append(after, clipLine(lines[k]))
+			}
+			m.After = after
+		}
+	}
+}
+
+func clipLine(line string) string {
+	line = strings.TrimRight(line, "\r")
+	if len(line) > 400 {
+		return line[:400] + "..."
+	}
+	return line
 }
 
 func isBlockedName(name string) bool {
@@ -187,6 +311,7 @@ func grepWithRG(ctx context.Context, rgPath, root, startDir string, opts GrepOpt
 
 	var matches []GrepMatch
 	truncated := false
+	seenFiles := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	for sc.Scan() {
@@ -216,16 +341,26 @@ func grepWithRG(ctx context.Context, rgPath, root, startDir string, opts GrepOpt
 		if _, err := store.CleanPath(rel, false); err != nil {
 			continue
 		}
+		fullPath := "/" + rel
+		if opts.FilesOnly {
+			if seenFiles[fullPath] {
+				continue
+			}
+			seenFiles[fullPath] = true
+			if len(matches) >= opts.Limit {
+				truncated = true
+				break
+			}
+			matches = append(matches, GrepMatch{Path: fullPath})
+			continue
+		}
 		if len(matches) >= opts.Limit {
 			truncated = true
 			break
 		}
-		text := strings.TrimRight(msg.Data.Lines.Text, "\r\n")
-		if len(text) > 400 {
-			text = text[:400] + "..."
-		}
+		text := clipLine(strings.TrimRight(msg.Data.Lines.Text, "\r\n"))
 		matches = append(matches, GrepMatch{
-			Path: "/" + rel,
+			Path: fullPath,
 			Line: msg.Data.LineNumber,
 			Text: text,
 		})
@@ -313,13 +448,14 @@ func grepFallback(ctx context.Context, root, startDir string, opts GrepOptions) 
 					truncated = true
 					return fs.SkipAll
 				}
-				if len(line) > 400 {
-					line = line[:400] + "..."
+				if opts.FilesOnly {
+					matches = append(matches, GrepMatch{Path: "/" + rel})
+					return nil
 				}
 				matches = append(matches, GrepMatch{
 					Path: "/" + rel,
 					Line: lineNo,
-					Text: line,
+					Text: clipLine(line),
 				})
 			}
 		}

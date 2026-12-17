@@ -84,15 +84,27 @@ export const AI_TOOL_DEFINITIONS: AIToolDefinition[] = [
     function: {
       name: "edit_document",
       description:
-        "Replace exact existing text in the markdown document with new text. old_text must match the current markdown exactly. If it occurs more than once, include more surrounding context or set replace_all.",
+        "Replace exact existing text in the markdown document with new text. Accepts either a single old_text/new_text or an atomic edits[] array for multi-hunk updates. Retries typographic quote/dash and trailing-whitespace mismatches when unique.",
       parameters: {
         type: "object",
         properties: {
           old_text: { type: "string", description: "Exact existing markdown text to replace." },
           new_text: { type: "string", description: "Replacement markdown text." },
           replace_all: { type: "boolean", description: "Replace every occurrence (default false)." },
+          edits: {
+            type: "array",
+            description: "Atomic list of {old_text, new_text, replace_all?} edits applied in order.",
+            items: {
+              type: "object",
+              properties: {
+                old_text: { type: "string" },
+                new_text: { type: "string" },
+                replace_all: { type: "boolean" },
+              },
+              required: ["old_text", "new_text"],
+            },
+          },
         },
-        required: ["old_text", "new_text"],
       },
     },
   },
@@ -255,50 +267,149 @@ function runReplaceSelection(ctx: EditorToolContext, args: Record<string, any>):
   };
 }
 
+function foldTypographic(s: string): string {
+  return s
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[\u00A0\u2002\u2003\u2009\u202F]/g, " ");
+}
+
+function findOffsets(haystack: string, needle: string): number[] {
+  const out: number[] = [];
+  if (!needle) return out;
+  let pos = 0;
+  while (true) {
+    const i = haystack.indexOf(needle, pos);
+    if (i < 0) break;
+    out.push(i);
+    pos = i + needle.length;
+  }
+  return out;
+}
+
+function applySingleMarkdownReplace(
+  markdown: string,
+  oldText: string,
+  newText: string,
+  replaceAll: boolean,
+): { ok: true; next: string; count: number } | { ok: false; error: string } {
+  if (!oldText) return { ok: false, error: "old_text must be a non-empty string." };
+
+  const normDoc = markdown.replace(/\r\n/g, "\n");
+  const normOld = oldText.replace(/\r\n/g, "\n");
+  const normNew = newText.replace(/\r\n/g, "\n");
+
+  const exact = findOffsets(normDoc, normOld);
+  if (exact.length > 0) {
+    if (exact.length > 1 && !replaceAll) {
+      return { ok: false, error: `old_text matched ${exact.length} times. Include more surrounding context or set replace_all: true.` };
+    }
+    const next = replaceAll ? normDoc.split(normOld).join(normNew) : normDoc.replace(normOld, () => normNew);
+    return { ok: true, next, count: replaceAll ? exact.length : 1 };
+  }
+
+  // Fallback 1: typographic quotes/dashes/spaces (1:1 UTF-16 code unit mapping).
+  const foldedDoc = foldTypographic(normDoc);
+  const foldedOld = foldTypographic(normOld);
+  const typo = findOffsets(foldedDoc, foldedOld);
+  if (typo.length > 0) {
+    if (typo.length > 1 && !replaceAll) {
+      return { ok: false, error: `old_text matched ${typo.length} times. Include more surrounding context or set replace_all: true.` };
+    }
+    const spans = replaceAll ? typo : [typo[0]!];
+    let out = "";
+    let prev = 0;
+    for (const start of spans) {
+      out += normDoc.slice(prev, start) + normNew;
+      prev = start + foldedOld.length;
+    }
+    out += normDoc.slice(prev);
+    return { ok: true, next: out, count: spans.length };
+  }
+
+  // Fallback 2: trailing whitespace per line ignored.
+  const oldLines = normOld.split("\n").map((l) => l.replace(/[ \t]+$/, ""));
+  const docLines = normDoc.split("\n");
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let cursor = 0;
+  for (const line of docLines) {
+    starts.push(cursor);
+    ends.push(cursor + line.length);
+    cursor += line.length + 1;
+  }
+  const lineSpans: [number, number][] = [];
+  for (let i = 0; i <= docLines.length - oldLines.length; ) {
+    let match = true;
+    for (let j = 0; j < oldLines.length; j += 1) {
+      if ((docLines[i + j] || "").replace(/[ \t]+$/, "") !== oldLines[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      lineSpans.push([starts[i]!, ends[i + oldLines.length - 1]!]);
+      i += oldLines.length;
+    } else {
+      i += 1;
+    }
+  }
+  if (lineSpans.length > 0) {
+    if (lineSpans.length > 1 && !replaceAll) {
+      return { ok: false, error: `old_text matched ${lineSpans.length} times. Include more surrounding context or set replace_all: true.` };
+    }
+    const spans = replaceAll ? lineSpans : [lineSpans[0]!];
+    let out = "";
+    let prev = 0;
+    for (const [s, e] of spans) {
+      out += normDoc.slice(prev, s) + normNew;
+      prev = e;
+    }
+    out += normDoc.slice(prev);
+    return { ok: true, next: out, count: spans.length };
+  }
+
+  return {
+    ok: false,
+    error: "old_text was not found in the current markdown. Call read_document to inspect the exact text.",
+  };
+}
+
 function runEditDocument(ctx: EditorToolContext, args: Record<string, any>): EditorToolResult {
-  const oldText = typeof args.old_text === "string" ? args.old_text : "";
-  const newText = typeof args.new_text === "string" ? args.new_text : "";
-  const replaceAll = !!args.replace_all;
-  if (!oldText) {
-    return { ok: false, docChanged: false, output: { error: "old_text must be a non-empty string." } };
+  const batch: { old_text: string; new_text: string; replace_all?: boolean }[] =
+    Array.isArray(args.edits) && args.edits.length > 0
+      ? args.edits
+      : [{ old_text: args.old_text, new_text: args.new_text, replace_all: args.replace_all }];
+
+  const original = currentMarkdown(ctx);
+  let cur = original;
+  let totalReplacements = 0;
+  for (let i = 0; i < batch.length; i += 1) {
+    const item = batch[i]!;
+    const res = applySingleMarkdownReplace(
+      cur,
+      typeof item.old_text === "string" ? item.old_text : "",
+      typeof item.new_text === "string" ? item.new_text : "",
+      !!item.replace_all,
+    );
+    if (!res.ok) {
+      return { ok: false, docChanged: false, output: { error: `edit ${i + 1}: ${res.error}` } };
+    }
+    cur = res.next;
+    totalReplacements += res.count;
   }
-  const markdown = currentMarkdown(ctx);
-  let count = 0;
-  let idx = markdown.indexOf(oldText);
-  while (idx !== -1) {
-    count += 1;
-    idx = markdown.indexOf(oldText, idx + oldText.length);
+  if (cur === original) {
+    return { ok: true, docChanged: false, output: { ok: true, applied: batch.length, replacements: 0 } };
   }
-  if (count === 0) {
-    return {
-      ok: false,
-      docChanged: false,
-      output: {
-        error: "old_text was not found in the current markdown. Call read_document to inspect the exact text.",
-      },
-    };
-  }
-  if (count > 1 && !replaceAll) {
-    return {
-      ok: false,
-      docChanged: false,
-      output: {
-        error: `old_text matched ${count} times. Include more surrounding context or set replace_all: true.`,
-      },
-    };
-  }
-  const nextMarkdown = replaceAll
-    ? markdown.split(oldText).join(newText)
-    : markdown.replace(oldText, () => newText);
-  if (nextMarkdown === markdown) {
-    return { ok: true, docChanged: false, output: { ok: true, replacements: 0 } };
-  }
-  const parsed = ctx.manager.parse(nextMarkdown);
+  const parsed = ctx.manager.parse(cur);
   const ran = ctx.editor.chain().focus().setContent(parsed).run();
   return {
     ok: ran,
     docChanged: ran,
-    output: ran ? { ok: true, replacements: replaceAll ? count : 1 } : { error: "Editor rejected the edit." },
+    output: ran
+      ? { ok: true, applied: batch.length, replacements: totalReplacements }
+      : { error: "Editor rejected the edit." },
     newSelection: null,
   };
 }

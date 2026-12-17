@@ -6,9 +6,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/search"
 	"github.com/1984vc/1984-stache/internal/store"
+	"github.com/1984vc/1984-stache/internal/textedit"
 )
 
 const maxUploadBytes = 50 << 20 // 50 MiB
@@ -215,6 +218,9 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publishWatch(b.Slug, rel, "write", st.SHA256, actorFromIdentity(id))
+	if s.collab != nil {
+		s.collab.NotifyPath(b.Path, rel)
+	}
 	w.Header().Set("ETag", `"`+st.SHA256+`"`)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bucket": b.Slug,
@@ -224,6 +230,260 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 			"sha256":      st.SHA256,
 			"contentType": st.ContentType,
 		},
+	})
+}
+
+func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
+	b, _, rel, isAdmin, ok := s.requirePathRead(w, r, bucketFromQuery(r), r.URL.Query().Get("path"), false)
+	if !ok {
+		return
+	}
+	var (
+		data []byte
+		err  error
+	)
+	if isAdmin {
+		data, err = b.Store.ReadFileAdmin(rel)
+	} else {
+		data, err = b.Store.ReadFile(rel)
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	endLine, _ := strconv.Atoi(q.Get("end_line"))
+	maxBytes, _ := strconv.Atoi(q.Get("max_bytes"))
+	lineNumbers := q.Get("line_numbers") == "1" || strings.EqualFold(q.Get("line_numbers"), "true")
+	outline := q.Get("outline") == "1" || strings.EqualFold(q.Get("outline"), "true")
+
+	res := textedit.ReadWindow(data, textedit.ReadOptions{
+		Offset:      offset,
+		Limit:       limit,
+		EndLine:     endLine,
+		MaxBytes:    maxBytes,
+		LineNumbers: lineNumbers,
+		Outline:     outline,
+	})
+	resp := map[string]any{
+		"bucket":      b.Slug,
+		"path":        "/" + rel,
+		"sha256":      res.SHA256,
+		"size":        res.Size,
+		"contentType": store.ContentTypeFor(rel),
+	}
+	if res.Binary {
+		resp["binary"] = true
+		resp["message"] = "Binary file; use GET /api/fs/file?bucket=" + b.Slug + "&path=/" + rel + " to download raw bytes."
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp["totalLines"] = res.TotalLines
+	resp["offset"] = res.Offset
+	resp["endLine"] = res.EndLine
+	resp["truncated"] = res.Truncated
+	if res.NextOffset > 0 {
+		resp["nextOffset"] = res.NextOffset
+	}
+	resp["content"] = res.Content
+	if len(res.Headings) > 0 {
+		resp["headings"] = res.Headings
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Bucket         string          `json:"bucket"`
+		Path           string          `json:"path"`
+		OldText        string          `json:"old_text"`
+		NewText        string          `json:"new_text"`
+		ReplaceAll     bool            `json:"replace_all"`
+		StartLine      int             `json:"start_line"`
+		EndLine        int             `json:"end_line"`
+		Insert         string          `json:"insert"`
+		Heading        string          `json:"heading"`
+		Edits          []textedit.Edit `json:"edits"`
+		ExpectedSHA256 *string         `json:"expected_sha256"`
+		DryRun         bool            `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
+		return
+	}
+	b, id, rel, _, ok := s.requirePathWrite(w, r, body.Bucket, body.Path, false)
+	if !ok {
+		return
+	}
+
+	edits := body.Edits
+	if len(edits) == 0 && (body.OldText != "" || body.StartLine != 0 || body.EndLine != 0 || strings.TrimSpace(body.Insert) != "") {
+		edits = []textedit.Edit{{
+			OldText:    body.OldText,
+			NewText:    body.NewText,
+			ReplaceAll: body.ReplaceAll,
+			StartLine:  body.StartLine,
+			EndLine:    body.EndLine,
+			Insert:     body.Insert,
+			Heading:    body.Heading,
+		}}
+	}
+	if len(edits) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "bad_request",
+			"message": "provide old_text/new_text, start_line/end_line, insert, or edits[]",
+		})
+		return
+	}
+
+	tx := b.Store.BeginTx()
+	if body.ExpectedSHA256 != nil {
+		if err := tx.ExpectSHA256(rel, *body.ExpectedSHA256); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	raw, err := tx.ReadFile(rel)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if len(raw) > textedit.MaxTextEditBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error":    "too_large",
+			"message":  "File exceeds text edit limit; use PUT /api/fs/file for large files.",
+			"maxBytes": textedit.MaxTextEditBytes,
+		})
+		return
+	}
+	if textedit.IsBinary(raw) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "binary_file",
+			"message": "Cannot run text edits on a binary file; use PUT /api/fs/file.",
+		})
+		return
+	}
+	if body.ExpectedSHA256 != nil {
+		if st, err := b.Store.Stat(rel); err == nil && st.SHA256 != *body.ExpectedSHA256 {
+			writeStoreError(w, &store.ConflictError{Path: rel, Expected: *body.ExpectedSHA256, Actual: st.SHA256})
+			return
+		}
+	}
+
+	before := string(raw)
+	applied, err := textedit.ApplyEdits(before, edits, body.ExpectedSHA256 != nil)
+	if err != nil {
+		if ee, ok := textedit.IsEditError(err); ok {
+			status := http.StatusBadRequest
+			if ee.Code == "not_found" {
+				status = http.StatusUnprocessableEntity
+			} else if ee.Code == "ambiguous" {
+				status = http.StatusConflict
+			}
+			payload := map[string]any{
+				"error":   ee.Code,
+				"message": ee.Message,
+			}
+			if ee.Hint != "" {
+				payload["hint"] = ee.Hint
+			}
+			if len(ee.Lines) > 0 {
+				payload["lines"] = ee.Lines
+			}
+			writeJSON(w, status, payload)
+			return
+		}
+		writeStoreError(w, err)
+		return
+	}
+
+	diff := textedit.UnifiedDiff("/"+rel, before, applied.Content, 3)
+	if body.DryRun {
+		st, err := b.Store.Stat(rel)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"bucket":       b.Slug,
+			"path":         "/" + rel,
+			"sha256":       st.SHA256,
+			"size":         len(applied.Content),
+			"totalLines":   applied.TotalLines,
+			"applied":      applied.Applied,
+			"replacements": applied.Replacements,
+			"matchMode":    applied.MatchMode,
+			"diff":         diff,
+			"dryRun":       true,
+		})
+		return
+	}
+
+	if err := tx.WriteFile(rel, []byte(applied.Content)); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	stats, err := tx.Commit()
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	st := stats[0]
+	s.publishWatch(b.Slug, rel, "edit", st.SHA256, actorFromIdentity(id))
+	if s.collab != nil {
+		s.collab.NotifyPath(b.Path, rel)
+	}
+	w.Header().Set("ETag", `"`+st.SHA256+`"`)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":       b.Slug,
+		"path":         "/" + rel,
+		"sha256":       st.SHA256,
+		"size":         st.Size,
+		"totalLines":   applied.TotalLines,
+		"applied":      applied.Applied,
+		"replacements": applied.Replacements,
+		"matchMode":    applied.MatchMode,
+		"diff":         diff,
+		"file":         st,
+	})
+}
+
+func (s *Server) handleFSGlob(w http.ResponseWriter, r *http.Request) {
+	basePath := r.URL.Query().Get("path")
+	if basePath == "" {
+		basePath = "/"
+	}
+	b, _, rel, _, ok := s.requirePathRead(w, r, bucketFromQuery(r), basePath, true)
+	if !ok {
+		return
+	}
+	pattern := strings.TrimSpace(r.URL.Query().Get("pattern"))
+	if pattern == "" {
+		pattern = "**/*"
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	sortByMtime := strings.EqualFold(r.URL.Query().Get("sort"), "mtime")
+	matches, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
+		BasePath:    rel,
+		Pattern:     pattern,
+		Limit:       limit,
+		SortByMtime: sortByMtime,
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if matches == nil {
+		matches = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":    b.Slug,
+		"path":      apiPath(rel),
+		"pattern":   pattern,
+		"matches":   matches,
+		"truncated": truncated,
 	})
 }
 

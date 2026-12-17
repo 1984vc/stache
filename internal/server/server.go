@@ -73,6 +73,9 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /api/fs/file", s.handleFSFileGet)
 	s.shellMux.HandleFunc("HEAD /api/fs/file", s.handleFSFileGet)
 	s.shellMux.HandleFunc("PUT /api/fs/file", s.handleFSFilePut)
+	s.shellMux.HandleFunc("GET /api/fs/read", s.handleFSRead)
+	s.shellMux.HandleFunc("POST /api/fs/edit", s.handleFSEdit)
+	s.shellMux.HandleFunc("GET /api/fs/glob", s.handleFSGlob)
 	s.shellMux.HandleFunc("POST /api/fs/dir", s.handleFSMkdir)
 	s.shellMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.shellMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)
@@ -158,6 +161,9 @@ func (s *Server) registerRoutes() {
 			TokenPath:   id.TokenPath,
 		}
 	}, s.watchHub)
+	if s.collab != nil {
+		mcpHandler.SetExternalWriteHook(s.collab.NotifyPath)
+	}
 	s.shellMux.Handle("/mcp", mcpHandler)
 
 	// Shares API (shell host only)
@@ -186,6 +192,9 @@ func (s *Server) registerRoutes() {
 	s.contentMux.HandleFunc("GET /api/fs/file", s.handleFSFileGet)
 	s.contentMux.HandleFunc("HEAD /api/fs/file", s.handleFSFileGet)
 	s.contentMux.HandleFunc("PUT /api/fs/file", s.handleFSFilePut)
+	s.contentMux.HandleFunc("GET /api/fs/read", s.handleFSRead)
+	s.contentMux.HandleFunc("POST /api/fs/edit", s.handleFSEdit)
+	s.contentMux.HandleFunc("GET /api/fs/glob", s.handleFSGlob)
 	s.contentMux.HandleFunc("POST /api/fs/dir", s.handleFSMkdir)
 	s.contentMux.HandleFunc("POST /api/fs/move", s.handleFSMove)
 	s.contentMux.HandleFunc("POST /api/fs/copy", s.handleFSCopy)

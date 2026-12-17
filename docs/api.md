@@ -83,6 +83,9 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/fs/stat` | path read | File/directory metadata incl. sha256 |
 | `GET`, `HEAD` | `/api/fs/file` | path read | Stream exact raw file bytes for download (Range, ETag, conditional requests) |
 | `PUT` | `/api/fs/file` | path write + CSRF | Write file (max 50 MiB, CAS headers) |
+| `GET` | `/api/fs/read` | path read | Windowed text read (`offset`, `limit`, `end_line`, `line_numbers=1`, `outline=1`, binary guard) |
+| `POST` | `/api/fs/edit` | path write + CSRF | Atomic multi-hunk text/line-range/heading edit returning unified diff + new sha256 |
+| `GET` | `/api/fs/glob` | path read | Glob file paths (`pattern`, `path`, `sort=name\|mtime`, `limit`) |
 | `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
 | `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |

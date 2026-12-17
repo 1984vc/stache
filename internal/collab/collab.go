@@ -74,6 +74,26 @@ func (m *Manager) Close() {
 	}
 }
 
+// NotifyPath alerts any active collaborative editor room for (storeRoot, fullRel)
+// that the file on disk was modified externally (via HTTP API, MCP, or sync).
+func (m *Manager) NotifyPath(storeRoot, fullRel string) {
+	if m == nil || storeRoot == "" || fullRel == "" {
+		return
+	}
+	fullRel = strings.TrimPrefix(fullRel, "/")
+	m.mu.Lock()
+	var targets []*room
+	for _, rm := range m.rooms {
+		if rm.st != nil && rm.st.Root() == storeRoot && rm.fullRel == fullRel {
+			targets = append(targets, rm)
+		}
+	}
+	m.mu.Unlock()
+	for _, rm := range targets {
+		rm.checkExternalChange()
+	}
+}
+
 func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, st *store.Store, sh *store.Share, relSub string, email, name string) {
 	cleanSub, err := store.CleanPath(relSub, false)
 	if err != nil {

@@ -99,6 +99,9 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET  /api/fs/list?bucket=team&path=/
 - GET  /api/fs/stat?bucket=team&path=/file
 - GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (GET/HEAD stream exact raw bytes; supports Range, ETag, If-Match, If-None-Match: *)
+- GET  /api/fs/read?bucket=team&path=/file&offset=1&limit=2000&line_numbers=1&outline=1  windowed text read with sha256, binary guard, and optional Markdown heading outline
+- POST /api/fs/edit  {"bucket":"team","path":"/file","expected_sha256":"...","edits":[{"old_text":"...","new_text":"..."},{"start_line":1,"end_line":2,"new_text":"..."},{"insert":"after_heading","heading":"Tasks","new_text":"..."}],"dry_run":false} (atomic multi-hunk edit + unified diff; single-edit shorthand also accepted)
+- GET  /api/fs/glob?bucket=team&path=/&pattern=**/*.md&sort=mtime  glob file paths
 - GET  /api/fs/tree?bucket=team&path=/dir  recursive file manifest: files (path,size,sha256,contentType) + revision
 - POST /api/fs/sync  {"bucket":"team","path":"/dir","expected_revision":"...","message":"optional commit message","changes":[{"op":"put|delete","path":"/dir/file","content":"...","encoding":"utf8|base64","sha256":"..."}]} (atomic delta batch; returns 409 if expected_revision does not match current tree revision)
 - POST /api/fs/dir   {"bucket": "team", "path": "/dir"}

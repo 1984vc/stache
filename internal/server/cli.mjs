@@ -99,6 +99,21 @@ function needBucket(ctx = ACTIVE) {
   return ctx.bucket;
 }
 
+function splitTarget(raw, fallbackPath = "/") {
+  const s = String(raw ?? "").trim();
+  const idx = s.indexOf(":");
+  if (idx > 0 && /^[a-z0-9][a-z0-9_-]*$/i.test(s.slice(0, idx))) {
+    return { bucket: s.slice(0, idx), apiPath: normalizeApiPath(s.slice(idx + 1) || fallbackPath) };
+  }
+  return { bucket: needBucket(), apiPath: normalizeApiPath(s || fallbackPath) };
+}
+
+async function readStdinText() {
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 function authHeaders(ctx = ACTIVE, extra = {}) {
   requireToken(ctx);
   return { Authorization: "Bearer " + ctx.token, ...extra };
@@ -691,9 +706,14 @@ function usage() {
     "  push [-C dir] [-m message]     Push local delta (fails if upstream changed)",
     "  status [-C dir]                Show local changes and unresolved *.remote conflicts",
     "",
-    "Single operations (STACHE_BUCKET or profile default bucket required unless noted):",
-    "  buckets | ls [path] | cat <path> | put <path> | mkdir <path>",
-    "  mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
+    "Single-file & search operations (accept <bucket>:/path or use profile default bucket):",
+    "  buckets | ls [path] | cat <path> | put <path> [--if-match <sha>] [--create-only]",
+    "  read <path> [--offset N] [--limit N] [--end N] [--raw] [--outline] [--json]",
+    "  edit <path> (--old A --new B [--all] | --start N [--end M] --new B | --append|--prepend|--after-heading H --new B | --edits-stdin)",
+    "       [--if-match <sha>] [--dry-run] [--json]",
+    "  grep <pattern> [path] [-C N] [-i] [--regex] [--include '*.md'] [--files-only] [--limit N]",
+    "  glob <pattern> [path] [--mtime] [--limit N]",
+    "  mkdir <path> | mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
     "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
     "",
     "Env overrides: STACHE_PROFILE, STACHE_ORIGIN, STACHE_TOKEN, STACHE_BUCKET, STACHE_CONFIG",
@@ -720,37 +740,212 @@ async function main() {
     case "buckets":
       console.log((await request(ACTIVE, "GET", "/api/buckets")).text);
       break;
-    case "ls":
+    case "ls": {
+      const t = splitTarget(args[0] || "/", "/");
       console.log(
         (
           await request(
             ACTIVE,
             "GET",
-            "/api/fs/list?bucket=" + encodeURIComponent(needBucket()) + "&path=" + encodeURIComponent(args[0] || "/"),
+            "/api/fs/list?bucket=" + encodeURIComponent(t.bucket) + "&path=" + encodeURIComponent(t.apiPath),
           )
         ).text,
       );
       break;
+    }
     case "cat": {
-      const data = await fetchFile(ACTIVE, needBucket(), args[0] || "");
+      const t = splitTarget(args[0] || "");
+      const data = await fetchFile(ACTIVE, t.bucket, t.apiPath);
       process.stdout.write(data);
+      break;
+    }
+    case "read": {
+      let targetArg = "";
+      let offset = "";
+      let limit = "";
+      let endLine = "";
+      let raw = false;
+      let outline = false;
+      let asJSON = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--offset" && i + 1 < args.length) offset = args[++i];
+        else if (a === "--limit" && i + 1 < args.length) limit = args[++i];
+        else if ((a === "--end" || a === "--end-line") && i + 1 < args.length) endLine = args[++i];
+        else if (a === "--raw") raw = true;
+        else if (a === "--outline") outline = true;
+        else if (a === "--json") asJSON = true;
+        else if (!targetArg) targetArg = a;
+      }
+      if (!targetArg) throw new Error("Usage: stache read <path> [--offset N] [--limit N] [--end N] [--raw] [--outline] [--json]");
+      const t = splitTarget(targetArg);
+      const qs = new URLSearchParams({ bucket: t.bucket, path: t.apiPath });
+      if (!raw) qs.set("line_numbers", "1");
+      if (offset) qs.set("offset", offset);
+      if (limit) qs.set("limit", limit);
+      if (endLine) qs.set("end_line", endLine);
+      if (outline) qs.set("outline", "1");
+      const { text, data } = await request(ACTIVE, "GET", "/api/fs/read?" + qs.toString());
+      if (asJSON || !data) {
+        console.log(text);
+        break;
+      }
+      if (data.binary) {
+        console.error(data.message || "Binary file");
+        console.log(text);
+        break;
+      }
+      if (data.sha256) console.error(`# ${data.bucket}:${data.path} sha256=${data.sha256} lines=${data.offset}-${data.endLine}/${data.totalLines}${data.truncated ? " (truncated, next=" + data.nextOffset + ")" : ""}`);
+      if (Array.isArray(data.headings) && data.headings.length) {
+        console.error("# Headings: " + data.headings.map((h) => `${h.line}:${"#".repeat(h.level)} ${h.text}`).join(" | "));
+      }
+      if (data.content) console.log(data.content);
+      break;
+    }
+    case "edit": {
+      let targetArg = "";
+      let oldText;
+      let newText;
+      let replaceAll = false;
+      let startLine = 0;
+      let endLine = 0;
+      let insertMode = "";
+      let heading = "";
+      let ifMatch;
+      let dryRun = false;
+      let editsStdin = false;
+      let asJSON = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--old" && i + 1 < args.length) oldText = args[++i];
+        else if (a === "--new" && i + 1 < args.length) newText = args[++i];
+        else if (a === "--all" || a === "--replace-all") replaceAll = true;
+        else if ((a === "--start" || a === "--start-line") && i + 1 < args.length) startLine = Number(args[++i]);
+        else if ((a === "--end" || a === "--end-line") && i + 1 < args.length) endLine = Number(args[++i]);
+        else if (a === "--append") insertMode = "bottom";
+        else if (a === "--prepend") insertMode = "top";
+        else if (a === "--after-heading" && i + 1 < args.length) {
+          insertMode = "after_heading";
+          heading = args[++i];
+        } else if ((a === "--if-match" || a === "--expected-sha256") && i + 1 < args.length) ifMatch = args[++i];
+        else if (a === "--dry-run") dryRun = true;
+        else if (a === "--edits-stdin") editsStdin = true;
+        else if (a === "--json") asJSON = true;
+        else if (!targetArg) targetArg = a;
+      }
+      if (!targetArg) throw new Error("Usage: stache edit <path> --old A --new B [--all] [--if-match <sha>] [--dry-run]");
+      const t = splitTarget(targetArg);
+      const body = { bucket: t.bucket, path: t.apiPath, dry_run: dryRun };
+      if (ifMatch !== undefined) body.expected_sha256 = ifMatch;
+      if (editsStdin) {
+        const parsed = JSON.parse(await readStdinText());
+        body.edits = Array.isArray(parsed) ? parsed : parsed.edits;
+      } else if (insertMode) {
+        body.insert = insertMode;
+        if (heading) body.heading = heading;
+        body.new_text = newText !== undefined ? newText : await readStdinText();
+      } else if (startLine > 0) {
+        body.start_line = startLine;
+        if (endLine > 0) body.end_line = endLine;
+        body.new_text = newText !== undefined ? newText : await readStdinText();
+      } else {
+        if (oldText === undefined || newText === undefined) {
+          throw new Error("Provide --old and --new, --start/--end, --append/--prepend/--after-heading, or --edits-stdin");
+        }
+        body.old_text = oldText;
+        body.new_text = newText;
+        if (replaceAll) body.replace_all = true;
+      }
+      const { text, data } = await request(ACTIVE, "POST", "/api/fs/edit", body);
+      if (asJSON || !data) {
+        console.log(text);
+        break;
+      }
+      console.error(`# ${data.dryRun ? "dry-run " : ""}${data.bucket}:${data.path} sha256=${data.sha256} applied=${data.applied} mode=${data.matchMode}`);
+      if (data.diff) console.log(data.diff);
       break;
     }
     case "put": {
       requireToken(ACTIVE);
+      let targetArg = "";
+      let ifMatch = "";
+      let createOnly = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if ((a === "--if-match" || a === "--expected-sha256") && i + 1 < args.length) ifMatch = args[++i];
+        else if (a === "--create-only") createOnly = true;
+        else if (!targetArg) targetArg = a;
+      }
+      if (!targetArg) throw new Error("Usage: stache put <path> [--if-match <sha>] [--create-only]");
+      const t = splitTarget(targetArg);
       const chunks = [];
       for await (const c of process.stdin) chunks.push(c);
+      const extra = {};
+      if (ifMatch) extra["If-Match"] = ifMatch;
+      if (createOnly) extra["If-None-Match"] = "*";
       const res = await fetch(
         ACTIVE.origin +
           "/api/fs/file?bucket=" +
-          encodeURIComponent(needBucket()) +
+          encodeURIComponent(t.bucket) +
           "&path=" +
-          encodeURIComponent(args[0] || ""),
-        { method: "PUT", headers: authHeaders(ACTIVE), body: Buffer.concat(chunks) },
+          encodeURIComponent(t.apiPath),
+        { method: "PUT", headers: authHeaders(ACTIVE, extra), body: Buffer.concat(chunks) },
       );
       const text = await res.text();
       if (!res.ok) throw new Error("put failed: " + res.status + " " + text);
       console.log(text);
+      break;
+    }
+    case "grep": {
+      let pattern = "";
+      let pathArg = "/";
+      let include = "";
+      let limit = "";
+      let ctxLines = "";
+      let ignoreCase = false;
+      let regex = false;
+      let filesOnly = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if ((a === "-C" || a === "--context") && i + 1 < args.length) ctxLines = args[++i];
+        else if (a === "-i" || a === "--ignore-case") ignoreCase = true;
+        else if (a === "--regex") regex = true;
+        else if (a === "--include" && i + 1 < args.length) include = args[++i];
+        else if (a === "--limit" && i + 1 < args.length) limit = args[++i];
+        else if (a === "--files-only" || a === "-l") filesOnly = true;
+        else if (!pattern) pattern = a;
+        else pathArg = a;
+      }
+      if (!pattern) throw new Error("Usage: stache grep <pattern> [path] [-C N] [-i] [--regex] [--include '*.md'] [--files-only]");
+      const t = splitTarget(pathArg, "/");
+      const qs = new URLSearchParams({ bucket: t.bucket, path: t.apiPath, q: pattern });
+      if (!ignoreCase) qs.set("case", "1");
+      if (regex) qs.set("regex", "1");
+      if (include) qs.set("include", include);
+      if (limit) qs.set("limit", limit);
+      if (ctxLines) qs.set("context", ctxLines);
+      if (filesOnly) qs.set("files_only", "1");
+      console.log((await request(ACTIVE, "GET", "/api/search?" + qs.toString())).text);
+      break;
+    }
+    case "glob": {
+      let pattern = "";
+      let pathArg = "/";
+      let limit = "";
+      let sortMtime = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--mtime") sortMtime = true;
+        else if (a === "--limit" && i + 1 < args.length) limit = args[++i];
+        else if (!pattern) pattern = a;
+        else pathArg = a;
+      }
+      if (!pattern) throw new Error("Usage: stache glob <pattern> [path] [--mtime] [--limit N]");
+      const t = splitTarget(pathArg, "/");
+      const qs = new URLSearchParams({ bucket: t.bucket, path: t.apiPath, pattern });
+      if (limit) qs.set("limit", limit);
+      if (sortMtime) qs.set("sort", "mtime");
+      console.log((await request(ACTIVE, "GET", "/api/fs/glob?" + qs.toString())).text);
       break;
     }
     case "mkdir":
