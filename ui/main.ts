@@ -259,6 +259,7 @@ const ICON_FOLDER = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"
 const ICON_FILE = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/></svg>`;
 const ICON_CHEV = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`;
 const ICON_SIDEBAR = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>`;
+const ICON_MORE = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>`;
 
 // ── Lazy Editor Loader ───────────────────────────────────────────────────
 
@@ -325,6 +326,184 @@ function confirmModal(title: string, message: string, confirmLabel: string, dang
     );
     const m = mountModal(card, () => resolve(result));
     cancel.focus();
+  });
+}
+
+interface ActionMenuItem {
+  label: string;
+  danger?: boolean;
+  onClick?: () => void | Promise<void>;
+  href?: string;
+  target?: string;
+}
+
+let closeActiveMenu: (() => void) | null = null;
+let activeMenuAnchor: HTMLElement | null = null;
+
+function closeActionMenu() {
+  closeActiveMenu?.();
+}
+
+function openActionMenu(anchor: HTMLElement, items: ActionMenuItem[]) {
+  if (activeMenuAnchor === anchor) {
+    closeActionMenu();
+    return;
+  }
+  closeActionMenu();
+
+  const menu = el("div", { class: "action-menu", role: "menu" });
+  const close = () => {
+    if (!menu.isConnected) return;
+    menu.remove();
+    document.removeEventListener("mousedown", onDocDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", close);
+    document.removeEventListener("scroll", close, true);
+    anchor.setAttribute("aria-expanded", "false");
+    if (closeActiveMenu === close) closeActiveMenu = null;
+    if (activeMenuAnchor === anchor) activeMenuAnchor = null;
+  };
+
+  for (const item of items) {
+    if (item.label === "-") {
+      menu.append(el("div", { class: "menu-sep", role: "separator" }));
+      continue;
+    }
+    if (item.href) {
+      menu.append(
+        el(
+          "a",
+          {
+            class: `action-menu-item${item.danger ? " danger" : ""}`,
+            href: item.href,
+            target: item.target || "_blank",
+            rel: "noopener",
+            role: "menuitem",
+            onClick: () => {
+              window.setTimeout(close, 0);
+            },
+          },
+          item.label,
+        ),
+      );
+    } else {
+      menu.append(
+        el(
+          "button",
+          {
+            class: `action-menu-item${item.danger ? " danger" : ""}`,
+            type: "button",
+            role: "menuitem",
+            onClick: () => {
+              close();
+              void item.onClick?.();
+            },
+          },
+          item.label,
+        ),
+      );
+    }
+  }
+
+  menu.style.visibility = "hidden";
+  document.body.append(menu);
+  anchor.setAttribute("aria-expanded", "true");
+  activeMenuAnchor = anchor;
+  closeActiveMenu = close;
+
+  const rect = anchor.getBoundingClientRect();
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  let left = rect.right - mw;
+  if (left < 8) left = Math.min(rect.left, window.innerWidth - mw - 8);
+  if (left < 8) left = 8;
+  let top = rect.bottom + 6;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, rect.top - mh - 6);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+  menu.style.visibility = "";
+
+  const onDocDown = (e: Event) => {
+    const target = e.target as Node;
+    if (menu.contains(target) || anchor.contains(target)) return;
+    close();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+      anchor.focus();
+    }
+  };
+  document.addEventListener("mousedown", onDocDown, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("resize", close);
+  document.addEventListener("scroll", close, true);
+}
+
+function deleteConfirmModal(kind: "file" | "folder", targetPath: string, name: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let result = false;
+    const input = el("input", {
+      class: "input modal-input",
+      placeholder: name,
+      autocomplete: "off",
+      autocapitalize: "off",
+      spellcheck: "false",
+    }) as HTMLInputElement;
+    const deleteBtn = el(
+      "button",
+      { class: "btn danger-fill", type: "submit", disabled: true },
+      kind === "folder" ? "Delete folder" : "Delete file",
+    ) as HTMLButtonElement;
+    const title = kind === "folder" ? "Delete folder?" : "Delete file?";
+    const form = el(
+      "form",
+      {
+        class: "modal-card modal-sm",
+        onSubmit: (e: Event) => {
+          e.preventDefault();
+          if (input.value !== name) return;
+          result = true;
+          m.close();
+        },
+      },
+      el("div", { class: "modal-head" }, el("h3", {}, title)),
+      el(
+        "div",
+        { class: "modal-body" },
+        el(
+          "p",
+          { class: "modal-text" },
+          "This permanently deletes ",
+          el("span", { class: "mono" }, targetPath),
+          kind === "folder" ? " and everything inside it. This cannot be undone." : ". This cannot be undone.",
+        ),
+        el(
+          "label",
+          { class: "field" },
+          el(
+            "span",
+            { class: "field-label" },
+            "Type ",
+            el("strong", { class: "mono delete-confirm-name" }, name),
+            " to confirm",
+          ),
+          input,
+        ),
+      ),
+      el(
+        "div",
+        { class: "modal-foot" },
+        el("button", { class: "btn", type: "button", onClick: () => m.close() }, "Cancel"),
+        deleteBtn,
+      ),
+    );
+    const m = mountModal(form, () => resolve(result));
+    input.addEventListener("input", () => {
+      deleteBtn.disabled = input.value !== name;
+    });
+    input.focus();
   });
 }
 
@@ -985,6 +1164,33 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     activeCodeSave = null;
   };
 
+  async function deleteEntry(bucket: Bucket, targetPath: string, isDir: boolean) {
+    const norm = normalizeFsPath(targetPath);
+    const name = norm.split("/").filter(Boolean).pop() || norm;
+    const ok = await deleteConfirmModal(isDir ? "folder" : "file", norm, name);
+    if (!ok) return;
+    try {
+      if (activePath === norm) await cleanupEditor();
+      await api(
+        `/api/fs?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(norm)}${isDir ? "&recursive=1" : ""}`,
+        { method: "DELETE" },
+      );
+      if (activePath === norm) {
+        const parent = parentFsPath(norm);
+        await fetchDirEntries(bucket.slug, parent, true).catch(() => {});
+        toast("Deleted");
+        await navigate(bucket.slug, parent);
+      } else {
+        await fetchDirEntries(bucket.slug, activePath, true).catch(() => {});
+        toast("Deleted");
+        renderTree();
+        await renderCanvas();
+      }
+    } catch (err: any) {
+      showError(err.message);
+    }
+  }
+
   const cacheKey = (bucketSlug: string, dirPath: string) => `${bucketSlug}:${normalizeFsPath(dirPath)}`;
 
   async function fetchDirEntries(bucketSlug: string, dirPath: string, force = false): Promise<Entry[]> {
@@ -1365,7 +1571,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         el(
           "button",
           {
-            class: `badge ${containingShare.access.public ? "pub" : "priv"}`,
+            class: `badge share-badge ${containingShare.access.public ? "pub" : "priv"}`,
             style: "cursor:pointer",
             title: "Configure sharing",
             onClick: () =>
@@ -1381,76 +1587,84 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
     // Right actions
     const right = el("div", { class: "bar-right" });
+    const desktopActions = el("div", { class: "bar-actions desktop-actions" });
+    const mobileActions = el("div", { class: "bar-actions mobile-actions" });
     const publicLink = shareUrlWithToken(bucket.slug, activePath === "/" ? "" : activePath, activeIsDir, containingShare);
 
     if (activeIsDir) {
-      right.append(
-        el(
-          "button",
-          {
-            class: "btn sm",
-            onClick: async () => {
-              const name = await promptModal("New document", "e.g. notes.md or app.html", "", "Create");
-              if (!name) return;
-              const dest = joinFsPath(activePath, name);
-              const initial = isMarkdownPath(dest) ? `# ${name.replace(/\.[^.]+$/, "")}\n\n` : "";
-              try {
-                await api(`/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(dest)}`, {
-                  method: "PUT",
-                  headers: { "Content-Type": isMarkdownPath(dest) ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" },
-                  body: initial,
-                });
-                await fetchDirEntries(bucket.slug, activePath, true);
-                renderTree();
-                await navigate(bucket.slug, dest, "edit");
-              } catch (err: any) {
-                showError(err.message);
-              }
-            },
-          },
-          "+ New file",
-        ),
-        el(
-          "button",
-          {
-            class: "btn sm",
-            onClick: async () => {
-              const name = await promptModal("New folder", "Folder name", "", "Create folder");
-              if (!name) return;
-              try {
-                await api("/api/fs/dir", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ bucket: bucket.slug, path: joinFsPath(activePath, name) }),
-                });
-                await fetchDirEntries(bucket.slug, activePath, true);
-                renderTree();
-                await renderCanvas();
-              } catch (err: any) {
-                showError(err.message);
-              }
-            },
-          },
-          "+ Folder",
-        ),
-        el("button", { class: "btn sm primary", onClick: () => hiddenUploadInput.click() }, "Upload"),
-        el(
-          "button",
-          {
-            class: "btn sm",
-            onClick: () =>
-              shareModal(bucket, normalizeFsPath(browseDir), exactActiveShare, user, async () => {
-                sharesCache = await listBucketShares(bucket.slug);
-                await fetchDirEntries(bucket.slug, parentFsPath(browseDir), true).catch(() => {});
-                renderTree();
-                renderHeader();
-                await renderCanvas();
-              }),
-          },
-          exactActiveShare ? "Share settings" : "Share",
-        ),
+      const doNewFile = async () => {
+        const name = await promptModal("New document", "e.g. notes.md or app.html", "", "Create");
+        if (!name) return;
+        const dest = joinFsPath(activePath, name);
+        const initial = isMarkdownPath(dest) ? `# ${name.replace(/\.[^.]+$/, "")}\n\n` : "";
+        try {
+          await api(`/api/fs/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(dest)}`, {
+            method: "PUT",
+            headers: { "Content-Type": isMarkdownPath(dest) ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" },
+            body: initial,
+          });
+          await fetchDirEntries(bucket.slug, activePath, true);
+          renderTree();
+          await navigate(bucket.slug, dest, "edit");
+        } catch (err: any) {
+          showError(err.message);
+        }
+      };
+      const doNewFolder = async () => {
+        const name = await promptModal("New folder", "Folder name", "", "Create folder");
+        if (!name) return;
+        try {
+          await api("/api/fs/dir", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bucket: bucket.slug, path: joinFsPath(activePath, name) }),
+          });
+          await fetchDirEntries(bucket.slug, activePath, true);
+          renderTree();
+          await renderCanvas();
+        } catch (err: any) {
+          showError(err.message);
+        }
+      };
+      const doUpload = () => hiddenUploadInput.click();
+      const doShare = () =>
+        shareModal(bucket, normalizeFsPath(browseDir), exactActiveShare, user, async () => {
+          sharesCache = await listBucketShares(bucket.slug);
+          await fetchDirEntries(bucket.slug, parentFsPath(browseDir), true).catch(() => {});
+          renderTree();
+          renderHeader();
+          await renderCanvas();
+        });
+      const shareLabel = exactActiveShare ? "Share settings" : "Share";
+
+      desktopActions.append(
+        el("button", { class: "btn sm", onClick: doNewFile }, "+ New file"),
+        el("button", { class: "btn sm", onClick: doNewFolder }, "+ Folder"),
+        el("button", { class: "btn sm primary", onClick: doUpload }, "Upload"),
+        el("button", { class: "btn sm", onClick: doShare }, shareLabel),
         el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
       );
+
+      const moreBtn = el("button", {
+        class: "btn ghost icon-only",
+        title: "More actions",
+        "aria-label": "More actions",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        html: ICON_MORE,
+      });
+      moreBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openActionMenu(moreBtn, [
+          { label: "New file", onClick: doNewFile },
+          { label: "New folder", onClick: doNewFolder },
+          { label: "Upload", onClick: doUpload },
+          { label: "-" },
+          { label: "Copy link", onClick: () => copyText(publicLink) },
+        ]);
+      });
+      mobileActions.append(el("button", { class: "btn sm", onClick: doShare }, shareLabel), moreBtn);
     } else {
       const isMd = isMarkdownPath(activePath);
       const isText = isEditableTextPath(activePath);
@@ -1461,23 +1675,23 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         right.append(statusPill);
       }
 
-      if (isMd || isText || isSqlite) {
-        const seg = el("div", { class: "seg" });
-        const modes: { id: "preview" | "edit" | "raw" | "history"; label: string }[] = isSqlite
+      const modes: { id: "preview" | "edit" | "raw" | "history"; label: string }[] = isSqlite
+        ? [
+            { id: "preview", label: "Preview" },
+            { id: "history", label: "History" },
+          ]
+        : isMd
           ? [
               { id: "preview", label: "Preview" },
-              { id: "history", label: "History" },
+              { id: "edit", label: "Edit" },
+              { id: "raw", label: "Raw" },
             ]
-          : isMd
-            ? [
-                { id: "preview", label: "Preview" },
-                { id: "edit", label: "Edit" },
-                { id: "raw", label: "Raw" },
-              ]
-            : [
-                { id: "preview", label: "Preview" },
-                { id: "edit", label: "Edit" },
-              ];
+          : [
+              { id: "preview", label: "Preview" },
+              { id: "edit", label: "Edit" },
+            ];
+      const makeModeSeg = () => {
+        const seg = el("div", { class: "seg" });
         for (const m of modes) {
           seg.append(
             el(
@@ -1496,77 +1710,88 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
             ),
           );
         }
-        right.append(seg);
-      }
+        return seg;
+      };
 
-      if (isMd && ttsEnabled) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn sm",
-              title: "Listen to this document",
-              onClick: async () => {
-                // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
-                const audio = createUnlockedAudio();
-                const audioContext = createUnlockedAudioContext();
-                await openListen(bucket.slug, activePath, audio, audioContext);
-              },
-            },
-            "Listen",
-          ),
-        );
-      }
+      const doListen = async () => {
+        // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
+        const audio = createUnlockedAudio();
+        const audioContext = createUnlockedAudioContext();
+        await openListen(bucket.slug, activePath, audio, audioContext);
+      };
 
       const exactFileShare = exactActiveShare?.file ? exactActiveShare : null;
       const inheritedShare = containingShare && containingShare.path !== activePath ? containingShare : null;
       const fileShareExisting = exactFileShare || inheritedShare;
-      right.append(
-        el(
-          "button",
-          {
-            class: "btn sm",
-            onClick: () =>
-              shareModal(
-                bucket,
-                fileShareExisting ? shareFolderFor(fileShareExisting) : browseDir,
-                fileShareExisting,
-                user,
-                async () => {
-                  sharesCache = await listBucketShares(bucket.slug);
-                  renderHeader();
-                },
-                fileShareExisting ? {} : { initialFile: activePath.split("/").pop() || "" },
-              ),
+      const shareLabel = fileShareExisting ? "Share settings" : "Share";
+      const doShare = () =>
+        shareModal(
+          bucket,
+          fileShareExisting ? shareFolderFor(fileShareExisting) : browseDir,
+          fileShareExisting,
+          user,
+          async () => {
+            sharesCache = await listBucketShares(bucket.slug);
+            renderHeader();
           },
-          fileShareExisting ? "Share settings" : "Share",
-        ),
-        el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
+          fileShareExisting ? {} : { initialFile: activePath.split("/").pop() || "" },
+        );
+      const doCopy = () => copyText(publicLink);
+      const doDelete = () => deleteEntry(bucket, activePath, false);
+
+      if (isMd || isText || isSqlite) desktopActions.append(makeModeSeg());
+      if (isMd && ttsEnabled) {
+        desktopActions.append(
+          el("button", { class: "btn sm", title: "Listen to this document", onClick: doListen }, "Listen"),
+        );
+      }
+      desktopActions.append(
+        el("button", { class: "btn sm", onClick: doShare }, shareLabel),
+        el("button", { class: "btn sm", onClick: doCopy }, "Copy link"),
         el("a", { class: "btn sm", href: publicLink, target: "_blank", rel: "noopener" }, "Open ↗"),
-        el(
-          "button",
-          {
-            class: "btn sm danger",
-            onClick: async () => {
-              const ok = await confirmModal("Delete file?", `Delete ${activePath}? This cannot be undone.`, "Delete", true);
-              if (!ok) return;
-              try {
-                await cleanupEditor();
-                await api(`/api/fs?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(activePath)}`, { method: "DELETE" });
-                const parent = parentFsPath(activePath);
-                await fetchDirEntries(bucket.slug, parent, true);
-                toast("Deleted");
-                await navigate(bucket.slug, parent);
-              } catch (err: any) {
-                showError(err.message);
-              }
-            },
-          },
-          "Delete",
-        ),
       );
+      const desktopMore = el("button", {
+        class: "btn ghost icon-only",
+        title: "More actions",
+        "aria-label": "More actions",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        html: ICON_MORE,
+      });
+      desktopMore.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openActionMenu(desktopMore, [{ label: "Delete", danger: true, onClick: doDelete }]);
+      });
+      desktopActions.append(desktopMore);
+
+      const mobileMenuItems: ActionMenuItem[] = [];
+      if (isMd && ttsEnabled) mobileMenuItems.push({ label: "Listen", onClick: doListen });
+      mobileMenuItems.push(
+        { label: "Copy link", onClick: doCopy },
+        { label: "Open ↗", href: publicLink },
+        { label: "-" },
+        { label: "Delete", danger: true, onClick: doDelete },
+      );
+      if (isMd || isText || isSqlite) mobileActions.append(makeModeSeg());
+      mobileActions.append(el("button", { class: "btn sm", onClick: doShare }, shareLabel));
+      const mobileMore = el("button", {
+        class: "btn ghost icon-only",
+        title: "More actions",
+        "aria-label": "More actions",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        html: ICON_MORE,
+      });
+      mobileMore.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openActionMenu(mobileMore, mobileMenuItems);
+      });
+      mobileActions.append(mobileMore);
     }
 
+    right.append(desktopActions, mobileActions);
     barEl.append(left, right);
   }
 
@@ -1766,7 +1991,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
               },
               el("span", { class: "f-name mono" }, ".."),
             ),
-            el("span"),
+            el("span", { class: "f-ext" }),
             el("span"),
             el("span"),
           ),
@@ -1780,49 +2005,29 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         const linkHref = workspaceUrl(bucket.slug, norm);
         const shareLink = `${location.origin}${viewerUrl(bucket.slug, norm, isDir)}`;
 
-        const rowActions = el("div", { class: "f-actions" });
+        const rowMenuItems: ActionMenuItem[] = [];
         if (!isDir && isMarkdownPath(entry.name)) {
-          rowActions.append(
-            el(
-              "button",
-              {
-                class: "btn ghost sm",
-                onClick: () => void navigate(bucket.slug, norm, "edit"),
-              },
-              "Edit",
-            ),
-          );
+          rowMenuItems.push({ label: "Edit", onClick: () => void navigate(bucket.slug, norm, "edit") });
         }
-        rowActions.append(
-          el("button", { class: "btn ghost sm", onClick: () => copyText(shareLink) }, "Copy link"),
-          el(
-            "button",
-            {
-              class: "btn ghost sm danger",
-              onClick: async () => {
-                const ok = await confirmModal(
-                  isDir ? "Delete folder?" : "Delete file?",
-                  `Delete ${norm}? This cannot be undone.`,
-                  "Delete",
-                  true,
-                );
-                if (!ok) return;
-                try {
-                  await api(`/api/fs?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(norm)}&recursive=1`, {
-                    method: "DELETE",
-                  });
-                  await fetchDirEntries(bucket.slug, activePath, true);
-                  toast("Deleted");
-                  renderTree();
-                  await renderCanvas();
-                } catch (err: any) {
-                  showError(err.message);
-                }
-              },
-            },
-            "Delete",
-          ),
+        rowMenuItems.push(
+          { label: "Copy link", onClick: () => copyText(shareLink) },
+          { label: "-" },
+          { label: "Delete", danger: true, onClick: () => deleteEntry(bucket, norm, isDir) },
         );
+        const rowMenuBtn = el("button", {
+          class: "btn ghost icon-only",
+          title: "More actions",
+          "aria-label": `Actions for ${entry.name}`,
+          "aria-haspopup": "menu",
+          "aria-expanded": "false",
+          html: ICON_MORE,
+        });
+        rowMenuBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openActionMenu(rowMenuBtn, rowMenuItems);
+        });
+        const rowActions = el("div", { class: "f-actions" }, rowMenuBtn);
 
         list.append(
           el(
@@ -1843,7 +2048,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
               el("span", { class: "f-name" }, isDir ? `${entry.name}/` : entry.name),
               entry.share ? el("span", { class: "badge pub" }, "shared") : null,
             ),
-            ext ? el("span", { class: "f-ext" }, ext.slice(0, 5)) : el("span"),
+            el("span", { class: "f-ext" }, ext ? ext.slice(0, 5) : ""),
             el("span", { class: "f-size" }, isDir ? "Folder" : formatSize(entry.size)),
             rowActions,
           ),
@@ -2278,15 +2483,18 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       crumbs,
     );
 
-    // Right: Files, Edit (for admin on .md), Workspace (for admin), Direct, User/Sign in
+    // Right: primary actions on desktop, share/edit + overflow menu on mobile
     const right = el("div", { class: "bar-right" });
+    const desktopActions = el("div", { class: "bar-actions desktop-actions" });
+    const mobileActions = el("div", { class: "bar-actions mobile-actions" });
+    const mobileMenuItems: ActionMenuItem[] = [];
     const folderPath = isDir ? currentPathname : currentPathname.replace(/[^/]+$/, "");
     const isFilesView = new URLSearchParams(currentSearch).get("view") === "files";
 
     if (editing) {
       statusPill = el("span", { class: "status-pill" }, "Synced");
-      right.append(
-        statusPill,
+      right.append(statusPill);
+      const doneBtn = () =>
         el(
           "button",
           {
@@ -2298,8 +2506,9 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
             },
           },
           "Done",
-        ),
-      );
+        );
+      desktopActions.append(doneBtn());
+      mobileActions.append(doneBtn());
     } else {
       const canWrite = Boolean(accessInfo?.canWrite || adminBucket);
       const bucketSlug = accessInfo?.bucket || adminBucket?.slug || bucketSeg;
@@ -2311,175 +2520,171 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         isAdmin: false,
       };
 
+      const doListen = async () => {
+        // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
+        const audio = createUnlockedAudio();
+        const audioContext = createUnlockedAudioContext();
+        await openListen(bucketSlug, rel, audio, audioContext);
+      };
+
+      const doEditMarkdown = async () => {
+        editing = true;
+        renderBar();
+        try {
+          const shares = accessInfo?.share ? [accessInfo.share] : adminBucket ? await listBucketShares(adminBucket.slug) : [];
+          activeEditor = await mountMarkdownEditor({
+            container: stage,
+            bucket: syntheticBucket,
+            filePath: rel,
+            user: user || { email: "guest@local", name: "Guest" },
+            shares,
+            onStatus: updateStatus,
+          });
+        } catch (err: any) {
+          editing = false;
+          toast(`Edit failed: ${err.message}`);
+          loadIframe(false);
+          renderBar();
+        }
+      };
+
+      const doEditText = async () => {
+        editing = true;
+        renderBar();
+        try {
+          const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`);
+          const ta = el("textarea", { class: "code-textarea", spellcheck: "false" }) as HTMLTextAreaElement;
+          ta.value = text;
+          let savedText = text;
+          const saveNow = async () => {
+            updateStatus("dirty", "Saving...");
+            await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`, {
+              method: "PUT",
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+              body: ta.value,
+            });
+            savedText = ta.value;
+            activeCodeDirty = false;
+            updateStatus("saved");
+          };
+          activeCodeSave = saveNow;
+          updateStatus("saved");
+          ta.addEventListener("input", () => {
+            activeCodeDirty = ta.value !== savedText;
+            updateStatus(activeCodeDirty ? "dirty" : "saved");
+          });
+          ta.addEventListener("keydown", (e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+              e.preventDefault();
+              void saveNow().catch((err: any) => updateStatus("error", err.message));
+            }
+          });
+          stage.replaceChildren(
+            el(
+              "div",
+              { class: "code-stage" },
+              el(
+                "div",
+                { class: "code-bar" },
+                el("span", { class: "mono" }, rel),
+                el("button", { class: "btn primary sm", onClick: () => void saveNow().catch((err: any) => updateStatus("error", err.message)) }, "Save (⌘S)"),
+              ),
+              ta,
+            ),
+          );
+          ta.focus();
+        } catch (err: any) {
+          editing = false;
+          toast(`Edit failed: ${err.message}`);
+          loadIframe(false);
+          renderBar();
+        }
+      };
+
+      const doNewFile = async () => {
+        const name = await promptModal("New file", "e.g. notes.md or app.html", "", "Create");
+        if (!name) return;
+        const dest = joinFsPath(rel, name);
+        try {
+          await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(dest)}`, {
+            method: "PUT",
+            headers: { "Content-Type": isMarkdownPath(dest) ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" },
+            body: isMarkdownPath(dest) ? `# ${name.replace(/\.[^.]+$/, "")}\n\n` : "",
+          });
+          await goTo(viewerUrl(bucketSlug, dest, false), "", true);
+        } catch (err: any) {
+          toast(err.message);
+        }
+      };
+
       if (ttsEnabled && !isDir && isMarkdownPath(rel)) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn sm",
-              title: "Listen to this document",
-              onClick: async () => {
-                // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
-                const audio = createUnlockedAudio();
-                const audioContext = createUnlockedAudioContext();
-                await openListen(bucketSlug, rel, audio, audioContext);
-              },
-            },
-            "Listen",
-          ),
+        desktopActions.append(
+          el("button", { class: "btn sm", title: "Listen to this document", onClick: doListen }, "Listen"),
         );
+        mobileMenuItems.push({ label: "Listen", onClick: doListen });
       }
 
       if (canWrite && !isDir && isMarkdownPath(rel)) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn primary sm",
-              onClick: async () => {
-                editing = true;
-                renderBar();
-                try {
-                  const shares = accessInfo?.share ? [accessInfo.share] : adminBucket ? await listBucketShares(adminBucket.slug) : [];
-                  activeEditor = await mountMarkdownEditor({
-                    container: stage,
-                    bucket: syntheticBucket,
-                    filePath: rel,
-                    user: user || { email: "guest@local", name: "Guest" },
-                    shares,
-                    onStatus: updateStatus,
-                  });
-                } catch (err: any) {
-                  editing = false;
-                  toast(`Edit failed: ${err.message}`);
-                  loadIframe(false);
-                  renderBar();
-                }
-              },
-            },
-            "Edit",
-          ),
-        );
+        desktopActions.append(el("button", { class: "btn primary sm", onClick: doEditMarkdown }, "Edit"));
+        mobileActions.append(el("button", { class: "btn primary sm", onClick: doEditMarkdown }, "Edit"));
       } else if (canWrite && !isDir && isEditableTextPath(rel)) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn primary sm",
-              onClick: async () => {
-                editing = true;
-                renderBar();
-                try {
-                  const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`);
-                  const ta = el("textarea", { class: "code-textarea", spellcheck: "false" }) as HTMLTextAreaElement;
-                  ta.value = text;
-                  let savedText = text;
-                  const saveNow = async () => {
-                    updateStatus("dirty", "Saving...");
-                    await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(rel)}`, {
-                      method: "PUT",
-                      headers: { "Content-Type": "text/plain; charset=utf-8" },
-                      body: ta.value,
-                    });
-                    savedText = ta.value;
-                    activeCodeDirty = false;
-                    updateStatus("saved");
-                  };
-                  activeCodeSave = saveNow;
-                  updateStatus("saved");
-                  ta.addEventListener("input", () => {
-                    activeCodeDirty = ta.value !== savedText;
-                    updateStatus(activeCodeDirty ? "dirty" : "saved");
-                  });
-                  ta.addEventListener("keydown", (e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                      e.preventDefault();
-                      void saveNow().catch((err: any) => updateStatus("error", err.message));
-                    }
-                  });
-                  stage.replaceChildren(
-                    el(
-                      "div",
-                      { class: "code-stage" },
-                      el(
-                        "div",
-                        { class: "code-bar" },
-                        el("span", { class: "mono" }, rel),
-                        el("button", { class: "btn primary sm", onClick: () => void saveNow().catch((err: any) => updateStatus("error", err.message)) }, "Save (⌘S)"),
-                      ),
-                      ta,
-                    ),
-                  );
-                  ta.focus();
-                } catch (err: any) {
-                  editing = false;
-                  toast(`Edit failed: ${err.message}`);
-                  loadIframe(false);
-                  renderBar();
-                }
-              },
-            },
-            "Edit",
-          ),
-        );
+        desktopActions.append(el("button", { class: "btn primary sm", onClick: doEditText }, "Edit"));
+        mobileActions.append(el("button", { class: "btn primary sm", onClick: doEditText }, "Edit"));
       } else if (canWrite && isDir) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn sm",
-              onClick: async () => {
-                const name = await promptModal("New file", "e.g. notes.md or app.html", "", "Create");
-                if (!name) return;
-                const dest = joinFsPath(rel, name);
-                try {
-                  await api(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(dest)}`, {
-                    method: "PUT",
-                    headers: { "Content-Type": isMarkdownPath(dest) ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8" },
-                    body: isMarkdownPath(dest) ? `# ${name.replace(/\.[^.]+$/, "")}\n\n` : "",
-                  });
-                  await goTo(viewerUrl(bucketSlug, dest, false), "", true);
-                } catch (err: any) {
-                  toast(err.message);
-                }
-              },
-            },
-            "+ New file",
-          ),
+        desktopActions.append(
+          el("button", { class: "btn sm", onClick: doNewFile }, "+ New file"),
           el("button", { class: "btn sm primary", onClick: () => frameUploadInput.click() }, "Upload"),
         );
+        mobileActions.append(el("button", { class: "btn primary sm", onClick: doNewFile }, "+ New file"));
+        mobileMenuItems.push({ label: "Upload", onClick: () => frameUploadInput.click() });
       }
 
       const folderRel = isDir ? rel : parentFsPath(rel);
+      const toggleFilesView = () => {
+        if (isFilesView) {
+          void goTo(folderPath, "", true);
+        } else {
+          void goTo(folderPath, "?view=files", true);
+        }
+      };
       if (adminBucket) {
-        right.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
+        desktopActions.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
+        mobileMenuItems.push({ label: "Files", href: workspaceUrl(adminBucket.slug, folderRel), target: "_self" });
       } else if (!accessInfo?.share?.file) {
-        right.append(
-          el(
-            "button",
-            {
-              class: "btn sm",
-              onClick: () => {
-                if (isFilesView) {
-                  void goTo(folderPath, "", true);
-                } else {
-                  void goTo(folderPath, "?view=files", true);
-                }
-              },
-            },
-            isFilesView ? "View" : "Files",
-          ),
-        );
+        desktopActions.append(el("button", { class: "btn sm", onClick: toggleFilesView }, isFilesView ? "View" : "Files"));
+        mobileMenuItems.push({ label: isFilesView ? "View" : "Files", onClick: toggleFilesView });
       }
-      right.append(el("a", { class: "btn sm", href: directSrc, target: "_blank", rel: "noopener" }, "Direct ↗"));
+      desktopActions.append(el("a", { class: "btn sm", href: directSrc, target: "_blank", rel: "noopener" }, "Direct ↗"));
+      mobileMenuItems.push({ label: "Direct ↗", href: directSrc });
     }
 
     if (user) {
-      right.append(el("span", { class: "muted", style: "font-size:12px" }, user.email));
+      desktopActions.append(el("span", { class: "muted", style: "font-size:12px" }, user.email));
     } else {
-      right.append(el("a", { class: "btn primary sm", href: `/auth/login?next=${encodeURIComponent(next)}` }, "Sign in"));
+      const signIn = () =>
+        el("a", { class: "btn primary sm", href: `/auth/login?next=${encodeURIComponent(next)}` }, "Sign in");
+      desktopActions.append(signIn());
+      mobileActions.append(signIn());
     }
 
+    if (!editing && mobileMenuItems.length > 0) {
+      const mobileMore = el("button", {
+        class: "btn ghost icon-only",
+        title: "More actions",
+        "aria-label": "More actions",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        html: ICON_MORE,
+      });
+      mobileMore.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openActionMenu(mobileMore, mobileMenuItems);
+      });
+      mobileActions.append(mobileMore);
+    }
+
+    right.append(desktopActions, mobileActions);
     bar.append(left, right);
     const crumbsOverflow = crumbs.scrollWidth > crumbs.clientWidth;
     crumbs.classList.toggle("overflowing", crumbsOverflow);
