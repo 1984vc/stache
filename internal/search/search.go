@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -36,23 +37,37 @@ type GrepMatch struct {
 	After  []string `json:"after,omitempty"`
 }
 
+type GlobEntry struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
 type GlobOptions struct {
-	BasePath    string
-	Pattern     string
-	Limit       int
-	SortByMtime bool
+	BasePath string
+	Pattern  string
+	Limit    int
+	Sort     string // "" or "mtime" (default: mtime descending); "name" for alphabetical
 }
 
 func Glob(st *store.Store, basePath, pattern string, limit int) ([]string, error) {
-	matches, _, err := GlobWithOptions(st, GlobOptions{
+	entries, _, err := GlobWithOptions(st, GlobOptions{
 		BasePath: basePath,
 		Pattern:  pattern,
 		Limit:    limit,
+		Sort:     "name",
 	})
-	return matches, err
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Path
+	}
+	return out, nil
 }
 
-func GlobWithOptions(st *store.Store, opts GlobOptions) ([]string, bool, error) {
+func GlobWithOptions(st *store.Store, opts GlobOptions) ([]GlobEntry, bool, error) {
 	limit := opts.Limit
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -74,8 +89,9 @@ func GlobWithOptions(st *store.Store, opts GlobOptions) ([]string, bool, error) 
 		return nil, false, err
 	}
 
+	sortByName := strings.EqualFold(strings.TrimSpace(opts.Sort), "name")
 	type globItem struct {
-		path  string
+		entry GlobEntry
 		mtime int64
 	}
 	var items []globItem
@@ -113,42 +129,53 @@ func GlobWithOptions(st *store.Store, opts GlobOptions) ([]string, bool, error) 
 			if _, err := store.CleanPath(fullRel, false); err != nil {
 				return nil
 			}
-			var mt int64
-			if opts.SortByMtime {
-				if info, err := d.Info(); err == nil {
-					mt = info.ModTime().UnixNano()
-				}
-			}
-			if !opts.SortByMtime && len(items) >= limit {
+			if sortByName && len(items) >= limit {
 				truncated = true
 				return fs.SkipAll
 			}
-			items = append(items, globItem{path: "/" + fullRel, mtime: mt})
+			var (
+				size      int64
+				mtime     int64
+				updatedAt string
+			)
+			if info, infoErr := d.Info(); infoErr == nil {
+				size = info.Size()
+				mtime = info.ModTime().UnixNano()
+				updatedAt = info.ModTime().UTC().Format(time.RFC3339)
+			}
+			items = append(items, globItem{
+				entry: GlobEntry{
+					Path:      "/" + fullRel,
+					Size:      size,
+					UpdatedAt: updatedAt,
+				},
+				mtime: mtime,
+			})
 		}
 		return nil
 	})
 	if err != nil && err != fs.SkipAll {
 		return nil, false, err
 	}
-	if opts.SortByMtime {
+	if sortByName {
+		sort.Slice(items, func(i, j int) bool { return items[i].entry.Path < items[j].entry.Path })
+	} else {
 		sort.Slice(items, func(i, j int) bool {
 			if items[i].mtime != items[j].mtime {
 				return items[i].mtime > items[j].mtime
 			}
-			return items[i].path < items[j].path
+			return items[i].entry.Path < items[j].entry.Path
 		})
 		if len(items) > limit {
 			items = items[:limit]
 			truncated = true
 		}
-	} else {
-		sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
 	}
-	matches := make([]string, len(items))
+	out := make([]GlobEntry, len(items))
 	for i, it := range items {
-		matches[i] = it.path
+		out[i] = it.entry
 	}
-	return matches, truncated, nil
+	return out, truncated, nil
 }
 
 func Grep(ctx context.Context, st *store.Store, opts GrepOptions) ([]GrepMatch, bool, error) {

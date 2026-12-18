@@ -121,10 +121,10 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 | `GET` | `/api/fs/stat?bucket=team&path=/file` | Name, type, size, contentType, sha256, updatedAt, share |
 | `GET`/`HEAD` | `/api/fs/file?bucket=team&path=/file` | Stream exact raw file bytes for download (Range supported, ETag = sha256) |
 | `PUT` | `/api/fs/file?bucket=team&path=/file` | Write up to 50 MiB with optional CAS headers |
-| `GET` | `/api/fs/read?bucket=team&path=/file` | Windowed text read with `sha256`, optional `line_numbers=1`, `outline=1`, and binary guard |
-| `POST` | `/api/fs/edit` | Atomic multi-hunk text, line-range (requires `expected_sha256`), or Markdown heading edit + unified diff |
-| `GET` | `/api/fs/glob?bucket=team&pattern=**/*.md` | Glob file paths (`sort=name\|mtime`, `truncated`) |
-| `POST` | `/api/fs/dir` | Create directory `{ "bucket": "team", "path": "/dir" }` |
+| `GET` | `/api/fs/read?bucket=team&path=/file` | Windowed text read with canonical `url`, `sha256`, `line_numbers=1`, auto Markdown outline on long/truncated docs, and binary guard |
+| `POST` | `/api/fs/edit` | Atomic single or multi-hunk search-and-replace returning unified diff, new `sha256`, and canonical `url` |
+| `GET` | `/api/fs/glob?bucket=team&pattern=**/*.md` | Glob files sorted newest-first returning `files: [{path, size, updatedAt, url}]` and `truncated` |
+| `POST` | `/api/fs/dir` | Create directory `{ "bucket": "team", "path": "/dir" }` (fails `409 case_collision` on case-only sibling collision) |
 | `POST` | `/api/fs/move` | Move file/dir; same or cross-bucket (admin on both) |
 | `POST` | `/api/fs/copy` | Copy file/dir; `recursive: true` for directories; same or cross-bucket |
 | `DELETE` | `/api/fs?bucket=team&path=/x&recursive=1` | Delete file or directory subtree |

@@ -27,6 +27,9 @@ func TestConfigValidateAndHosts(t *testing.T) {
 	if MatchHost("evil.example.com", cfg.PublicHost(), cfg.PublicScheme()) {
 		t.Fatalf("unexpected match for unknown host")
 	}
+	if cfg.OpenRouterTTSModel != "openai/gpt-4o-mini-tts-2025-12-15" || cfg.OpenRouterTTSVoice != "nova" {
+		t.Fatalf("unexpected TTS defaults: model=%q voice=%q", cfg.OpenRouterTTSModel, cfg.OpenRouterTTSVoice)
+	}
 }
 
 func TestConfigSingleOriginFallback(t *testing.T) {

@@ -1,4 +1,5 @@
 import "./styles.css";
+import { createUnlockedAudio, openTTSPlayer, type TTSPlayerHandle } from "./tts-player";
 
 interface User {
   email: string;
@@ -856,6 +857,15 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   }
   const buckets = bucketRes.buckets || [];
 
+  let ttsEnabled = false;
+  try {
+    const aiStatus = await api<{ tts?: boolean }>("/api/ai/status");
+    ttsEnabled = Boolean(aiStatus?.tts);
+  } catch {
+    ttsEnabled = false;
+  }
+  let ttsHandle: TTSPlayerHandle | null = null;
+
   // State
   let activeBucket: Bucket | null = null;
   let activePath = "/";
@@ -897,6 +907,26 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
   const showError = (msg: string) => {
     errSlot.replaceChildren(msg ? el("div", { class: "error" }, msg) : "");
+  };
+
+  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement) => {
+    try {
+      const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(filePath)}`);
+      ttsHandle?.close();
+      ttsHandle = openTTSPlayer({
+        bucket: bucketSlug,
+        path: filePath,
+        markdown: text,
+        title: filePath.split("/").filter(Boolean).pop() || "Document",
+        audio,
+        onClose: () => {
+          ttsHandle = null;
+        },
+      });
+    } catch (err: any) {
+      audio.remove();
+      showError(`Listen failed: ${err.message}`);
+    }
   };
 
   const cleanupEditor = async () => {
@@ -1434,6 +1464,24 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         right.append(seg);
       }
 
+      if (isMd && ttsEnabled) {
+        right.append(
+          el(
+            "button",
+            {
+              class: "btn sm",
+              title: "Listen to this document",
+              onClick: async () => {
+                // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
+                const audio = createUnlockedAudio();
+                await openListen(bucket.slug, activePath, audio);
+              },
+            },
+            "Listen",
+          ),
+        );
+      }
+
       const exactFileShare = exactActiveShare?.file ? exactActiveShare : null;
       const inheritedShare = containingShare && containingShare.path !== activePath ? containingShare : null;
       const fileShareExisting = exactFileShare || inheritedShare;
@@ -1896,6 +1944,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     mode?: "preview" | "edit" | "raw",
     push = true,
   ) {
+    ttsHandle?.close();
+    ttsHandle = null;
     await cleanupEditor();
     const bucket = buckets.find((b) => b.slug.toLowerCase() === bucketSlug.toLowerCase());
     if (!bucket) return;
@@ -1981,6 +2031,36 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       adminBuckets = [];
     }
   }
+
+  let ttsEnabled = false;
+  if (user) {
+    try {
+      const st = await api<{ tts?: boolean }>("/api/ai/status");
+      ttsEnabled = Boolean(st?.tts);
+    } catch {
+      ttsEnabled = false;
+    }
+  }
+  let ttsHandle: TTSPlayerHandle | null = null;
+  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement) => {
+    try {
+      const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(filePath)}`);
+      ttsHandle?.close();
+      ttsHandle = openTTSPlayer({
+        bucket: bucketSlug,
+        path: filePath,
+        markdown: text,
+        title: filePath.split("/").filter(Boolean).pop() || "Document",
+        audio,
+        onClose: () => {
+          ttsHandle = null;
+        },
+      });
+    } catch (err: any) {
+      audio.remove();
+      toast(`Listen failed: ${err.message}`);
+    }
+  };
 
   let currentPathname = location.pathname;
   let currentSearch = location.search;
@@ -2180,6 +2260,24 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         isAdmin: false,
       };
 
+      if (ttsEnabled && !isDir && isMarkdownPath(rel)) {
+        right.append(
+          el(
+            "button",
+            {
+              class: "btn sm",
+              title: "Listen to this document",
+              onClick: async () => {
+                // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
+                const audio = createUnlockedAudio();
+                await openListen(bucketSlug, rel, audio);
+              },
+            },
+            "Listen",
+          ),
+        );
+      }
+
       if (canWrite && !isDir && isMarkdownPath(rel)) {
         right.append(
           el(
@@ -2346,6 +2444,8 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
   }
 
   async function goTo(pathname: string, search: string, push: boolean) {
+    ttsHandle?.close();
+    ttsHandle = null;
     await stopEditing();
     currentPathname = pathname;
     currentSearch = search || "";

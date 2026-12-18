@@ -1,5 +1,5 @@
 // Package textedit provides shared text reading, surgical multi-hunk editing,
-// Markdown heading insertion, and unified diff helpers for MCP, HTTP, and CLI.
+// Markdown heading extraction, and unified diff helpers for MCP, HTTP, and CLI.
 package textedit
 
 import (
@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -19,7 +18,7 @@ const (
 	DefaultReadLines    = 2000
 	MaxReadLines        = 10000
 	DefaultReadMaxBytes = 128 << 10
-	MaxReadMaxBytes     = 512 << 10
+	AutoOutlineMinLines = 150
 	MaxTextEditBytes    = 10 << 20
 	MaxDiffBytes        = 8 << 10
 )
@@ -33,10 +32,18 @@ type Heading struct {
 type ReadOptions struct {
 	Offset      int
 	Limit       int
-	EndLine     int
-	MaxBytes    int
 	LineNumbers bool
-	Outline     bool
+	// AutoOutline attaches Markdown headings automatically when the file is
+	// truncated or exceeds AutoOutlineMinLines.
+	AutoOutline bool
+	// Outline forces heading extraction regardless of length (used by HTTP ?outline=1).
+	Outline bool
+}
+
+// IsMarkdownPath reports whether a file path is a Markdown document.
+func IsMarkdownPath(rel string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rel))
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".markdown")
 }
 
 type ReadResult struct {
@@ -141,11 +148,6 @@ func ReadWindow(data []byte, opts ReadOptions) ReadResult {
 	}
 
 	text := string(data)
-	var headings []Heading
-	if opts.Outline {
-		headings = ExtractHeadings(text)
-	}
-
 	lines := strings.Split(text, "\n")
 	total := len(lines)
 	if len(data) == 0 {
@@ -163,15 +165,13 @@ func ReadWindow(data []byte, opts ReadOptions) ReadResult {
 	if limit > MaxReadLines {
 		limit = MaxReadLines
 	}
-	maxBytes := opts.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultReadMaxBytes
-	}
-	if maxBytes > MaxReadMaxBytes {
-		maxBytes = MaxReadMaxBytes
-	}
+	maxBytes := DefaultReadMaxBytes
 
 	if total == 0 || offset > total {
+		var headings []Heading
+		if opts.Outline || (opts.AutoOutline && total > AutoOutlineMinLines) {
+			headings = ExtractHeadings(text)
+		}
 		return ReadResult{
 			Size:       len(data),
 			SHA256:     sha,
@@ -186,13 +186,6 @@ func ReadWindow(data []byte, opts ReadOptions) ReadResult {
 
 	startIdx := offset - 1
 	endIdx := startIdx + limit
-	if opts.EndLine > 0 {
-		if opts.EndLine < offset {
-			endIdx = startIdx
-		} else if opts.EndLine < endIdx {
-			endIdx = opts.EndLine
-		}
-	}
 	if endIdx > total {
 		endIdx = total
 	}
@@ -238,6 +231,11 @@ func ReadWindow(data []byte, opts ReadOptions) ReadResult {
 		nextOffset = actualEnd + 1
 	}
 
+	var headings []Heading
+	if opts.Outline || (opts.AutoOutline && (truncated || total > AutoOutlineMinLines)) {
+		headings = ExtractHeadings(text)
+	}
+
 	return ReadResult{
 		Size:       len(data),
 		SHA256:     sha,
@@ -263,20 +261,16 @@ func clipUTF8(s string, maxBytes int) string {
 }
 
 type Edit struct {
-	OldText    string `json:"old_text,omitempty"`
+	OldText    string `json:"old_text"`
 	NewText    string `json:"new_text"`
 	ReplaceAll bool   `json:"replace_all,omitempty"`
-	StartLine  int    `json:"start_line,omitempty"`
-	EndLine    int    `json:"end_line,omitempty"`
-	Insert     string `json:"insert,omitempty"`  // "top", "bottom", "after_heading"
-	Heading    string `json:"heading,omitempty"` // used with insert="after_heading"
 }
 
 type ApplyResult struct {
 	Content      string
 	Applied      int
 	Replacements int
-	MatchMode    string // "exact", "crlf", "typographic", "whitespace", "line_range", "insert"
+	MatchMode    string // "exact", "crlf", "typographic", "whitespace"
 	TotalLines   int
 }
 
@@ -296,74 +290,21 @@ func (e *EditError) Error() string {
 
 var linePrefixRe = regexp.MustCompile(`(?m)^\s*\d+:\s`)
 
-// ApplyEdits applies one or more surgical edits atomically to original text.
-// If any edit uses start_line/end_line, hasExpectedSHA must be true.
-func ApplyEdits(original string, edits []Edit, hasExpectedSHA bool) (ApplyResult, error) {
+// ApplyEdits applies one or more search-and-replace edits atomically to original text.
+func ApplyEdits(original string, edits []Edit) (ApplyResult, error) {
 	if len(edits) == 0 {
 		return ApplyResult{}, &EditError{Code: "bad_request", Message: "at least one edit is required"}
-	}
-
-	hasLineRange := false
-	hasNonLineRange := false
-	for i, ed := range edits {
-		modes := 0
-		if ed.OldText != "" {
-			modes++
-		}
-		if ed.StartLine != 0 || ed.EndLine != 0 {
-			modes++
-			hasLineRange = true
-		}
-		if strings.TrimSpace(ed.Insert) != "" {
-			modes++
-		}
-		if modes == 0 {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: fmt.Sprintf("edit %d must specify old_text, start_line/end_line, or insert", i+1),
-			}
-		}
-		if modes > 1 {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: fmt.Sprintf("edit %d must specify only one of old_text, start_line/end_line, or insert", i+1),
-			}
-		}
-		if ed.StartLine == 0 && ed.EndLine == 0 {
-			hasNonLineRange = true
-		}
-	}
-
-	if hasLineRange {
-		if !hasExpectedSHA {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: "expected_sha256 is required when using start_line/end_line edits",
-				Hint:    "call read_file first and pass its sha256 as expected_sha256",
-			}
-		}
-		if hasNonLineRange {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: "cannot mix start_line/end_line edits with old_text or insert edits in the same batch",
-			}
-		}
-		return applyLineRangeEdits(original, edits)
 	}
 
 	cur := original
 	totalRepl := 0
 	modes := map[string]bool{}
 	for i, ed := range edits {
-		if strings.TrimSpace(ed.Insert) != "" {
-			next, err := applyInsert(cur, ed)
-			if err != nil {
-				return ApplyResult{}, err
+		if ed.OldText == "" {
+			return ApplyResult{}, &EditError{
+				Code:    "bad_request",
+				Message: fmt.Sprintf("edit %d: old_text is required", i+1),
 			}
-			cur = next
-			totalRepl++
-			modes["insert"] = true
-			continue
 		}
 		next, count, mode, err := applyTextEdit(cur, ed, i+1)
 		if err != nil {
@@ -393,7 +334,7 @@ func countLines(s string) int {
 
 func pickMatchMode(modes map[string]bool) string {
 	// Report the loosest mode used so callers know if fallback matching ran.
-	for _, m := range []string{"whitespace", "typographic", "crlf", "insert", "exact"} {
+	for _, m := range []string{"whitespace", "typographic", "crlf", "exact"} {
 		if modes[m] {
 			return m
 		}
@@ -416,183 +357,6 @@ func convertLineEnding(s, eol string) string {
 		return strings.ReplaceAll(norm, "\n", "\r\n")
 	}
 	return norm
-}
-
-func applyLineRangeEdits(original string, edits []Edit) (ApplyResult, error) {
-	eol := detectLineEnding(original)
-	hasTrailingNL := strings.HasSuffix(original, "\n")
-	norm := strings.ReplaceAll(original, "\r\n", "\n")
-	var lines []string
-	if norm == "" {
-		lines = []string{}
-	} else {
-		body := norm
-		if hasTrailingNL {
-			body = strings.TrimSuffix(norm, "\n")
-		}
-		lines = strings.Split(body, "\n")
-	}
-	total := len(lines)
-
-	type span struct {
-		start   int
-		end     int
-		newText string
-	}
-	spans := make([]span, 0, len(edits))
-	for i, ed := range edits {
-		s := ed.StartLine
-		e := ed.EndLine
-		if e == 0 {
-			e = s
-		}
-		if s < 1 || e < s || e > total {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: fmt.Sprintf("edit %d line range %d..%d out of bounds (file has %d lines)", i+1, s, e, total),
-			}
-		}
-		spans = append(spans, span{start: s, end: e, newText: ed.NewText})
-	}
-
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start == spans[j].start {
-			return spans[i].end < spans[j].end
-		}
-		return spans[i].start < spans[j].start
-	})
-	for i := 1; i < len(spans); i++ {
-		if spans[i].start <= spans[i-1].end {
-			return ApplyResult{}, &EditError{
-				Code:    "bad_request",
-				Message: fmt.Sprintf("overlapping line ranges %d..%d and %d..%d", spans[i-1].start, spans[i-1].end, spans[i].start, spans[i].end),
-			}
-		}
-	}
-
-	// Apply bottom-to-top so earlier line numbers never shift.
-	for i := len(spans) - 1; i >= 0; i-- {
-		sp := spans[i]
-		repNorm := strings.ReplaceAll(sp.newText, "\r\n", "\n")
-		var repLines []string
-		if repNorm != "" {
-			repNorm = strings.TrimSuffix(repNorm, "\n")
-			repLines = strings.Split(repNorm, "\n")
-		}
-		next := make([]string, 0, len(lines)-(sp.end-sp.start+1)+len(repLines))
-		next = append(next, lines[:sp.start-1]...)
-		next = append(next, repLines...)
-		next = append(next, lines[sp.end:]...)
-		lines = next
-	}
-
-	out := strings.Join(lines, "\n")
-	if len(lines) > 0 && hasTrailingNL {
-		out += "\n"
-	}
-	if eol == "\r\n" {
-		out = strings.ReplaceAll(out, "\n", "\r\n")
-	}
-	return ApplyResult{
-		Content:      out,
-		Applied:      len(spans),
-		Replacements: len(spans),
-		MatchMode:    "line_range",
-		TotalLines:   countLines(out),
-	}, nil
-}
-
-func applyInsert(original string, ed Edit) (string, error) {
-	pos := strings.ToLower(strings.TrimSpace(ed.Insert))
-	eol := detectLineEnding(original)
-	piece := convertLineEnding(ed.NewText, eol)
-
-	switch pos {
-	case "top":
-		if original == "" {
-			return piece, nil
-		}
-		if !strings.HasSuffix(piece, "\n") {
-			piece += eol
-		}
-		return piece + original, nil
-
-	case "bottom":
-		if original == "" {
-			return piece, nil
-		}
-		if !strings.HasSuffix(original, "\n") {
-			return original + eol + piece, nil
-		}
-		return original + piece, nil
-
-	case "after_heading":
-		target := strings.TrimSpace(ed.Heading)
-		target = strings.TrimLeft(target, "#")
-		target = strings.TrimSpace(strings.ToLower(target))
-		if target == "" {
-			return "", &EditError{Code: "bad_request", Message: "heading is required when insert is after_heading"}
-		}
-		headings := ExtractHeadings(original)
-		matchIdx := -1
-		for i, h := range headings {
-			if strings.ToLower(h.Text) == target {
-				matchIdx = i
-				break
-			}
-		}
-		if matchIdx < 0 {
-			for i, h := range headings {
-				hl := strings.ToLower(h.Text)
-				if strings.Contains(hl, target) || strings.Contains(target, hl) {
-					matchIdx = i
-					break
-				}
-			}
-		}
-		if matchIdx < 0 {
-			return "", &EditError{
-				Code:    "not_found",
-				Message: fmt.Sprintf("heading %q not found", ed.Heading),
-			}
-		}
-		match := headings[matchIdx]
-		insertBeforeLine := 0
-		for i := matchIdx + 1; i < len(headings); i++ {
-			if headings[i].Level <= match.Level {
-				insertBeforeLine = headings[i].Line
-				break
-			}
-		}
-
-		norm := strings.ReplaceAll(original, "\r\n", "\n")
-		lines := strings.Split(norm, "\n")
-		pieceNorm := strings.Trim(strings.ReplaceAll(ed.NewText, "\r\n", "\n"), "\n")
-
-		var out string
-		if insertBeforeLine == 0 {
-			// Insert at end of document.
-			base := strings.TrimRight(norm, "\n")
-			if base == "" {
-				out = pieceNorm + "\n"
-			} else {
-				out = base + "\n\n" + pieceNorm + "\n"
-			}
-		} else {
-			// Insert right before the next heading of equal or higher level,
-			// preserving clean blank-line separation.
-			before := strings.TrimRight(strings.Join(lines[:insertBeforeLine-1], "\n"), "\n")
-			after := strings.Join(lines[insertBeforeLine-1:], "\n")
-			out = before + "\n\n" + pieceNorm + "\n\n" + after
-		}
-		return convertLineEnding(out, eol), nil
-
-	default:
-		return "", &EditError{
-			Code:    "bad_request",
-			Message: fmt.Sprintf("unknown insert position %q (expected top, bottom, or after_heading)", ed.Insert),
-		}
-	}
 }
 
 func applyTextEdit(text string, ed Edit, index int) (string, int, string, error) {

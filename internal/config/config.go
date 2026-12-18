@@ -33,6 +33,8 @@ type Config struct {
 	// Editor AI assistant (OpenRouter-compatible API). Disabled when the key is empty.
 	OpenRouterAPIKey    string
 	OpenRouterModel     string
+	OpenRouterTTSModel  string
+	OpenRouterTTSVoice  string
 	OpenRouterBaseURL   string
 	OpenRouterMaxTokens int
 
@@ -60,6 +62,8 @@ func FromEnv() (Config, error) {
 		AdminToken:          strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
 		OpenRouterAPIKey:    strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
 		OpenRouterModel:     envOr("OPENROUTER_MODEL", "deepseek/deepseek-chat"),
+		OpenRouterTTSModel:  envOr("OPENROUTER_TTS_MODEL", "openai/gpt-4o-mini-tts-2025-12-15"),
+		OpenRouterTTSVoice:  envOr("OPENROUTER_TTS_VOICE", "nova"),
 		OpenRouterBaseURL:   envOr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
 		OpenRouterMaxTokens: envInt("OPENROUTER_MAX_TOKENS", 4096),
 	}
@@ -110,6 +114,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.OpenRouterModel) == "" {
 		c.OpenRouterModel = "deepseek/deepseek-chat"
+	}
+	if strings.TrimSpace(c.OpenRouterTTSModel) == "" {
+		c.OpenRouterTTSModel = "openai/gpt-4o-mini-tts-2025-12-15"
+	}
+	if strings.TrimSpace(c.OpenRouterTTSVoice) == "" {
+		c.OpenRouterTTSVoice = "nova"
 	}
 	if c.OpenRouterMaxTokens <= 0 {
 		c.OpenRouterMaxTokens = 4096

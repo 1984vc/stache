@@ -180,11 +180,131 @@ func TestAIStatusAndChatRequireInstanceAdmin(t *testing.T) {
 func TestAIUnconfiguredFailsClosed(t *testing.T) {
 	srv := newAITestServer(t, "https://openrouter.ai/api/v1", "", aiTestAuth)
 	rec := doReq(srv, "GET", "stache.example.com", "/api/ai/status", nil, map[string]string{"X-Test-User": "admin"})
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"enabled":false`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"enabled":false`) || !strings.Contains(rec.Body.String(), `"tts":false`) {
 		t.Fatalf("unconfigured status: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doReq(srv, "POST", "stache.example.com", "/api/ai/chat", []byte(`{"messages":[{"role":"user","content":"hi"}]}`), map[string]string{"X-Test-User": "admin"})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured chat should be 503: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "POST", "stache.example.com", "/api/ai/tts", []byte(`{"input":"hello"}`), map[string]string{"X-Test-User": "admin"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured tts should be 503: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAITTSStreamingAndGuards(t *testing.T) {
+	audioBytes := []byte{0xFF, 0xFB, 0x90, 0x00, 0x01, 0x02, 0x03, 0x04}
+	var captured map[string]any
+	var capturedAuth, capturedReferer, capturedTitle, capturedAccept string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/audio/speech" {
+			http.NotFound(w, r)
+			return
+		}
+		capturedAuth = r.Header.Get("Authorization")
+		capturedReferer = r.Header.Get("HTTP-Referer")
+		capturedTitle = r.Header.Get("X-Title")
+		capturedAccept = r.Header.Get("Accept")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(audioBytes)
+	}))
+	defer upstream.Close()
+
+	srv := newAITestServer(t, upstream.URL, "test-key", aiTestAuth)
+
+	// Status advertises TTS only for instance admins; others see false.
+	rec := doReq(srv, "GET", "stache.example.com", "/api/ai/status", nil, map[string]string{"X-Test-User": "admin"})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"tts":true`) || !strings.Contains(rec.Body.String(), `"ttsModel":"openai/gpt-4o-mini-tts-2025-12-15"`) || !strings.Contains(rec.Body.String(), `"ttsVoice":"nova"`) {
+		t.Fatalf("admin status missing tts: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, hdr := range []map[string]string{nil, {"X-Test-User": "member"}, {"X-Test-User": "bucketadmin"}} {
+		rec := doReq(srv, "GET", "stache.example.com", "/api/ai/status", nil, hdr)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"tts":false`) {
+			t.Fatalf("non-admin status should hide tts: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	ttsBody := []byte(`{"input":"Hello world","model":"evil/expensive","voice":"evil","response_format":"wav"}`)
+
+	// Auth, CSRF, origin, and input validation guards.
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous tts: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, user := range []string{"member", "bucketadmin", "admin-read"} {
+		if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": user}); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s tts should be 403: %d %s", user, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": "admin-cookie"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("cookie tts without CSRF should be 403: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "staches.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": "admin"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("content host tts should be 404: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", []byte(`{"input":"   "}`), map[string]string{"X-Test-User": "admin"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty input should be 400: %d %s", rec.Code, rec.Body.String())
+	}
+	oversized := []byte(`{"input":"` + strings.Repeat("a", ttsMaxRunes+1) + `"}`)
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", oversized, map[string]string{"X-Test-User": "admin"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized input should be 400: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Admin bearer streams audio/mpeg with server-controlled model/voice/format.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": "admin"})
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "audio/mpeg" {
+		t.Fatalf("admin tts: %d %q %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	if string(rec.Body.Bytes()) != string(audioBytes) {
+		t.Fatalf("tts audio body mismatch: %v", rec.Body.Bytes())
+	}
+	if capturedAuth != "Bearer test-key" || capturedReferer != "https://stache.example.com" || capturedTitle != "Stache" || capturedAccept != "audio/mpeg" {
+		t.Fatalf("upstream headers = auth:%q referer:%q title:%q accept:%q", capturedAuth, capturedReferer, capturedTitle, capturedAccept)
+	}
+	if captured["model"] != "openai/gpt-4o-mini-tts-2025-12-15" || captured["voice"] != "nova" || captured["response_format"] != "mp3" || captured["input"] != "Hello world" {
+		t.Fatalf("upstream payload not hardened: %+v", captured)
+	}
+
+	// Admin cookie with CSRF succeeds.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/ai/tts", []byte(`{"input":"Hi"}`), map[string]string{
+		"X-Test-User":   "admin-cookie",
+		"X-Stache-CSRF": "1",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("admin cookie tts with CSRF: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Dedicated concurrency limiter returns 429 once saturated.
+	if !srv.ttsLimiter.acquire("admin@1984.vc") || !srv.ttsLimiter.acquire("admin@1984.vc") {
+		t.Fatalf("failed to preset tts limiter")
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": "admin"}); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate limited tts should be 429: %d %s", rec.Code, rec.Body.String())
+	}
+	srv.ttsLimiter.release("admin@1984.vc")
+	srv.ttsLimiter.release("admin@1984.vc")
+}
+
+func TestAITTSUpstreamErrorDoesNotLeakKey(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":{"message":"provider rejected credential"}}`)
+	}))
+	defer upstream.Close()
+	srv := newAITestServer(t, upstream.URL, "secret-test-key", aiTestAuth)
+	rec := doReq(srv, "POST", "stache.example.com", "/api/ai/tts", []byte(`{"input":"hello"}`), map[string]string{"X-Test-User": "admin"})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream error should be 502: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "provider rejected credential") || !strings.Contains(body, `"upstream_error"`) {
+		t.Fatalf("expected clean upstream error: %s", body)
+	}
+	if strings.Contains(body, "secret-test-key") {
+		t.Fatalf("tts error leaked API key: %s", body)
 	}
 }

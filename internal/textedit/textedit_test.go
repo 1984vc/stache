@@ -5,29 +5,41 @@ import (
 	"testing"
 )
 
-func TestReadWindowLineNumbersPaginationOutlineAndBinary(t *testing.T) {
+func TestReadWindowLineNumbersPaginationAutoOutlineAndBinary(t *testing.T) {
 	md := "# Title\n\nIntro\n\n```md\n# Not a heading\n```\n\n## Section A\nBody A\n## Section B\nBody B\n"
-	res := ReadWindow([]byte(md), ReadOptions{LineNumbers: true, Outline: true})
-	if res.Binary {
+
+	// Small Markdown file omits auto-outline when not truncated.
+	small := ReadWindow([]byte(md), ReadOptions{LineNumbers: true, AutoOutline: true})
+	if small.Binary {
 		t.Fatalf("expected text, got binary")
 	}
-	if res.TotalLines != 13 || res.Offset != 1 || res.EndLine != 13 || res.Truncated {
-		t.Fatalf("unexpected window: %+v", res)
+	if small.TotalLines != 13 || small.Offset != 1 || small.EndLine != 13 || small.Truncated {
+		t.Fatalf("unexpected window: %+v", small)
 	}
-	if !strings.HasPrefix(res.Content, "1: # Title\n2: \n3: Intro") {
-		t.Fatalf("unexpected numbered content: %q", res.Content)
+	if !strings.HasPrefix(small.Content, "1: # Title\n2: \n3: Intro") {
+		t.Fatalf("unexpected numbered content: %q", small.Content)
 	}
-	if len(res.Headings) != 3 || res.Headings[0].Text != "Title" || res.Headings[1].Text != "Section A" || res.Headings[2].Line != 11 {
-		t.Fatalf("unexpected headings: %+v", res.Headings)
+	if len(small.Headings) != 0 {
+		t.Fatalf("expected no auto headings on short non-truncated file, got %+v", small.Headings)
 	}
 
-	// EndLine + Offset paging.
-	paged := ReadWindow([]byte(md), ReadOptions{Offset: 9, EndLine: 11, LineNumbers: true})
+	// Offset + Limit paging triggers AutoOutline because result is truncated.
+	paged := ReadWindow([]byte(md), ReadOptions{Offset: 9, Limit: 3, LineNumbers: true, AutoOutline: true})
 	if paged.Offset != 9 || paged.EndLine != 11 || !paged.Truncated || paged.NextOffset != 12 {
 		t.Fatalf("unexpected paged result: %+v", paged)
 	}
 	if !strings.Contains(paged.Content, "9: ## Section A") || strings.Contains(paged.Content, "Body B") {
 		t.Fatalf("unexpected paged content: %q", paged.Content)
+	}
+	if len(paged.Headings) != 3 || paged.Headings[0].Text != "Title" || paged.Headings[1].Text != "Section A" || paged.Headings[2].Line != 11 {
+		t.Fatalf("expected auto headings when truncated, got %+v", paged.Headings)
+	}
+
+	// Markdown >150 lines triggers AutoOutline even when not truncated.
+	longMD := "# Long\n" + strings.Repeat("body line\n", 160) + "## Tail\nend\n"
+	longRes := ReadWindow([]byte(longMD), ReadOptions{LineNumbers: true, AutoOutline: true})
+	if longRes.Truncated || len(longRes.Headings) != 2 || longRes.Headings[1].Text != "Tail" {
+		t.Fatalf("expected auto headings on >150-line markdown: trunc=%v headings=%+v", longRes.Truncated, longRes.Headings)
 	}
 
 	// Binary detection.
@@ -37,14 +49,14 @@ func TestReadWindowLineNumbersPaginationOutlineAndBinary(t *testing.T) {
 	}
 }
 
-func TestApplyEditsMultiHunkAndFallbacks(t *testing.T) {
+func TestApplyEditsMultiHunkFallbacksAndDiff(t *testing.T) {
 	orig := "# Notes\r\n\r\nIt\u2019s a \u201cgreat\u201d day   \r\nSecond line\r\nThird line\r\n"
 
 	// Multi-hunk: typographic quote + trailing whitespace + CRLF preserved.
 	res, err := ApplyEdits(orig, []Edit{
 		{OldText: `It's a "great" day`, NewText: "It's an awesome day"},
 		{OldText: "Second line\nThird line", NewText: "Line 2\nLine 3"},
-	}, false)
+	})
 	if err != nil {
 		t.Fatalf("ApplyEdits: %v", err)
 	}
@@ -56,69 +68,33 @@ func TestApplyEditsMultiHunkAndFallbacks(t *testing.T) {
 	}
 
 	// Ambiguous match returns line numbers.
-	_, err = ApplyEdits("alpha\nbeta\nalpha\n", []Edit{{OldText: "alpha", NewText: "gamma"}}, false)
+	_, err = ApplyEdits("alpha\nbeta\nalpha\n", []Edit{{OldText: "alpha", NewText: "gamma"}})
 	ee, ok := IsEditError(err)
 	if !ok || ee.Code != "ambiguous" || len(ee.Lines) != 2 || ee.Lines[0] != 1 || ee.Lines[1] != 3 {
 		t.Fatalf("expected ambiguous error with lines 1,3, got %v", err)
 	}
 
+	// ReplaceAll updates every match.
+	all, err := ApplyEdits("alpha\nbeta\nalpha\n", []Edit{{OldText: "alpha", NewText: "gamma", ReplaceAll: true}})
+	if err != nil || all.Replacements != 2 || all.Content != "gamma\nbeta\ngamma\n" {
+		t.Fatalf("replace_all: err=%v res=%+v", err, all)
+	}
+
 	// Line-prefix hint when agent mistakenly passes read_file line prefixes.
-	_, err = ApplyEdits("hello world\n", []Edit{{OldText: "1: hello world", NewText: "bye"}}, false)
+	_, err = ApplyEdits("hello world\n", []Edit{{OldText: "1: hello world", NewText: "bye"}})
 	ee, ok = IsEditError(err)
 	if !ok || ee.Code != "not_found" || !strings.Contains(ee.Hint, "<line>: ") || !strings.Contains(ee.Hint, "closest match near line 1") {
 		t.Fatalf("expected line-number prefix + closest match hint, got %v", err)
 	}
 
 	// Trailing-whitespace-per-line fallback.
-	ws, err := ApplyEdits("alpha   \nbeta\t\ngamma\n", []Edit{{OldText: "alpha\nbeta", NewText: "ALPHA\nBETA"}}, false)
+	ws, err := ApplyEdits("alpha   \nbeta\t\ngamma\n", []Edit{{OldText: "alpha\nbeta", NewText: "ALPHA\nBETA"}})
 	if err != nil || ws.MatchMode != "whitespace" || ws.Content != "ALPHA\nBETA\ngamma\n" {
 		t.Fatalf("whitespace fallback: err=%v res=%+v", err, ws)
 	}
-}
 
-func TestApplyEditsLineRangesAndInsertAfterHeading(t *testing.T) {
-	orig := "a\nb\nc\nd\ne\n"
-
-	// Line-range requires expected_sha256.
-	if _, err := ApplyEdits(orig, []Edit{{StartLine: 2, EndLine: 3, NewText: "B\nC"}}, false); err == nil {
-		t.Fatalf("expected error without expected_sha256")
-	}
-
-	// Multiple non-overlapping line ranges apply accurately against original line numbers.
-	res, err := ApplyEdits(orig, []Edit{
-		{StartLine: 1, EndLine: 1, NewText: "A1\nA2"},
-		{StartLine: 4, EndLine: 5, NewText: "DE"},
-	}, true)
-	if err != nil {
-		t.Fatalf("line-range edits failed: %v", err)
-	}
-	if res.Content != "A1\nA2\nb\nc\nDE\n" {
-		t.Fatalf("unexpected line-range content: %q", res.Content)
-	}
-
-	// Overlapping line ranges rejected.
-	if _, err := ApplyEdits(orig, []Edit{
-		{StartLine: 1, EndLine: 3, NewText: "x"},
-		{StartLine: 3, EndLine: 4, NewText: "y"},
-	}, true); err == nil {
-		t.Fatalf("expected overlap error")
-	}
-
-	// Insert after heading respects section boundary.
-	md := "# Doc\n\n## Tasks\n- one\n\n## Notes\nhello\n"
-	ins, err := ApplyEdits(md, []Edit{
-		{Insert: "after_heading", Heading: "Tasks", NewText: "- two"},
-	}, false)
-	if err != nil {
-		t.Fatalf("insert after_heading failed: %v", err)
-	}
-	want := "# Doc\n\n## Tasks\n- one\n\n- two\n\n## Notes\nhello\n"
-	if ins.Content != want {
-		t.Fatalf("got:\n%q\nwant:\n%q", ins.Content, want)
-	}
-
-	diff := UnifiedDiff("/doc.md", md, ins.Content, 2)
-	if !strings.Contains(diff, "+- two") || !strings.Contains(diff, "--- a/doc.md") {
+	diff := UnifiedDiff("/doc.md", "a\nb\nc\n", "a\nB\nc\n", 2)
+	if !strings.Contains(diff, "+B") || !strings.Contains(diff, "--- a/doc.md") {
 		t.Fatalf("unexpected diff:\n%s", diff)
 	}
 }

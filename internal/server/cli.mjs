@@ -708,11 +708,10 @@ function usage() {
     "",
     "Single-file & search operations (accept <bucket>:/path or use profile default bucket):",
     "  buckets | ls [path] | cat <path> | put <path> [--if-match <sha>] [--create-only]",
-    "  read <path> [--offset N] [--limit N] [--end N] [--raw] [--outline] [--json]",
-    "  edit <path> (--old A --new B [--all] | --start N [--end M] --new B | --append|--prepend|--after-heading H --new B | --edits-stdin)",
-    "       [--if-match <sha>] [--dry-run] [--json]",
+    "  read <path> [--offset N] [--limit N] [--raw] [--json]",
+    "  edit <path> (--old A --new B [--all] | --edits-stdin) [--if-match <sha>] [--json]",
     "  grep <pattern> [path] [-C N] [-i] [--regex] [--include '*.md'] [--files-only] [--limit N]",
-    "  glob <pattern> [path] [--mtime] [--limit N]",
+    "  glob <pattern> [path] [--limit N] [--json]",
     "  mkdir <path> | mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
     "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
     "",
@@ -763,28 +762,22 @@ async function main() {
       let targetArg = "";
       let offset = "";
       let limit = "";
-      let endLine = "";
       let raw = false;
-      let outline = false;
       let asJSON = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if (a === "--offset" && i + 1 < args.length) offset = args[++i];
         else if (a === "--limit" && i + 1 < args.length) limit = args[++i];
-        else if ((a === "--end" || a === "--end-line") && i + 1 < args.length) endLine = args[++i];
         else if (a === "--raw") raw = true;
-        else if (a === "--outline") outline = true;
         else if (a === "--json") asJSON = true;
         else if (!targetArg) targetArg = a;
       }
-      if (!targetArg) throw new Error("Usage: stache read <path> [--offset N] [--limit N] [--end N] [--raw] [--outline] [--json]");
+      if (!targetArg) throw new Error("Usage: stache read <path> [--offset N] [--limit N] [--raw] [--json]");
       const t = splitTarget(targetArg);
       const qs = new URLSearchParams({ bucket: t.bucket, path: t.apiPath });
       if (!raw) qs.set("line_numbers", "1");
       if (offset) qs.set("offset", offset);
       if (limit) qs.set("limit", limit);
-      if (endLine) qs.set("end_line", endLine);
-      if (outline) qs.set("outline", "1");
       const { text, data } = await request(ACTIVE, "GET", "/api/fs/read?" + qs.toString());
       if (asJSON || !data) {
         console.log(text);
@@ -807,12 +800,7 @@ async function main() {
       let oldText;
       let newText;
       let replaceAll = false;
-      let startLine = 0;
-      let endLine = 0;
-      let insertMode = "";
-      let heading = "";
       let ifMatch;
-      let dryRun = false;
       let editsStdin = false;
       let asJSON = false;
       for (let i = 0; i < args.length; i++) {
@@ -820,37 +808,21 @@ async function main() {
         if (a === "--old" && i + 1 < args.length) oldText = args[++i];
         else if (a === "--new" && i + 1 < args.length) newText = args[++i];
         else if (a === "--all" || a === "--replace-all") replaceAll = true;
-        else if ((a === "--start" || a === "--start-line") && i + 1 < args.length) startLine = Number(args[++i]);
-        else if ((a === "--end" || a === "--end-line") && i + 1 < args.length) endLine = Number(args[++i]);
-        else if (a === "--append") insertMode = "bottom";
-        else if (a === "--prepend") insertMode = "top";
-        else if (a === "--after-heading" && i + 1 < args.length) {
-          insertMode = "after_heading";
-          heading = args[++i];
-        } else if ((a === "--if-match" || a === "--expected-sha256") && i + 1 < args.length) ifMatch = args[++i];
-        else if (a === "--dry-run") dryRun = true;
+        else if ((a === "--if-match" || a === "--expected-sha256") && i + 1 < args.length) ifMatch = args[++i];
         else if (a === "--edits-stdin") editsStdin = true;
         else if (a === "--json") asJSON = true;
         else if (!targetArg) targetArg = a;
       }
-      if (!targetArg) throw new Error("Usage: stache edit <path> --old A --new B [--all] [--if-match <sha>] [--dry-run]");
+      if (!targetArg) throw new Error("Usage: stache edit <path> (--old A --new B [--all] | --edits-stdin) [--if-match <sha>] [--json]");
       const t = splitTarget(targetArg);
-      const body = { bucket: t.bucket, path: t.apiPath, dry_run: dryRun };
+      const body = { bucket: t.bucket, path: t.apiPath };
       if (ifMatch !== undefined) body.expected_sha256 = ifMatch;
       if (editsStdin) {
         const parsed = JSON.parse(await readStdinText());
         body.edits = Array.isArray(parsed) ? parsed : parsed.edits;
-      } else if (insertMode) {
-        body.insert = insertMode;
-        if (heading) body.heading = heading;
-        body.new_text = newText !== undefined ? newText : await readStdinText();
-      } else if (startLine > 0) {
-        body.start_line = startLine;
-        if (endLine > 0) body.end_line = endLine;
-        body.new_text = newText !== undefined ? newText : await readStdinText();
       } else {
         if (oldText === undefined || newText === undefined) {
-          throw new Error("Provide --old and --new, --start/--end, --append/--prepend/--after-heading, or --edits-stdin");
+          throw new Error("Provide --old and --new, or --edits-stdin");
         }
         body.old_text = oldText;
         body.new_text = newText;
@@ -861,7 +833,7 @@ async function main() {
         console.log(text);
         break;
       }
-      console.error(`# ${data.dryRun ? "dry-run " : ""}${data.bucket}:${data.path} sha256=${data.sha256} applied=${data.applied} mode=${data.matchMode}`);
+      console.error(`# ${data.bucket}:${data.path} sha256=${data.sha256} applied=${data.applied} mode=${data.matchMode}`);
       if (data.diff) console.log(data.diff);
       break;
     }
@@ -932,20 +904,26 @@ async function main() {
       let pattern = "";
       let pathArg = "/";
       let limit = "";
-      let sortMtime = false;
+      let asJSON = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
-        if (a === "--mtime") sortMtime = true;
-        else if (a === "--limit" && i + 1 < args.length) limit = args[++i];
+        if (a === "--limit" && i + 1 < args.length) limit = args[++i];
+        else if (a === "--json") asJSON = true;
         else if (!pattern) pattern = a;
         else pathArg = a;
       }
-      if (!pattern) throw new Error("Usage: stache glob <pattern> [path] [--mtime] [--limit N]");
+      if (!pattern) throw new Error("Usage: stache glob <pattern> [path] [--limit N] [--json]");
       const t = splitTarget(pathArg, "/");
       const qs = new URLSearchParams({ bucket: t.bucket, path: t.apiPath, pattern });
       if (limit) qs.set("limit", limit);
-      if (sortMtime) qs.set("sort", "mtime");
-      console.log((await request(ACTIVE, "GET", "/api/fs/glob?" + qs.toString())).text);
+      const { text, data } = await request(ACTIVE, "GET", "/api/fs/glob?" + qs.toString());
+      if (asJSON || !data || !Array.isArray(data.files)) {
+        console.log(text);
+        break;
+      }
+      for (const f of data.files) {
+        console.log(`${f.updatedAt || ""}\t${f.size ?? 0}\t${f.path}`);
+      }
       break;
     }
     case "mkdir":

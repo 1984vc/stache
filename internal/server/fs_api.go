@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/search"
 	"github.com/1984vc/1984-stache/internal/store"
 	"github.com/1984vc/1984-stache/internal/textedit"
@@ -21,6 +23,40 @@ func apiPath(rel string) string {
 		return "/"
 	}
 	return "/" + rel
+}
+
+func encodeRelSegments(rel string) string {
+	clean := strings.Trim(strings.TrimSpace(rel), "/")
+	if clean == "" {
+		return ""
+	}
+	parts := strings.Split(clean, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (s *Server) workspaceURL(bucketSlug, rel string) string {
+	base := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/" + url.PathEscape(bucketSlug)
+	if enc := encodeRelSegments(rel); enc != "" {
+		return base + "/" + enc
+	}
+	return base
+}
+
+func (s *Server) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) string {
+	if b == nil || b.Store.ShareForPath(rel) == nil {
+		return ""
+	}
+	base := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/s/" + url.PathEscape(b.Slug)
+	if enc := encodeRelSegments(rel); enc != "" {
+		base += "/" + enc
+	}
+	if isDir && !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	return base
 }
 
 func parentAPIPath(rel string) *string {
@@ -47,6 +83,18 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "not_empty", "message": err.Error()})
 	case errors.Is(err, store.ErrNestedShare):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "nested_share", "message": err.Error()})
+	case errors.Is(err, store.ErrCaseCollision):
+		var cce *store.CaseCollisionError
+		if errors.As(err, &cce) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "case_collision",
+				"message":   cce.Error(),
+				"requested": cce.Requested,
+				"existing":  cce.Existing,
+			})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "case_collision", "message": err.Error()})
 	case errors.Is(err, store.ErrConflict):
 		var ce *store.ConflictError
 		if errors.As(err, &ce) {
@@ -104,13 +152,18 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 		sum := toShareSummaryForViewer(b, *found, isAdmin)
 		sh = &sum
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"bucket":  b.Slug,
 		"path":    apiPath(rel),
+		"url":     s.workspaceURL(b.Slug, rel),
 		"parent":  parentAPIPath(rel),
 		"share":   sh,
 		"entries": out,
-	})
+	}
+	if shareURL := s.shareURLForPath(b, rel, true); shareURL != "" {
+		resp["shareUrl"] = shareURL
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
@@ -142,10 +195,11 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 			shareInfo = &sum
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"bucket":      b.Slug,
 		"name":        st.Name,
 		"path":        st.Path,
+		"url":         s.workspaceURL(b.Slug, rel),
 		"type":        st.Type,
 		"size":        st.Size,
 		"contentType": st.ContentType,
@@ -153,7 +207,11 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 		"updatedAt":   st.ModTime,
 		"share":       st.Share,
 		"shareInfo":   shareInfo,
-	})
+	}
+	if shareURL := s.shareURLForPath(b, rel, st.Type == "dir"); shareURL != "" {
+		resp["shareUrl"] = shareURL
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleFSFileGet(w http.ResponseWriter, r *http.Request) {
@@ -222,15 +280,20 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 		s.collab.NotifyPath(b.Path, rel)
 	}
 	w.Header().Set("ETag", `"`+st.SHA256+`"`)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"bucket": b.Slug,
+		"url":    s.workspaceURL(b.Slug, rel),
 		"file": map[string]any{
 			"path":        st.Path,
 			"size":        st.Size,
 			"sha256":      st.SHA256,
 			"contentType": st.ContentType,
 		},
-	})
+	}
+	if shareURL := s.shareURLForPath(b, rel, false); shareURL != "" {
+		resp["shareUrl"] = shareURL
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
@@ -254,25 +317,26 @@ func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	endLine, _ := strconv.Atoi(q.Get("end_line"))
-	maxBytes, _ := strconv.Atoi(q.Get("max_bytes"))
 	lineNumbers := q.Get("line_numbers") == "1" || strings.EqualFold(q.Get("line_numbers"), "true")
 	outline := q.Get("outline") == "1" || strings.EqualFold(q.Get("outline"), "true")
 
 	res := textedit.ReadWindow(data, textedit.ReadOptions{
 		Offset:      offset,
 		Limit:       limit,
-		EndLine:     endLine,
-		MaxBytes:    maxBytes,
 		LineNumbers: lineNumbers,
+		AutoOutline: textedit.IsMarkdownPath(rel),
 		Outline:     outline,
 	})
 	resp := map[string]any{
 		"bucket":      b.Slug,
 		"path":        "/" + rel,
+		"url":         s.workspaceURL(b.Slug, rel),
 		"sha256":      res.SHA256,
 		"size":        res.Size,
 		"contentType": store.ContentTypeFor(rel),
+	}
+	if shareURL := s.shareURLForPath(b, rel, false); shareURL != "" {
+		resp["shareUrl"] = shareURL
 	}
 	if res.Binary {
 		resp["binary"] = true
@@ -301,13 +365,8 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 		OldText        string          `json:"old_text"`
 		NewText        string          `json:"new_text"`
 		ReplaceAll     bool            `json:"replace_all"`
-		StartLine      int             `json:"start_line"`
-		EndLine        int             `json:"end_line"`
-		Insert         string          `json:"insert"`
-		Heading        string          `json:"heading"`
 		Edits          []textedit.Edit `json:"edits"`
 		ExpectedSHA256 *string         `json:"expected_sha256"`
-		DryRun         bool            `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": "invalid json"})
@@ -319,21 +378,17 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	edits := body.Edits
-	if len(edits) == 0 && (body.OldText != "" || body.StartLine != 0 || body.EndLine != 0 || strings.TrimSpace(body.Insert) != "") {
+	if len(edits) == 0 && body.OldText != "" {
 		edits = []textedit.Edit{{
 			OldText:    body.OldText,
 			NewText:    body.NewText,
 			ReplaceAll: body.ReplaceAll,
-			StartLine:  body.StartLine,
-			EndLine:    body.EndLine,
-			Insert:     body.Insert,
-			Heading:    body.Heading,
 		}}
 	}
 	if len(edits) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":   "bad_request",
-			"message": "provide old_text/new_text, start_line/end_line, insert, or edits[]",
+			"message": "provide old_text/new_text or edits[]",
 		})
 		return
 	}
@@ -373,7 +428,7 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	before := string(raw)
-	applied, err := textedit.ApplyEdits(before, edits, body.ExpectedSHA256 != nil)
+	applied, err := textedit.ApplyEdits(before, edits)
 	if err != nil {
 		if ee, ok := textedit.IsEditError(err); ok {
 			status := http.StatusBadRequest
@@ -400,27 +455,6 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	diff := textedit.UnifiedDiff("/"+rel, before, applied.Content, 3)
-	if body.DryRun {
-		st, err := b.Store.Stat(rel)
-		if err != nil {
-			writeStoreError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"bucket":       b.Slug,
-			"path":         "/" + rel,
-			"sha256":       st.SHA256,
-			"size":         len(applied.Content),
-			"totalLines":   applied.TotalLines,
-			"applied":      applied.Applied,
-			"replacements": applied.Replacements,
-			"matchMode":    applied.MatchMode,
-			"diff":         diff,
-			"dryRun":       true,
-		})
-		return
-	}
-
 	if err := tx.WriteFile(rel, []byte(applied.Content)); err != nil {
 		writeStoreError(w, err)
 		return
@@ -436,9 +470,10 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 		s.collab.NotifyPath(b.Path, rel)
 	}
 	w.Header().Set("ETag", `"`+st.SHA256+`"`)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"bucket":       b.Slug,
 		"path":         "/" + rel,
+		"url":          s.workspaceURL(b.Slug, rel),
 		"sha256":       st.SHA256,
 		"size":         st.Size,
 		"totalLines":   applied.TotalLines,
@@ -447,7 +482,11 @@ func (s *Server) handleFSEdit(w http.ResponseWriter, r *http.Request) {
 		"matchMode":    applied.MatchMode,
 		"diff":         diff,
 		"file":         st,
-	})
+	}
+	if shareURL := s.shareURLForPath(b, rel, false); shareURL != "" {
+		resp["shareUrl"] = shareURL
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleFSGlob(w http.ResponseWriter, r *http.Request) {
@@ -464,25 +503,30 @@ func (s *Server) handleFSGlob(w http.ResponseWriter, r *http.Request) {
 		pattern = "**/*"
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	sortByMtime := strings.EqualFold(r.URL.Query().Get("sort"), "mtime")
-	matches, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
-		BasePath:    rel,
-		Pattern:     pattern,
-		Limit:       limit,
-		SortByMtime: sortByMtime,
+	entries, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
+		BasePath: rel,
+		Pattern:  pattern,
+		Limit:    limit,
+		Sort:     r.URL.Query().Get("sort"),
 	})
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	if matches == nil {
-		matches = []string{}
+	files := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		files = append(files, map[string]any{
+			"path":      e.Path,
+			"size":      e.Size,
+			"updatedAt": e.UpdatedAt,
+			"url":       s.workspaceURL(b.Slug, strings.TrimPrefix(e.Path, "/")),
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bucket":    b.Slug,
 		"path":      apiPath(rel),
 		"pattern":   pattern,
-		"matches":   matches,
+		"files":     files,
 		"truncated": truncated,
 	})
 }
@@ -505,7 +549,7 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publishWatch(b.Slug, rel, "mkdir", "", actorFromIdentity(id))
-	writeJSON(w, http.StatusCreated, map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel)})
+	writeJSON(w, http.StatusCreated, map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel), "url": s.workspaceURL(b.Slug, rel)})
 }
 
 func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
@@ -553,7 +597,7 @@ func (s *Server) handleFSMove(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishWatch(src.Slug, from, "delete", "", actorFromIdentity(dstID))
 	s.publishWatch(dst.Slug, to, "move", "", actorFromIdentity(dstID))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to), "url": s.workspaceURL(dst.Slug, to)})
 }
 
 func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
@@ -595,7 +639,7 @@ func (s *Server) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publishWatch(dst.Slug, to, "copy", "", actorFromIdentity(dstID))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to), "url": s.workspaceURL(dst.Slug, to)})
 }
 
 func (s *Server) handleFSDelete(w http.ResponseWriter, r *http.Request) {

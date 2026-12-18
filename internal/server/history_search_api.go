@@ -10,6 +10,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/history"
 	"github.com/1984vc/1984-stache/internal/search"
 	"github.com/1984vc/1984-stache/internal/store"
+	"github.com/1984vc/1984-stache/internal/textedit"
 )
 
 func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +119,125 @@ func (s *Server) handleHistoryShow(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleHistoryDiff(w http.ResponseWriter, r *http.Request) {
+	b, _, ok := s.requireBucketAdminManagement(w, r, bucketFromQuery(r))
+	if !ok {
+		return
+	}
+	if b.History == nil || !b.History.Enabled() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history_disabled"})
+		return
+	}
+	rel, err := store.CleanPath(r.URL.Query().Get("path"), false)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	fromSHA := strings.TrimSpace(r.URL.Query().Get("from_sha"))
+	toSHA := strings.TrimSpace(r.URL.Query().Get("to_sha"))
+	ctx := r.Context()
+
+	var before, after []byte
+	var fromLabel, toLabel string
+	if toSHA == "" {
+		data, rerr := b.Store.ReadFileAdmin(rel)
+		if rerr != nil {
+			writeStoreError(w, rerr)
+			return
+		}
+		after = data
+		toLabel = "working"
+		if fromSHA != "" {
+			sha, rerr := b.History.ResolveCommit(ctx, fromSHA)
+			if rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+				return
+			}
+			fromLabel = sha
+			if old, found, rerr := b.History.ShowOptional(ctx, sha, rel); rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+				return
+			} else if found {
+				before = old
+			}
+		} else {
+			sha, rerr := b.History.LatestCommitForPath(ctx, rel)
+			if rerr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": rerr.Error()})
+				return
+			}
+			if sha != "" {
+				fromLabel = sha
+				if old, found, rerr := b.History.ShowOptional(ctx, sha, rel); rerr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": rerr.Error()})
+					return
+				} else if found {
+					before = old
+				}
+			}
+		}
+	} else {
+		toCommit, rerr := b.History.ResolveCommit(ctx, toSHA)
+		if rerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+			return
+		}
+		toLabel = toCommit
+		data, found, rerr := b.History.ShowOptional(ctx, toCommit, rel)
+		if rerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+			return
+		}
+		if !found {
+			writeStoreError(w, store.ErrNotFound)
+			return
+		}
+		after = data
+		if fromSHA != "" {
+			fromCommit, rerr := b.History.ResolveCommit(ctx, fromSHA)
+			if rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+				return
+			}
+			fromLabel = fromCommit
+			if old, found, rerr := b.History.ShowOptional(ctx, fromCommit, rel); rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request", "message": rerr.Error()})
+				return
+			} else if found {
+				before = old
+			}
+		} else {
+			parent, has, rerr := b.History.ParentCommit(ctx, toCommit)
+			if rerr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": rerr.Error()})
+				return
+			}
+			if has {
+				fromLabel = parent
+				if old, found, rerr := b.History.ShowOptional(ctx, parent, rel); rerr != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal", "message": rerr.Error()})
+					return
+				} else if found {
+					before = old
+				}
+			}
+		}
+	}
+	if textedit.IsBinary(before) || textedit.IsBinary(after) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "binary_file", "message": "Text diff is not available for binary files."})
+		return
+	}
+	diff := textedit.UnifiedDiff("/"+rel, string(before), string(after), 3)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bucket":  b.Slug,
+		"path":    "/" + rel,
+		"url":     s.workspaceURL(b.Slug, rel),
+		"fromSha": fromLabel,
+		"toSha":   toLabel,
+		"diff":    diff,
+	})
 }
 
 func (s *Server) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {

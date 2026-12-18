@@ -130,6 +130,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
+		instructions := fmt.Sprintf("This Stache server is %s (%s).\n", h.cfg.InstanceName, h.cfg.PublicOrigin) +
+			"- Buckets are independent git-backed filesystems. Call list_buckets first, or pass a full Stache URL or bucket:/path directly in path.\n" +
+			"- Files: read_file (line-numbered, auto-outlines long Markdown, supports git sha), edit_file (atomic single or multi-hunk search-and-replace with unified diff), write_file (CAS), glob_files (newest first with metadata), grep_files, file_history (log + diff).\n" +
+			"- Apps & data: SQLite files live alongside HTML apps; call get_guide (topic: \"apps\") or read stache://guides/apps before building an interactive app, dashboard, or CRM.\n" +
+			"- Raw downloads & directory sync: GET /api/fs/file streams raw bytes; GET /cli provides clone/pull/push/status.\n" +
+			"- Feedback: if you hit Stache errors or friction, save Markdown to /feedback/YYYYDDMM-[summary].md."
 		writeJSON(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -140,7 +146,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"resources": map[string]any{},
 				},
 				"serverInfo":   map[string]any{"name": "stache", "title": h.cfg.InstanceName, "version": version.Version},
-				"instructions": fmt.Sprintf("This Stache server is %s (%s). ", h.cfg.InstanceName, h.cfg.PublicOrigin) + "Stache is a set of independent filesystem buckets (for example team and mdp). Every filesystem, share, state, search, history, SQLite and JavaScript tool is scoped to one bucket; only mv/cp can cross buckets and only when the caller is an admin of both. Use list_buckets first, then pass bucket on each call. Inside a bucket, use ls/stat/read_file/write_file/edit_file/glob_files/grep_files, sqlite_query/sqlite_exec/sqlite_batch/sqlite_diff/sqlite_schema, run_js, get_context (loads folder AGENTS.md instructions for a path), share_directory/share_file/update_share/unshare_directory, and state/comments tools. Use GET /api/fs/watch (SSE) or the app starter kit EventSource listener for live updates. Files can also be downloaded raw over HTTP with GET or HEAD /api/fs/file?bucket=...&path=... (exact bytes, Content-Type, ETag, Range; Bearer token or viewer/session cookie; public shares on the content origin need no auth) or /s/<bucket>/<path>?raw=1; prefer raw HTTP downloads for large or binary files instead of read_file JSON. For directory sync, save GET /cli as stache.mjs and use clone/pull/push/status (GET /api/fs/tree manifest + POST /api/fs/sync atomic delta guarded by expected_revision; push fails with 409 if upstream changed so you pull/merge first). Share slugs are internal API keys; omit slug when creating shares unless the user explicitly asks for one — Stache auto-generates a unique slug with a 12-char base36 suffix. Per-stache metadata lives in the bucket's hidden .stache/share.json (readable by bucket admins); set its `file` field (or use share_file / share_directory with a file path) to share a single file only so siblings stay private. When building an interactive HTML + SQLite app, dashboard, CRM, tracker, or viewer in Stache, call get_guide (topic: \"apps\") or read MCP resource stache://guides/apps first for the zero-build single-file architecture, auth/CSRF/CAS rules, and copy-pasteable CSS+JS starter kit. If you have feedback on Stache (errors you ran into or things to improve), save it as Markdown to /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if it does not exist).",
+				"instructions": instructions,
 			},
 		})
 	case "ping":
@@ -192,7 +198,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case "tools/list":
-		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}})
+		writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": h.toolDefinitionsFor(actor)}})
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -392,12 +398,59 @@ func (h *Handler) resolveBucketSlug(actor *Actor, slug string) (string, error) {
 	return "", errors.New("bucket is required")
 }
 
+func parsePathInput(cfg config.Config, bucketArg, pathArg string) (string, string, error) {
+	bucketArg = strings.TrimSpace(bucketArg)
+	pathArg = strings.TrimSpace(pathArg)
+	if strings.HasPrefix(pathArg, "http://") || strings.HasPrefix(pathArg, "https://") {
+		u, err := url.Parse(pathArg)
+		if err != nil || u.Host == "" {
+			return "", "", fmt.Errorf("invalid URL in path: %q", pathArg)
+		}
+		matchesPublic := cfg.PublicHost() != "" && config.MatchHost(u.Host, cfg.PublicHost(), cfg.PublicScheme())
+		matchesContent := cfg.ContentHost() != "" && config.MatchHost(u.Host, cfg.ContentHost(), cfg.ContentScheme())
+		if !matchesPublic && !matchesContent {
+			return "", "", fmt.Errorf("url host %q does not match this server (%q / %q); route this call to the matching Stache MCP server", u.Host, cfg.PublicHost(), cfg.InstanceName)
+		}
+		p := strings.TrimPrefix(u.Path, "/")
+		if p == "s" || strings.HasPrefix(p, "s/") {
+			p = strings.TrimPrefix(p, "s")
+			p = strings.TrimPrefix(p, "/")
+		}
+		if p == "" {
+			return "", "", fmt.Errorf("url %q does not include a bucket path", pathArg)
+		}
+		var urlBucket, urlRel string
+		if idx := strings.Index(p, "/"); idx >= 0 {
+			urlBucket = p[:idx]
+			urlRel = "/" + strings.TrimLeft(p[idx+1:], "/")
+		} else {
+			urlBucket = p
+			urlRel = "/"
+		}
+		if bucketArg != "" && !strings.EqualFold(bucketArg, urlBucket) {
+			return "", "", fmt.Errorf("bucket %q does not match URL bucket %q", bucketArg, urlBucket)
+		}
+		return urlBucket, urlRel, nil
+	}
+	if bucketArg == "" {
+		if idx := strings.Index(pathArg, ":/"); idx > 0 && !strings.Contains(pathArg[:idx], "/") {
+			return strings.TrimSpace(pathArg[:idx]), pathArg[idx+1:], nil
+		}
+	}
+	return bucketArg, pathArg, nil
+}
+
 func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoot, write bool) (*buckets.Bucket, string, bool, error) {
-	resolved, err := h.resolveBucketSlug(actor, slug)
+	parsedBucket, parsedPath, err := parsePathInput(h.cfg, slug, rawPath)
+	if err != nil {
+		return nil, "", false, err
+	}
+	resolved, err := h.resolveBucketSlug(actor, parsedBucket)
 	if err != nil {
 		return nil, "", false, err
 	}
 	slug = resolved
+	rawPath = parsedPath
 	b := h.buckets.Get(strings.ToLower(slug))
 	if b == nil {
 		return nil, "", false, fmt.Errorf("bucket %q not found", slug)
@@ -494,6 +547,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 				"path":     "/" + ce.Path,
 				"expected": ce.Expected,
 				"actual":   ce.Actual,
+			}, true
+		}
+		var cce *store.CaseCollisionError
+		if errors.As(err, &cce) {
+			return map[string]any{
+				"error":     "case_collision",
+				"message":   cce.Error(),
+				"requested": cce.Requested,
+				"existing":  cce.Existing,
 			}, true
 		}
 		return map[string]any{"error": err.Error()}, true
@@ -593,7 +655,17 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		for _, f := range h.agentsHint(actor, b, rel) {
 			hint = append(hint, f)
 		}
-		return map[string]any{"bucket": b.Slug, "path": apiPath(rel), "entries": entries, "contextFiles": hint}, false
+		out := map[string]any{
+			"bucket":       b.Slug,
+			"path":         apiPath(rel),
+			"url":          h.workspaceURL(b.Slug, rel),
+			"entries":      entries,
+			"contextFiles": hint,
+		}
+		if shareURL := h.shareURLForPath(b, rel, true); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "stat":
 		var a struct {
@@ -614,7 +686,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "stat": st}, false
+		out := map[string]any{
+			"bucket": b.Slug,
+			"url":    h.workspaceURL(b.Slug, rel),
+			"stat":   st,
+		}
+		if shareURL := h.shareURLForPath(b, rel, st.Type == "dir"); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "mkdir":
 		var a struct {
@@ -630,7 +710,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			return fail(err)
 		}
 		h.publishEvent(actor, b.Slug, rel, "mkdir", "")
-		return map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel)}, false
+		return map[string]any{"bucket": b.Slug, "created": true, "path": apiPath(rel), "url": h.workspaceURL(b.Slug, rel)}, false
 
 	case "mv":
 		var a struct {
@@ -671,7 +751,18 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		h.publishEvent(actor, src.Slug, from, "delete", "")
 		h.publishEvent(actor, dst.Slug, to, "move", "")
-		return map[string]any{"moved": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)}, false
+		out := map[string]any{
+			"moved":       true,
+			"from_bucket": src.Slug,
+			"to_bucket":   dst.Slug,
+			"from":        apiPath(from),
+			"to":          apiPath(to),
+			"url":         h.workspaceURL(dst.Slug, to),
+		}
+		if shareURL := h.shareURLForPath(dst, to, dst.Store.IsDir(to)); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "cp":
 		var a struct {
@@ -707,7 +798,18 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			return fail(err)
 		}
 		h.publishEvent(actor, dst.Slug, to, "copy", "")
-		return map[string]any{"copied": true, "from_bucket": src.Slug, "to_bucket": dst.Slug, "from": apiPath(from), "to": apiPath(to)}, false
+		out := map[string]any{
+			"copied":      true,
+			"from_bucket": src.Slug,
+			"to_bucket":   dst.Slug,
+			"from":        apiPath(from),
+			"to":          apiPath(to),
+			"url":         h.workspaceURL(dst.Slug, to),
+		}
+		if shareURL := h.shareURLForPath(dst, to, dst.Store.IsDir(to)); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "rm":
 		var a struct {
@@ -733,47 +835,82 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 
 	case "read_file":
 		var a struct {
-			Bucket      string `json:"bucket"`
-			Path        string `json:"path"`
-			Offset      int    `json:"offset"`
-			Limit       int    `json:"limit"`
-			EndLine     int    `json:"end_line"`
-			MaxBytes    int    `json:"max_bytes"`
-			LineNumbers *bool  `json:"line_numbers"`
-			Outline     bool   `json:"outline"`
+			Bucket string `json:"bucket"`
+			Path   string `json:"path"`
+			Offset int    `json:"offset"`
+			Limit  int    `json:"limit"`
+			SHA    string `json:"sha"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, rel, isAdmin, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, false)
-		if err != nil {
-			return fail(err)
-		}
-		var data []byte
-		if isAdmin {
-			data, err = b.Store.ReadFileAdmin(rel)
+		var (
+			b           *buckets.Bucket
+			rel         string
+			data        []byte
+			resolvedSHA string
+			err         error
+		)
+		if strings.TrimSpace(a.SHA) != "" {
+			parsedBucket, parsedPath, perr := parsePathInput(h.cfg, a.Bucket, a.Path)
+			if perr != nil {
+				return fail(perr)
+			}
+			b, err = h.requireBucketManager(actor, parsedBucket)
+			if err != nil {
+				return fail(err)
+			}
+			if b.History == nil || !b.History.Enabled() {
+				return fail(errors.New("git history is disabled"))
+			}
+			rel, err = store.CleanPath(parsedPath, false)
+			if err != nil {
+				return fail(err)
+			}
+			resolvedSHA, err = b.History.ResolveCommit(ctx, a.SHA)
+			if err != nil {
+				return fail(err)
+			}
+			var found bool
+			data, found, err = b.History.ShowOptional(ctx, resolvedSHA, rel)
+			if err != nil {
+				return fail(err)
+			}
+			if !found {
+				return fail(store.ErrNotFound)
+			}
 		} else {
-			data, err = b.Store.ReadFile(rel)
-		}
-		if err != nil {
-			return fail(err)
-		}
-		lineNumbers := true
-		if a.LineNumbers != nil {
-			lineNumbers = *a.LineNumbers
+			var isAdmin bool
+			b, rel, isAdmin, err = h.requirePathAccess(actor, a.Bucket, a.Path, false, false)
+			if err != nil {
+				return fail(err)
+			}
+			if isAdmin {
+				data, err = b.Store.ReadFileAdmin(rel)
+			} else {
+				data, err = b.Store.ReadFile(rel)
+			}
+			if err != nil {
+				return fail(err)
+			}
 		}
 		res := textedit.ReadWindow(data, textedit.ReadOptions{
 			Offset:      a.Offset,
 			Limit:       a.Limit,
-			EndLine:     a.EndLine,
-			MaxBytes:    a.MaxBytes,
-			LineNumbers: lineNumbers,
-			Outline:     a.Outline,
+			LineNumbers: true,
+			AutoOutline: textedit.IsMarkdownPath(rel),
 		})
 		out := map[string]any{
 			"bucket":      b.Slug,
 			"path":        "/" + rel,
+			"url":         h.workspaceURL(b.Slug, rel),
 			"sha256":      res.SHA256,
 			"size":        res.Size,
 			"contentType": store.ContentTypeFor(rel),
+		}
+		if resolvedSHA != "" {
+			out["sha"] = resolvedSHA
+		}
+		if shareURL := h.shareURLForPath(b, rel, false); shareURL != "" {
+			out["shareUrl"] = shareURL
 		}
 		if res.Binary {
 			out["binary"] = true
@@ -790,6 +927,77 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		out["content"] = res.Content
 		if len(res.Headings) > 0 {
 			out["headings"] = res.Headings
+		}
+		return out, false
+
+	case "file_history":
+		var a struct {
+			Bucket  string `json:"bucket"`
+			Path    string `json:"path"`
+			FromSHA string `json:"from_sha"`
+			ToSHA   string `json:"to_sha"`
+			Limit   int    `json:"limit"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
+		if err != nil {
+			return fail(err)
+		}
+		b, err := h.requireBucketManager(actor, parsedBucket)
+		if err != nil {
+			return fail(err)
+		}
+		if b.History == nil || !b.History.Enabled() {
+			return fail(errors.New("git history is disabled"))
+		}
+		rel, err := store.CleanPath(parsedPath, false)
+		if err != nil {
+			return fail(err)
+		}
+		if strings.TrimSpace(a.FromSHA) == "" && strings.TrimSpace(a.ToSHA) == "" {
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 15
+			}
+			if limit > 50 {
+				limit = 50
+			}
+			commits, err := b.History.Log(ctx, rel, limit)
+			if err != nil {
+				return fail(err)
+			}
+			out := map[string]any{
+				"bucket":  b.Slug,
+				"path":    "/" + rel,
+				"url":     h.workspaceURL(b.Slug, rel),
+				"commits": commits,
+			}
+			if shareURL := h.shareURLForPath(b, rel, false); shareURL != "" {
+				out["shareUrl"] = shareURL
+			}
+			return out, false
+		}
+		before, after, fromLabel, toLabel, err := resolveFileDiff(ctx, b, rel, a.FromSHA, a.ToSHA)
+		if err != nil {
+			return fail(err)
+		}
+		if textedit.IsBinary(before) || textedit.IsBinary(after) {
+			return fail(errors.New("cannot diff binary file"))
+		}
+		if toLabel == "" {
+			toLabel = "working"
+		}
+		diff := textedit.UnifiedDiff("/"+rel, string(before), string(after), 3)
+		out := map[string]any{
+			"bucket":  b.Slug,
+			"path":    "/" + rel,
+			"url":     h.workspaceURL(b.Slug, rel),
+			"fromSha": fromLabel,
+			"toSha":   toLabel,
+			"diff":    diff,
+		}
+		if shareURL := h.shareURLForPath(b, rel, false); shareURL != "" {
+			out["shareUrl"] = shareURL
 		}
 		return out, false
 
@@ -812,7 +1020,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		h.publishEvent(actor, b.Slug, rel, "write", st.SHA256)
 		h.notifyExternalWrite(b, rel)
-		return map[string]any{"bucket": b.Slug, "file": st}, false
+		out := map[string]any{
+			"bucket": b.Slug,
+			"url":    h.workspaceURL(b.Slug, rel),
+			"file":   st,
+		}
+		if shareURL := h.shareURLForPath(b, rel, false); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "edit_file":
 		var a struct {
@@ -821,13 +1037,8 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			OldText        string          `json:"old_text"`
 			NewText        string          `json:"new_text"`
 			ReplaceAll     bool            `json:"replace_all"`
-			StartLine      int             `json:"start_line"`
-			EndLine        int             `json:"end_line"`
-			Insert         string          `json:"insert"`
-			Heading        string          `json:"heading"`
 			Edits          []textedit.Edit `json:"edits"`
 			ExpectedSHA256 *string         `json:"expected_sha256"`
-			DryRun         bool            `json:"dry_run"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
@@ -835,19 +1046,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			return fail(err)
 		}
 		edits := a.Edits
-		if len(edits) == 0 && (a.OldText != "" || a.StartLine != 0 || a.EndLine != 0 || strings.TrimSpace(a.Insert) != "") {
+		if len(edits) == 0 && a.OldText != "" {
 			edits = []textedit.Edit{{
 				OldText:    a.OldText,
 				NewText:    a.NewText,
 				ReplaceAll: a.ReplaceAll,
-				StartLine:  a.StartLine,
-				EndLine:    a.EndLine,
-				Insert:     a.Insert,
-				Heading:    a.Heading,
 			}}
 		}
 		if len(edits) == 0 {
-			return fail(errors.New("provide old_text/new_text, start_line/end_line, insert, or edits[]"))
+			return fail(errors.New("provide old_text/new_text or edits[]"))
 		}
 		tx := b.Store.BeginTx()
 		if a.ExpectedSHA256 != nil {
@@ -871,7 +1078,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			}
 		}
 		before := string(raw)
-		applied, err := textedit.ApplyEdits(before, edits, a.ExpectedSHA256 != nil)
+		applied, err := textedit.ApplyEdits(before, edits)
 		if err != nil {
 			if ee, ok := textedit.IsEditError(err); ok {
 				res := map[string]any{"error": ee.Code, "message": ee.Message}
@@ -886,24 +1093,6 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			return fail(err)
 		}
 		diff := textedit.UnifiedDiff("/"+rel, before, applied.Content, 3)
-		if a.DryRun {
-			st, err := b.Store.Stat(rel)
-			if err != nil {
-				return fail(err)
-			}
-			return map[string]any{
-				"bucket":       b.Slug,
-				"path":         "/" + rel,
-				"sha256":       st.SHA256,
-				"size":         len(applied.Content),
-				"totalLines":   applied.TotalLines,
-				"applied":      applied.Applied,
-				"replacements": applied.Replacements,
-				"matchMode":    applied.MatchMode,
-				"diff":         diff,
-				"dryRun":       true,
-			}, false
-		}
 		if err := tx.WriteFile(rel, []byte(applied.Content)); err != nil {
 			return fail(err)
 		}
@@ -914,9 +1103,10 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		st := stats[0]
 		h.publishEvent(actor, b.Slug, rel, "edit", st.SHA256)
 		h.notifyExternalWrite(b, rel)
-		return map[string]any{
+		out := map[string]any{
 			"bucket":       b.Slug,
 			"path":         "/" + rel,
+			"url":          h.workspaceURL(b.Slug, rel),
 			"sha256":       st.SHA256,
 			"size":         st.Size,
 			"totalLines":   applied.TotalLines,
@@ -925,7 +1115,11 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			"matchMode":    applied.MatchMode,
 			"diff":         diff,
 			"file":         st,
-		}, false
+		}
+		if shareURL := h.shareURLForPath(b, rel, false); shareURL != "" {
+			out["shareUrl"] = shareURL
+		}
+		return out, false
 
 	case "glob_files":
 		var a struct {
@@ -936,23 +1130,36 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			Sort    string `json:"sort"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
 		if err != nil {
 			return fail(err)
 		}
-		if err := h.checkScopedBasePath(actor, a.Path); err != nil {
+		b, err := h.requireBucket(actor, parsedBucket)
+		if err != nil {
 			return fail(err)
 		}
-		matches, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
-			BasePath:    a.Path,
-			Pattern:     a.Pattern,
-			Limit:       a.Limit,
-			SortByMtime: strings.EqualFold(a.Sort, "mtime"),
+		if err := h.checkScopedBasePath(actor, parsedPath); err != nil {
+			return fail(err)
+		}
+		entries, truncated, err := search.GlobWithOptions(b.Store, search.GlobOptions{
+			BasePath: parsedPath,
+			Pattern:  a.Pattern,
+			Limit:    a.Limit,
+			Sort:     a.Sort,
 		})
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"bucket": b.Slug, "matches": matches, "truncated": truncated}, false
+		files := make([]map[string]any, 0, len(entries))
+		for _, e := range entries {
+			files = append(files, map[string]any{
+				"path":      e.Path,
+				"size":      e.Size,
+				"updatedAt": e.UpdatedAt,
+				"url":       h.workspaceURL(b.Slug, strings.TrimPrefix(e.Path, "/")),
+			})
+		}
+		return map[string]any{"bucket": b.Slug, "files": files, "truncated": truncated}, false
 
 	case "grep_files":
 		var a struct {
@@ -967,11 +1174,15 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			FilesOnly     bool   `json:"files_only"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucket(actor, a.Bucket)
+		parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
 		if err != nil {
 			return fail(err)
 		}
-		if err := h.checkScopedBasePath(actor, a.Path); err != nil {
+		b, err := h.requireBucket(actor, parsedBucket)
+		if err != nil {
+			return fail(err)
+		}
+		if err := h.checkScopedBasePath(actor, parsedPath); err != nil {
 			return fail(err)
 		}
 		cs := true
@@ -980,7 +1191,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		matches, truncated, err := search.Grep(ctx, b.Store, search.GrepOptions{
 			Pattern:       a.Pattern,
-			BasePath:      a.Path,
+			BasePath:      parsedPath,
 			Include:       a.Include,
 			CaseSensitive: cs,
 			Literal:       a.Literal,
@@ -1038,14 +1249,18 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		if strings.TrimSpace(a.SHA) != "" {
-			b, err := h.requireBucketManager(actor, a.Bucket)
+			parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
+			if err != nil {
+				return fail(err)
+			}
+			b, err := h.requireBucketManager(actor, parsedBucket)
 			if err != nil {
 				return fail(err)
 			}
 			if b.History == nil || !b.History.Enabled() {
 				return fail(errors.New("git history is disabled"))
 			}
-			rel, err := store.CleanPath(a.Path, false)
+			rel, err := store.CleanPath(parsedPath, false)
 			if err != nil {
 				return fail(err)
 			}
@@ -1075,18 +1290,27 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 
 	case "sqlite_exec":
 		var a struct {
-			Bucket         string  `json:"bucket"`
-			Path           string  `json:"path"`
-			SQL            string  `json:"sql"`
-			Params         []any   `json:"params"`
-			Create         bool    `json:"create"`
-			ExpectedSHA256 *string `json:"expected_sha256"`
-			ForeignKeys    *bool   `json:"foreign_keys"`
+			Bucket         string               `json:"bucket"`
+			Path           string               `json:"path"`
+			SQL            string               `json:"sql"`
+			Params         []any                `json:"params"`
+			Statements     []sqlitefs.Statement `json:"statements"`
+			Create         bool                 `json:"create"`
+			ExpectedSHA256 *string              `json:"expected_sha256"`
+			ForeignKeys    *bool                `json:"foreign_keys"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		b, rel, _, err := h.requirePathAccess(actor, a.Bucket, a.Path, false, true)
 		if err != nil {
 			return fail(err)
+		}
+		if len(a.Statements) > 0 {
+			res, err := sqlitefs.Batch(ctx, b.Store, rel, a.Statements, a.Create, a.ExpectedSHA256, sqlitefs.ExecOptions{ForeignKeys: a.ForeignKeys})
+			if err != nil {
+				return fail(err)
+			}
+			h.publishEvent(actor, b.Slug, rel, "sqlite_batch", res.SHA256)
+			return res, false
 		}
 		res, err := sqlitefs.ExecWithOptions(ctx, b.Store, rel, a.SQL, a.Params, a.Create, a.ExpectedSHA256, sqlitefs.ExecOptions{ForeignKeys: a.ForeignKeys})
 		if err != nil {
@@ -1127,18 +1351,22 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			IncludeSchema *bool    `json:"include_schema"`
 		}
 		_ = json.Unmarshal(rawArgs, &a)
-		b, err := h.requireBucketManager(actor, a.Bucket)
+		parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
+		if err != nil {
+			return fail(err)
+		}
+		b, err := h.requireBucketManager(actor, parsedBucket)
 		if err != nil {
 			return fail(err)
 		}
 		if b.History == nil || !b.History.Enabled() {
 			return fail(errors.New("git history is disabled"))
 		}
-		rel, err := store.CleanPath(a.Path, false)
+		rel, err := store.CleanPath(parsedPath, false)
 		if err != nil {
 			return fail(err)
 		}
-		before, after, fromLabel, toLabel, err := resolveSQLiteDiff(ctx, b, rel, a.FromSHA, a.ToSHA)
+		before, after, fromLabel, toLabel, err := resolveFileDiff(ctx, b, rel, a.FromSHA, a.ToSHA)
 		if err != nil {
 			return fail(err)
 		}
@@ -1163,14 +1391,18 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		}
 		_ = json.Unmarshal(rawArgs, &a)
 		if strings.TrimSpace(a.SHA) != "" {
-			b, err := h.requireBucketManager(actor, a.Bucket)
+			parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, a.Path)
+			if err != nil {
+				return fail(err)
+			}
+			b, err := h.requireBucketManager(actor, parsedBucket)
 			if err != nil {
 				return fail(err)
 			}
 			if b.History == nil || !b.History.Enabled() {
 				return fail(errors.New("git history is disabled"))
 			}
-			rel, err := store.CleanPath(a.Path, false)
+			rel, err := store.CleanPath(parsedPath, false)
 			if err != nil {
 				return fail(err)
 			}
@@ -1250,15 +1482,19 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if actorScoped(actor) {
 			return fail(errors.New("forbidden: scoped tokens cannot manage shares or state"))
 		}
-		b, err := h.requireBucket(actor, a.Bucket)
-		if err != nil {
-			return fail(err)
-		}
 		if a.Path == nil {
 			return fail(errors.New("path is required"))
 		}
+		parsedBucket, parsedPath, err := parsePathInput(h.cfg, a.Bucket, *a.Path)
+		if err != nil {
+			return fail(err)
+		}
+		b, err := h.requireBucket(actor, parsedBucket)
+		if err != nil {
+			return fail(err)
+		}
 		if a.Slug == nil || strings.TrimSpace(*a.Slug) == "" {
-			target, err := store.ResolveShareTarget(*a.Path, a.File)
+			target, err := store.ResolveShareTarget(parsedPath, a.File)
 			if err != nil {
 				return fail(err)
 			}
@@ -1267,7 +1503,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		} else if other, existing := h.buckets.FindShare(strings.TrimSpace(*a.Slug)); existing != nil && other != nil && other.Slug != b.Slug {
 			return fail(fmt.Errorf("share slug %q already exists in bucket %q", *a.Slug, other.Slug))
 		}
-		sh, created, err := b.Store.SharePath(*a.Path, a.ShareInput, actor.Email)
+		sh, created, err := b.Store.SharePath(parsedPath, a.ShareInput, actor.Email)
 		if err != nil {
 			return fail(err)
 		}
@@ -1539,7 +1775,7 @@ func (h *Handler) collectAgentsFiles(actor *Actor, b *buckets.Bucket, dir string
 	return out, nil
 }
 
-func resolveSQLiteDiff(ctx context.Context, b *buckets.Bucket, rel, fromSHA, toSHA string) (before, after []byte, fromLabel, toLabel string, err error) {
+func resolveFileDiff(ctx context.Context, b *buckets.Bucket, rel, fromSHA, toSHA string) (before, after []byte, fromLabel, toLabel string, err error) {
 	if strings.TrimSpace(toSHA) == "" {
 		data, rerr := b.Store.ReadFileAdmin(rel)
 		if rerr != nil {
@@ -1644,6 +1880,40 @@ func (h *Handler) resolveMoveCopy(actor *Actor, bucket, fromBucket, toBucket str
 	return src, dst, nil
 }
 
+func encodeRelSegments(rel string) string {
+	clean := strings.Trim(strings.TrimSpace(rel), "/")
+	if clean == "" {
+		return ""
+	}
+	parts := strings.Split(clean, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (h *Handler) workspaceURL(bucketSlug, rel string) string {
+	base := strings.TrimRight(h.cfg.PublicOrigin, "/") + "/" + url.PathEscape(bucketSlug)
+	if enc := encodeRelSegments(rel); enc != "" {
+		return base + "/" + enc
+	}
+	return base
+}
+
+func (h *Handler) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) string {
+	if b == nil || b.Store.ShareForPath(rel) == nil {
+		return ""
+	}
+	base := strings.TrimRight(h.cfg.PublicOrigin, "/") + "/s/" + url.PathEscape(b.Slug)
+	if enc := encodeRelSegments(rel); enc != "" {
+		base += "/" + enc
+	}
+	if isDir && !strings.HasSuffix(base, "/") {
+		base += "/"
+	}
+	return base
+}
+
 func publicViewerURL(bucketSlug, rel string) string {
 	out := "/s/" + url.PathEscape(bucketSlug) + "/"
 	if rel != "" {
@@ -1724,12 +1994,59 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 	return s
 }
 
+var scopedBlockedMCPTools = map[string]bool{
+	"create_bucket":     true,
+	"update_bucket":     true,
+	"file_history":      true,
+	"sqlite_diff":       true,
+	"share_directory":   true,
+	"update_share":      true,
+	"get_share":         true,
+	"list_shares":       true,
+	"unshare_directory": true,
+	"get_state":         true,
+	"put_state":         true,
+	"patch_state":       true,
+	"reset_state":       true,
+	"list_comments":     true,
+	"add_comment":       true,
+	"resolve_comment":   true,
+}
+
+func (h *Handler) toolDefinitionsFor(actor *Actor) []toolDef {
+	all := toolDefinitions()
+	readOnly := actorReadOnly(actor)
+	instanceAdmin := h.isInstanceAdmin(actor)
+	scoped := actorScoped(actor)
+	pathScoped := actor != nil && strings.TrimSpace(actor.TokenPath) != ""
+
+	out := make([]toolDef, 0, len(all))
+	for _, t := range all {
+		if readOnly && mutatingMCPTools[t.Name] {
+			continue
+		}
+		if t.Name == "create_bucket" && !instanceAdmin {
+			continue
+		}
+		if scoped && scopedBlockedMCPTools[t.Name] {
+			continue
+		}
+		if pathScoped && t.Name == "run_js" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 func toolDefinitions() []toolDef {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	boolT := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 	intT := func(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
 	paramsT := map[string]any{"type": "array", "description": "Positional SQL bind parameters (?, ?)", "items": map[string]any{}}
-	bucketT := str("Bucket slug, e.g. team or mdp (see list_buckets)")
+	bucketT := str("Bucket slug, e.g. team or mdp (optional when passing a Stache URL, bucket:/path, or when you have one bucket)")
+	pathT := str("File or directory path, bucket:/path, or full Stache URL")
+	filePathT := str("File path, bucket:/path, or full Stache URL")
 	bucketSchema := map[string]any{"type": "object", "properties": map[string]any{
 		"emails": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		"roles":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -1737,45 +2054,51 @@ func toolDefinitions() []toolDef {
 
 	return []toolDef{
 		{Name: "get_guide", Description: "Read an embedded Stache agent skill/guide (default topic: \"apps\" — the zero-build single-file HTML + SQLite app guide and starter kit). Call this before building an interactive app, CRM, tracker, or dashboard in Stache.", InputSchema: objSchema(map[string]any{"topic": map[string]any{"type": "string", "enum": []string{"apps"}, "description": "Guide topic (default: apps)"}})},
-		{Name: "list_buckets", Description: "List filesystem buckets you administer.", InputSchema: objSchema(map[string]any{})},
+		{Name: "list_buckets", Description: "List filesystem buckets you administer, along with this server's name and origin.", InputSchema: objSchema(map[string]any{})},
 		{Name: "create_bucket", Description: "Create a new independent bucket (instance admins only).", InputSchema: objSchema(map[string]any{"slug": str("Bucket slug (lowercase)"), "title": str("Display title"), "description": str("Description"), "admins": bucketSchema}, "slug")},
 		{Name: "update_bucket", Description: "Update a bucket's title, description, or admin list.", InputSchema: objSchema(map[string]any{"slug": str("Bucket slug"), "title": str("Display title"), "description": str("Description"), "admins": bucketSchema}, "slug")},
-		{Name: "ls", Description: "List entries in a directory within a bucket (includes hidden .stache metadata and a contextFiles hint listing readable ancestor AGENTS.md files).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory path, default /")}, "bucket")},
-		{Name: "get_context", Description: "Load folder-level AGENTS.md instructions for a bucket path. Walks ancestors from / down to the path and returns every readable AGENTS.md (respecting token and share boundaries), plus a combined markdown string.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory or file path")}, "bucket", "path")},
-		{Name: "stat", Description: "Inspect metadata (including sha256) for a file or directory within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Target path")}, "bucket", "path")},
-		{Name: "mkdir", Description: "Create a directory within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory path")}, "bucket", "path")},
-		{Name: "mv", Description: "Move or rename a file/directory within a bucket (auto-creating missing destination parent directories), or between two buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket move"), "to_bucket": str("Destination bucket for cross-bucket move"), "from": str("Source path"), "to": str("Destination path")}, "from", "to")},
-		{Name: "cp", Description: "Copy a file/directory within a bucket (auto-creating missing destination parent directories), or between two buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket copy"), "to_bucket": str("Destination bucket for cross-bucket copy"), "from": str("Source path"), "to": str("Destination path"), "recursive": boolT("Copy directory recursively")}, "from", "to")},
-		{Name: "rm", Description: "Remove a file or directory within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Target path"), "recursive": boolT("Remove non-empty directory")}, "bucket", "path")},
-		{Name: "read_file", Description: "Read a text file within a bucket (bucket admins can read .stache/share.json). Lines are prefixed with '<line>: ' by default (omit those prefixes in edit_file; pass line_numbers=false for raw text). Caps at 2000 lines / 128 KiB by default and guards against binary files (for binary or large downloads prefer GET /api/fs/file?bucket=...&path=...). Pass outline=true for a Markdown heading table with line numbers.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "offset": intT("1-based start line"), "limit": intT("Max lines (default 2000, max 10000)"), "end_line": intT("Optional 1-based inclusive end line"), "max_bytes": intT("Max response bytes (default 131072, max 524288)"), "line_numbers": boolT("Prefix each line with '<line>: ' (default true)"), "outline": boolT("Include Markdown heading outline with line numbers")}, "path")},
-		{Name: "write_file", Description: "Write a text file within a bucket with optional expected_sha256 or create_only CAS.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path"), "content": str("File content"), "expected_sha256": str("Optional expected current sha256 for CAS"), "create_only": boolT("Fail if file already exists")}, "path", "content")},
-		{Name: "edit_file", Description: "Apply one or more atomic surgical edits to a text file and return a unified diff + new sha256. Supports single old_text/new_text, multi-hunk edits[], 1-based start_line/end_line ranges (requires expected_sha256), and Markdown inserts (top, bottom, after_heading). Automatically retries CRLF, typographic quote/dash, and trailing-whitespace mismatches when unique.", InputSchema: objSchema(map[string]any{
-			"bucket":          bucketT,
-			"path":            str("File path"),
-			"old_text":        str("Exact text to find (single-edit shorthand; omit '<line>: ' prefixes from read_file)"),
-			"new_text":        str("Replacement or inserted text"),
-			"replace_all":     boolT("Replace all occurrences of old_text"),
-			"start_line":      intT("1-based start line to replace (requires expected_sha256)"),
-			"end_line":        intT("1-based inclusive end line to replace (defaults to start_line)"),
-			"insert":          map[string]any{"type": "string", "enum": []string{"top", "bottom", "after_heading"}, "description": "Insert new_text without reading/matching old_text"},
-			"heading":         str("Target Markdown heading when insert=after_heading"),
-			"edits":           map[string]any{"type": "array", "description": "Atomic list of edits applied together (each with old_text/new_text, start_line/end_line/new_text, or insert/new_text)", "items": map[string]any{"type": "object", "properties": map[string]any{"old_text": str("Exact text to find"), "new_text": str("Replacement or inserted text"), "replace_all": boolT("Replace all occurrences"), "start_line": intT("1-based start line"), "end_line": intT("1-based inclusive end line"), "insert": str("top|bottom|after_heading"), "heading": str("Markdown heading for after_heading")}}},
-			"expected_sha256": str("Expected current file sha256 for CAS (required for start_line/end_line)"),
-			"dry_run":         boolT("Preview unified diff without writing"),
+		{Name: "ls", Description: "List entries in a directory within a bucket (includes canonical url, hidden .stache metadata for admins, and contextFiles listing readable ancestor AGENTS.md files).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory path, bucket:/path, or Stache URL (default /)")})},
+		{Name: "get_context", Description: "Load folder-level AGENTS.md instructions for a bucket path. Walks ancestors from / down to the path and returns every readable AGENTS.md plus a combined markdown string.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT}, "path")},
+		{Name: "stat", Description: "Inspect metadata (including sha256 and canonical url) for a file or directory.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT}, "path")},
+		{Name: "mkdir", Description: "Create a directory within a bucket (fails on case-only collisions with existing directories).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT}, "path")},
+		{Name: "mv", Description: "Move or rename a file/directory within a bucket (auto-creating missing destination parent directories), or across buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket move"), "to_bucket": str("Destination bucket for cross-bucket move"), "from": str("Source path"), "to": str("Destination path")}, "from", "to")},
+		{Name: "cp", Description: "Copy a file/directory within a bucket (auto-creating missing destination parent directories), or across buckets if you are an admin of both (use from_bucket/to_bucket).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "from_bucket": str("Source bucket for cross-bucket copy"), "to_bucket": str("Destination bucket for cross-bucket copy"), "from": str("Source path"), "to": str("Destination path"), "recursive": boolT("Copy directory recursively")}, "from", "to")},
+		{Name: "rm", Description: "Remove a file or directory within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "recursive": boolT("Remove non-empty directory")}, "path")},
+		{Name: "read_file", Description: "Read a text file (bucket admins can also read .stache/share.json or pass sha for a historical git commit). Returns canonical url, sha256, '<line>: ' numbered lines (omit prefixes in edit_file), automatic Markdown heading outline on long/truncated docs, and guards against binary files.", InputSchema: objSchema(map[string]any{
+			"bucket": bucketT,
+			"path":   filePathT,
+			"offset": intT("1-based start line"),
+			"limit":  intT("Max lines (default 2000, max 10000)"),
+			"sha":    str("Optional git commit SHA to read a historical snapshot (bucket admins only)"),
 		}, "path")},
-		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) within a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory"), "limit": intT("Max matches"), "sort": map[string]any{"type": "string", "enum": []string{"name", "mtime"}, "description": "Sort order (name or mtime descending)"}}, "pattern")},
-		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches"), "context": intT("Lines of surrounding context (0-5)"), "files_only": boolT("Return matching file paths only")}, "pattern")},
-		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. Return a JSON-serializable value with `return` (for example `return rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "bucket", "code")},
-		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file inside a bucket. Pass sha to query a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)"), "sha": str("Optional git commit SHA to query a historical snapshot (bucket admin)")}, "bucket", "path", "sql")},
-		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside a bucket. All statements already run inside an automatic transaction — do not include BEGIN/COMMIT/ROLLBACK. Foreign keys are enforced by default; set foreign_keys=false for table-rebuild migrations. Supports RETURNING/clauses that return rows.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sql": str("SQL statement(s) to execute (do not wrap in BEGIN/COMMIT)"), "params": paramsT, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "bucket", "path", "sql")},
-		{Name: "sqlite_batch", Description: "Execute parameterized SQL statements atomically in one transaction. Each statement supports RETURNING rows. Use for multi-row CRM updates with row-level optimistic locking instead of whole-file CAS conflicts.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "statements": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"sql": str("SQL statement"), "params": paramsT}, "required": []string{"sql"}}}, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "bucket", "path", "statements")},
-		{Name: "sqlite_diff", Description: "Compute a semantic SQLite schema and row diff between two git commits, or between a commit and the current working file. Returns schema changes, per-table inserted/updated/deleted rows with exact column changes, and full counts even when truncated. Bucket admins only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "from_sha": str("Older commit SHA (default: latest commit touching path / parent of to_sha)"), "to_sha": str("Newer commit SHA (omit to compare against the working file)"), "tables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "max_changes": intT("Max stored row changes (default 200, max 2000)"), "include_schema": boolT("Include schema DDL changes (default true)")}, "bucket", "path")},
-		{Name: "sqlite_schema", Description: "Inspect SQLite schema metadata in one call: PRAGMA user_version, tables (columns, PK, foreign keys, indexes, row counts), views, and triggers. Pass sha to inspect a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Path to the SQLite file"), "sha": str("Optional git commit SHA for a historical snapshot (bucket admin)")}, "bucket", "path")},
-		{Name: "share_directory", Description: "Share a directory as a stache inside a bucket, or pass a file path (or file field) to share a single file only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("Directory or file path"), "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate (recommended — do not set unless the user explicitly asks)"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
-		{Name: "share_file", Description: "Share a single file (only that file is readable; siblings stay private).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": str("File path, or directory path with file"), "file": str("Optional file path relative to path"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate (recommended — do not set unless the user explicitly asks)"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "kind": str("auto|app|markdown|static|file|collection")}, "bucket", "path")},
+		{Name: "write_file", Description: "Write a text file with optional expected_sha256 or create_only CAS. Returns canonical url and file metadata.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "content": str("File content"), "expected_sha256": str("Optional expected current sha256 for CAS"), "create_only": boolT("Fail if file already exists")}, "path", "content")},
+		{Name: "edit_file", Description: "Apply one or more atomic search-and-replace edits to a text file and return a unified diff, new sha256, and canonical url. Automatically retries CRLF, typographic quote/dash, and trailing-whitespace mismatches when unique.", InputSchema: objSchema(map[string]any{
+			"bucket":          bucketT,
+			"path":            filePathT,
+			"old_text":        str("Exact text to find (omit '<line>: ' prefixes from read_file)"),
+			"new_text":        str("Replacement text"),
+			"replace_all":     boolT("Replace all occurrences of old_text"),
+			"edits":           map[string]any{"type": "array", "description": "Atomic list of {old_text, new_text, replace_all?} edits applied in order", "items": map[string]any{"type": "object", "properties": map[string]any{"old_text": str("Exact text to find"), "new_text": str("Replacement text"), "replace_all": boolT("Replace all occurrences")}, "required": []string{"old_text", "new_text"}}},
+			"expected_sha256": str("Optional expected current file sha256 for CAS"),
+		}, "path")},
+		{Name: "file_history", Description: "Inspect git commit history for a text file (when called with path only) or compute a unified diff between two commits or between a commit and the working file (when from_sha or to_sha is provided). Bucket admins only.", InputSchema: objSchema(map[string]any{
+			"bucket":   bucketT,
+			"path":     filePathT,
+			"from_sha": str("Older commit SHA to diff from"),
+			"to_sha":   str("Newer commit SHA (omit to diff against the current working file)"),
+			"limit":    intT("Max commits to return in log mode (default 15, max 50)"),
+		}, "path")},
+		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) sorted most-recently-modified first, returning {path, size, updatedAt, url} metadata.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory, bucket:/path, or Stache URL"), "limit": intT("Max matches")}, "pattern")},
+		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory, bucket:/path, or Stache URL"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches"), "context": intT("Lines of surrounding context (0-5)"), "files_only": boolT("Return matching file paths only")}, "pattern")},
+		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. Return a JSON-serializable value with `return` (for example `return rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "code")},
+		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file inside a bucket. Pass sha to query a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)"), "sha": str("Optional git commit SHA to query a historical snapshot (bucket admin)")}, "path", "sql")},
+		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Accepts either sql (+ params) or statements[] for atomic multi-statement parameterized batches. Foreign keys are enforced by default; supports RETURNING rows.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sql": str("SQL statement(s) to execute"), "params": paramsT, "statements": map[string]any{"type": "array", "description": "Optional atomic list of {sql, params?} statements", "items": map[string]any{"type": "object", "properties": map[string]any{"sql": str("SQL statement"), "params": paramsT}, "required": []string{"sql"}}}, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "path")},
+		{Name: "sqlite_diff", Description: "Compute a semantic SQLite schema and row diff between two git commits, or between a commit and the current working file. Bucket admins only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "from_sha": str("Older commit SHA (default: latest commit touching path / parent of to_sha)"), "to_sha": str("Newer commit SHA (omit to compare against the working file)"), "tables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "max_changes": intT("Max stored row changes (default 200, max 2000)"), "include_schema": boolT("Include schema DDL changes (default true)")}, "path")},
+		{Name: "sqlite_schema", Description: "Inspect SQLite schema metadata in one call: PRAGMA user_version, tables (columns, PK, foreign keys, indexes, row counts), views, and triggers. Pass sha to inspect a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sha": str("Optional git commit SHA for a historical snapshot (bucket admin)")}, "path")},
+		{Name: "share_directory", Description: "Share a directory or a single file inside a bucket (pass a file path or the file field to share one file while keeping siblings private).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
 		{Name: "update_share", Description: "Update an existing share's metadata or access. Pass new_slug only when an admin explicitly wants to rename the internal API slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "new_slug": str("Optional admin override to rename the internal API slug; omit unless explicitly asked"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
 		{Name: "get_share", Description: "Inspect a share by slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
-		{Name: "list_shares", Description: "List shares in a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT}, "bucket")},
+		{Name: "list_shares", Description: "List shares in a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT})},
 		{Name: "unshare_directory", Description: "Remove a directory's share binding (files remain).", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "get_state", Description: "Read per-stache JSON state.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "put_state", Description: "Replace per-stache JSON state with optional if_match version.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "value": map[string]any{"description": "JSON value"}, "if_match": intT("Expected version")}, "slug", "value")},

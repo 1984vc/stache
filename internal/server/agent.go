@@ -85,12 +85,14 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 
 ## MCP Tools
 
-- Buckets & Guides: list_buckets, create_bucket, update_bucket, get_guide (returns the embedded stache-apps skill; also exposed as MCP resource stache://guides/apps)
-- Context: get_context(bucket, path)
-- Filesystem (each takes "bucket"): ls, stat, mkdir, mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
-- Files & search: read_file, write_file, edit_file, glob_files, grep_files, run_js
-- SQLite files: sqlite_query (live or historical sha), sqlite_exec (automatic transaction, FK enforcement, RETURNING), sqlite_batch, sqlite_diff (semantic commit/working-tree diff), sqlite_schema
-- Shares: share_directory (bucket + path + access; returns path-based URL), share_file (single-file share; only that file is readable), update_share, get_share, list_shares (takes bucket), unshare_directory
+'tools/list' is dynamically filtered to the caller's permissions (read-only tokens see no mutating tools; scoped tokens see no bucket/share/history-admin tools). Path-accepting tools accept plain paths, 'bucket:/path', or full Stache URLs directly in 'path' and return canonical 'url' (plus 'shareUrl' when shared).
+
+- Buckets & Guides: list_buckets, create_bucket (instance admins), update_bucket, get_guide (returns the embedded stache-apps skill; also exposed as MCP resource stache://guides/apps)
+- Context: get_context(path)
+- Filesystem: ls, stat, mkdir (rejects case-only directory collisions), mv, cp, rm (ls/stat/read_file can read '.stache/' metadata for bucket admins; mv/cp accept from_bucket/to_bucket for cross-bucket operations)
+- Files, search & history: read_file (line-numbered, auto-outlines long/truncated Markdown, optional git sha), write_file (CAS), edit_file (atomic single or multi-hunk search-and-replace with unified diff), file_history (git log + unified diff, bucket admins), glob_files (newest first with {path, size, updatedAt, url}), grep_files, run_js
+- SQLite files: sqlite_query (live or historical sha), sqlite_exec (automatic transaction, FK enforcement, RETURNING; accepts sql or statements[]), sqlite_diff (semantic commit/working-tree diff), sqlite_schema
+- Shares: share_directory (directory or single file; returns path-based URL), update_share, get_share, list_shares, unshare_directory
 - State & comments: get_state, put_state, patch_state, reset_state, list_comments, add_comment, resolve_comment
 
 ## HTTP API (Bucket scoped)
@@ -99,12 +101,12 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET  /api/fs/list?bucket=team&path=/
 - GET  /api/fs/stat?bucket=team&path=/file
 - GET|HEAD|PUT /api/fs/file?bucket=team&path=/file (GET/HEAD stream exact raw bytes; supports Range, ETag, If-Match, If-None-Match: *)
-- GET  /api/fs/read?bucket=team&path=/file&offset=1&limit=2000&line_numbers=1&outline=1  windowed text read with sha256, binary guard, and optional Markdown heading outline
-- POST /api/fs/edit  {"bucket":"team","path":"/file","expected_sha256":"...","edits":[{"old_text":"...","new_text":"..."},{"start_line":1,"end_line":2,"new_text":"..."},{"insert":"after_heading","heading":"Tasks","new_text":"..."}],"dry_run":false} (atomic multi-hunk edit + unified diff; single-edit shorthand also accepted)
-- GET  /api/fs/glob?bucket=team&path=/&pattern=**/*.md&sort=mtime  glob file paths
+- GET  /api/fs/read?bucket=team&path=/file&offset=1&limit=2000&line_numbers=1  windowed text read with canonical url, sha256, automatic Markdown outline on long/truncated docs, and binary guard
+- POST /api/fs/edit  {"bucket":"team","path":"/file","expected_sha256":"...","edits":[{"old_text":"...","new_text":"..."}]} (atomic single or multi-hunk search-and-replace returning unified diff, new sha256, and canonical url)
+- GET  /api/fs/glob?bucket=team&path=/&pattern=**/*.md  glob files sorted newest-first returning files: [{path, size, updatedAt, url}]
 - GET  /api/fs/tree?bucket=team&path=/dir  recursive file manifest: files (path,size,sha256,contentType) + revision
 - POST /api/fs/sync  {"bucket":"team","path":"/dir","expected_revision":"...","message":"optional commit message","changes":[{"op":"put|delete","path":"/dir/file","content":"...","encoding":"utf8|base64","sha256":"..."}]} (atomic delta batch; returns 409 if expected_revision does not match current tree revision)
-- POST /api/fs/dir   {"bucket": "team", "path": "/dir"}
+- POST /api/fs/dir   {"bucket": "team", "path": "/dir"} (fails with 409 case_collision on case-only sibling collision)
 - POST /api/fs/move  {"bucket": "team", "from": "/a", "to": "/b"} or {"from_bucket": "team", "from": "/a", "to_bucket": "mdp", "to": "/b"}
 - POST /api/fs/copy  {"bucket": "team", "from": "/a", "to": "/b", "recursive": true} or from_bucket/to_bucket
 - DELETE /api/fs?bucket=team&path=/x&recursive=1
@@ -119,8 +121,8 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 - GET /s/:bucket/:path  rendered web viewer (markdown/directory/index); ?raw=1 raw markdown; ?view=files force directory listing
 - GET|PUT|PATCH|DELETE /api/stashes/:slug/state
 - GET|POST /api/stashes/:slug/comments
-- GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., POST /api/history/restore {"bucket":"team",...}
-- Editor AI (shell origin, instance admins only): GET /api/ai/status, POST /api/ai/chat (SSE OpenRouter proxy with local TipTap editing tools)
+- GET /api/search?bucket=team&q=..., GET /api/history?bucket=team, POST /api/history/commit {"bucket":"team",...}, GET /api/history/show?bucket=team&sha=..., GET /api/history/diff?bucket=team&path=...&from_sha=...&to_sha=..., POST /api/history/restore {"bucket":"team",...}
+- Editor AI & Markdown TTS (shell origin, instance admins only): GET /api/ai/status, POST /api/ai/chat (SSE OpenRouter proxy with local TipTap editing tools), POST /api/ai/tts (streaming OpenRouter text-to-speech audio/mpeg for Markdown docs)
 - GET /skills/stache-apps/SKILL.md (alias /guides/apps)  embedded skill & starter kit for zero-build HTML + SQLite apps
 
 ## Feedback on Stache

@@ -48,8 +48,10 @@ The binary reads environment variables (and a few flags for `serve`):
 | `DEV_MODE` | `0` | Enable `/dev/login` (never in production) |
 | `STACHE_ADMIN_TOKEN` | *(empty)* | Static admin Bearer token (local testing only) |
 | `STACHE_GIT_HISTORY` | `1` | Set `0` to disable per-bucket git repositories/auto-commits |
-| `OPENROUTER_API_KEY` | *(empty)* | OpenRouter key for the admin-only markdown editor AI assistant; empty disables the feature |
+| `OPENROUTER_API_KEY` | *(empty)* | OpenRouter key for the admin-only markdown editor AI assistant and TTS listener; empty disables both |
 | `OPENROUTER_MODEL` | `deepseek/deepseek-chat` | Model forced server-side for all editor AI chat requests |
+| `OPENROUTER_TTS_MODEL` | `openai/gpt-4o-mini-tts-2025-12-15` | Text-to-speech model used by Markdown Listen |
+| `OPENROUTER_TTS_VOICE` | `nova` | Voice passed to the TTS model |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible upstream base URL |
 | `OPENROUTER_MAX_TOKENS` | `4096` | Upper bound on `max_tokens` per completion |
 

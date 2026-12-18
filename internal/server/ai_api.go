@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -18,6 +19,8 @@ const (
 	aiMaxConcurrentPerUs = 2
 	aiMaxMessages        = 100
 	aiMaxTools           = 32
+	ttsMaxBodyBytes      = 16 << 10
+	ttsMaxRunes          = 4096
 )
 
 // aiLimiter bounds concurrent streaming completions per admin so a stuck tab
@@ -63,12 +66,15 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id := s.authenticate(r)
 	if strings.TrimSpace(s.cfg.OpenRouterAPIKey) == "" || !s.isAdmin(id) {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "tts": false})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled": true,
-		"model":   s.cfg.OpenRouterModel,
+		"enabled":  true,
+		"model":    s.cfg.OpenRouterModel,
+		"tts":      true,
+		"ttsModel": s.cfg.OpenRouterTTSModel,
+		"ttsVoice": s.cfg.OpenRouterTTSVoice,
 	})
 }
 
@@ -281,6 +287,167 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.requireAdminMutation(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(s.cfg.OpenRouterAPIKey) == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":   "ai_not_configured",
+			"message": "Text-to-speech is not configured on this server.",
+		})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, ttsMaxBodyBytes)
+	var req struct {
+		Input string `json:"input"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error":   "request_too_large",
+				"message": "TTS request body is too large.",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "bad_request",
+			"message": "Invalid JSON body.",
+		})
+		return
+	}
+	input := strings.TrimSpace(req.Input)
+	if input == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "bad_request",
+			"message": "input must not be empty.",
+		})
+		return
+	}
+	if utf8.RuneCountInString(input) > ttsMaxRunes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   "bad_request",
+			"message": fmt.Sprintf("input exceeds the %d character limit.", ttsMaxRunes),
+		})
+		return
+	}
+
+	limitKey := strings.ToLower(strings.TrimSpace(id.Email))
+	if limitKey == "" {
+		limitKey = "admin"
+	}
+	if s.ttsLimiter == nil || !s.ttsLimiter.acquire(limitKey) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error":   "rate_limited",
+			"message": "Too many concurrent TTS requests. Wait for the current one to finish.",
+		})
+		return
+	}
+	defer s.ttsLimiter.release(limitKey)
+
+	// Server-controlled model/voice/format: client overrides are never forwarded.
+	payload := map[string]any{
+		"model":           s.cfg.OpenRouterTTSModel,
+		"input":           input,
+		"response_format": "mp3",
+	}
+	if v := strings.TrimSpace(s.cfg.OpenRouterTTSVoice); v != "" {
+		payload["voice"] = v
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+		return
+	}
+
+	upstreamURL := strings.TrimRight(s.cfg.OpenRouterBaseURL, "/") + "/audio/speech"
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstreamURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+		return
+	}
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.OpenRouterAPIKey)
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Accept", "audio/mpeg")
+	upReq.Header.Set("HTTP-Referer", s.cfg.PublicOrigin)
+	upReq.Header.Set("X-Title", "Stache")
+
+	client := s.aiClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(upReq)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error":   "upstream_error",
+			"message": "Could not reach the text-to-speech provider.",
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		msg := "Text-to-speech provider returned an error."
+		var parsed struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &parsed) == nil {
+			if m := strings.TrimSpace(parsed.Error.Message); m != "" {
+				msg = m
+			} else if m := strings.TrimSpace(parsed.Message); m != "" {
+				msg = m
+			}
+		}
+		status := http.StatusBadGateway
+		if resp.StatusCode == http.StatusTooManyRequests {
+			status = http.StatusTooManyRequests
+		}
+		writeJSON(w, status, map[string]string{
+			"error":   "upstream_error",
+			"message": msg,
+		})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":   "streaming_unsupported",
+			"message": "Response streaming is not supported by this server.",
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if readErr != nil {
 			return
 		}
 	}

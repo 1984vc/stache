@@ -83,10 +83,10 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/fs/stat` | path read | File/directory metadata incl. sha256 |
 | `GET`, `HEAD` | `/api/fs/file` | path read | Stream exact raw file bytes for download (Range, ETag, conditional requests) |
 | `PUT` | `/api/fs/file` | path write + CSRF | Write file (max 50 MiB, CAS headers) |
-| `GET` | `/api/fs/read` | path read | Windowed text read (`offset`, `limit`, `end_line`, `line_numbers=1`, `outline=1`, binary guard) |
-| `POST` | `/api/fs/edit` | path write + CSRF | Atomic multi-hunk text/line-range/heading edit returning unified diff + new sha256 |
-| `GET` | `/api/fs/glob` | path read | Glob file paths (`pattern`, `path`, `sort=name\|mtime`, `limit`) |
-| `POST` | `/api/fs/dir` | path write + CSRF | Create directory |
+| `GET` | `/api/fs/read` | path read | Windowed text read (`offset`, `limit`, `line_numbers=1`, auto Markdown outline on long/truncated docs, canonical `url`, binary guard) |
+| `POST` | `/api/fs/edit` | path write + CSRF | Atomic single or multi-hunk search-and-replace returning unified diff, new `sha256`, and canonical `url` |
+| `GET` | `/api/fs/glob` | path read | Glob files sorted newest-first returning `files: [{path, size, updatedAt, url}]` (`pattern`, `path`, `limit`) |
+| `POST` | `/api/fs/dir` | path write + CSRF | Create directory (fails `409 case_collision` on case-only sibling collision) |
 | `POST` | `/api/fs/move`, `/api/fs/copy` | path write/read + CSRF | Move/copy within or across buckets |
 | `DELETE` | `/api/fs?bucket=&path=&recursive=` | path write + CSRF | Delete file/subtree |
 | `GET` | `/api/fs/tree?bucket=&path=` | path read | Recursive file manifest (`files` + `sha256` + `revision`) |
@@ -112,7 +112,11 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/history?bucket=&limit=&path=` | bucket admin | Git log |
 | `POST` | `/api/history/commit` | bucket admin + CSRF | Create snapshot commit |
 | `GET` | `/api/history/show?bucket=&sha=&path=` | bucket admin | Show file at commit |
+| `GET` | `/api/history/diff?bucket=&path=&from_sha=&to_sha=` | bucket admin | Unified text diff between commits or working file |
 | `POST` | `/api/history/restore` | bucket admin + CSRF | Restore file from commit |
+| `GET` | `/api/ai/status` | instance admin | AI/TTS enablement (`enabled`, `model`, `tts`, `ttsModel`, `ttsVoice`) |
+| `POST` | `/api/ai/chat` | instance admin + CSRF | SSE OpenRouter proxy with local editor tools |
+| `POST` | `/api/ai/tts` | instance admin + CSRF | Streaming OpenRouter TTS (`{input}` → `audio/mpeg`), shell origin only |
 | `GET` | `/{$}`, `/{bucket}/...` | optional | Workspace HTML UI for clean bucket URLs |
 
 ### Content origin

@@ -573,3 +573,47 @@ func TestAutoShareSlugAndAdminOverride(t *testing.T) {
 		t.Fatalf("expected ErrExists for duplicate slug, got %v", err)
 	}
 }
+
+func TestDirectoryCaseCollisionRejected(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := s.WriteFile("Content/Substack/draft.md", []byte("hi"), ""); err != nil {
+		t.Fatalf("seed Content: %v", err)
+	}
+
+	// Direct MkdirAll with different casing fails with ErrCaseCollision.
+	err = s.MkdirAll("content")
+	var cce *CaseCollisionError
+	if !errors.Is(err, ErrCaseCollision) || !errors.As(err, &cce) || cce.Requested != "/content" || cce.Existing != "/Content" {
+		t.Fatalf("expected CaseCollisionError for /content vs /Content, got %v", err)
+	}
+
+	// Nested auto-mkdir on WriteFile / WriteFileCAS also fails cleanly.
+	_, err = s.WriteFile("Content/substack/new.md", []byte("nope"), "")
+	if !errors.Is(err, ErrCaseCollision) || !errors.As(err, &cce) || cce.Requested != "/Content/substack" || cce.Existing != "/Content/Substack" {
+		t.Fatalf("expected CaseCollisionError for nested /Content/substack, got %v", err)
+	}
+	_, err = s.WriteFileCAS("content/a.md", []byte("nope"), "", nil, false)
+	if !errors.Is(err, ErrCaseCollision) {
+		t.Fatalf("expected CaseCollisionError on WriteFileCAS, got %v", err)
+	}
+
+	// ApplySync also rejects case collision before mutating disk.
+	_, rev, err := s.Tree("")
+	if err != nil {
+		t.Fatalf("Tree: %v", err)
+	}
+	_, err = s.ApplySync("", rev, []SyncChange{
+		{Kind: "put", Path: "/content/sync.md", Data: []byte("nope")},
+	})
+	if !errors.Is(err, ErrCaseCollision) {
+		t.Fatalf("expected CaseCollisionError on ApplySync, got %v", err)
+	}
+
+	// Exact matching casing continues to work.
+	if _, err := s.WriteFile("Content/Substack/draft2.md", []byte("ok"), ""); err != nil {
+		t.Fatalf("exact casing write should succeed: %v", err)
+	}
+}

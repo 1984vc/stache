@@ -200,13 +200,21 @@ func (s *Store) ApplySync(baseRel, expectedRevision string, changes []SyncChange
 		putPaths = append(putPaths, rel)
 	}
 	sort.Strings(putPaths)
+	if baseRel != "" {
+		if err := s.checkDirPath(baseRel); err != nil {
+			return res, err
+		}
+	}
 	for _, rel := range putPaths {
 		if _, err := s.resolveSafe(rel); err != nil {
 			return res, err
 		}
-		// Reject if a parent component is a regular file (not being deleted) or target is a dir.
+		// Reject if a parent component is a regular file (not being deleted), target is a dir,
+		// or a new parent directory collides by case with an existing sibling.
 		parts := strings.Split(rel, "/")
 		cur := ""
+		parentAbs := s.root
+		parentRel := ""
 		for i, part := range parts {
 			if cur == "" {
 				cur = part
@@ -218,6 +226,23 @@ func (s *Store) ApplySync(baseRel, expectedRevision string, changes []SyncChange
 			}
 			info, err := os.Lstat(s.absPath(cur))
 			if errors.Is(err, os.ErrNotExist) {
+				if i < len(parts)-1 {
+					if entries, readErr := os.ReadDir(parentAbs); readErr == nil {
+						for _, e := range entries {
+							name := e.Name()
+							if name != part && strings.EqualFold(name, part) {
+								existingRel := name
+								if parentRel != "" {
+									existingRel = parentRel + "/" + name
+								}
+								return res, &CaseCollisionError{
+									Requested: "/" + cur,
+									Existing:  "/" + existingRel,
+								}
+							}
+						}
+					}
+				}
 				break
 			}
 			if err != nil {
@@ -232,6 +257,8 @@ func (s *Store) ApplySync(baseRel, expectedRevision string, changes []SyncChange
 			if i == len(parts)-1 && info.IsDir() {
 				return res, fmt.Errorf("%w: /%s is a directory", ErrExists, cur)
 			}
+			parentAbs = s.absPath(cur)
+			parentRel = cur
 		}
 	}
 

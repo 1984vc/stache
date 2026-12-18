@@ -23,13 +23,25 @@ const (
 )
 
 var (
-	ErrInvalidPath = errors.New("invalid path")
-	ErrNotFound    = errors.New("not found")
-	ErrExists      = errors.New("already exists")
-	ErrNotEmpty    = errors.New("directory is not empty")
-	ErrNestedShare = errors.New("shares cannot be nested")
-	ErrBadRequest  = errors.New("bad request")
+	ErrInvalidPath   = errors.New("invalid path")
+	ErrNotFound      = errors.New("not found")
+	ErrExists        = errors.New("already exists")
+	ErrNotEmpty      = errors.New("directory is not empty")
+	ErrNestedShare   = errors.New("shares cannot be nested")
+	ErrBadRequest    = errors.New("bad request")
+	ErrCaseCollision = errors.New("case_collision")
 )
+
+type CaseCollisionError struct {
+	Requested string
+	Existing  string
+}
+
+func (e *CaseCollisionError) Error() string {
+	return fmt.Sprintf("path %q conflicts with existing %q (differs only in letter case); use %q instead", e.Requested, e.Existing, e.Existing)
+}
+
+func (e *CaseCollisionError) Unwrap() error { return ErrCaseCollision }
 
 var slugRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$`)
 
@@ -400,15 +412,65 @@ func (s *Store) stat(rel string, allowMeta bool) (Stat, error) {
 	return out, nil
 }
 
+func (s *Store) checkDirPath(rel string) error {
+	if rel == "" {
+		return nil
+	}
+	parts := strings.Split(rel, "/")
+	curAbs := s.root
+	curRel := ""
+	for _, part := range parts {
+		nextRel := part
+		if curRel != "" {
+			nextRel = curRel + "/" + part
+		}
+		nextAbs := filepath.Join(curAbs, part)
+		info, err := os.Lstat(nextAbs)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return ErrInvalidPath
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("%w: /%s is a file", ErrExists, nextRel)
+			}
+			curAbs = nextAbs
+			curRel = nextRel
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		entries, readErr := os.ReadDir(curAbs)
+		if readErr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if name != part && strings.EqualFold(name, part) {
+					existingRel := name
+					if curRel != "" {
+						existingRel = curRel + "/" + name
+					}
+					return &CaseCollisionError{
+						Requested: "/" + nextRel,
+						Existing:  "/" + existingRel,
+					}
+				}
+			}
+		}
+		// Remaining components do not exist yet, so they cannot collide with disk.
+		break
+	}
+	return nil
+}
+
 func (s *Store) MkdirAll(rel string) error {
 	rel, err := CleanPath(rel, false)
 	if err != nil {
 		return err
 	}
-	if s.Exists(rel) && !s.IsDir(rel) {
-		return ErrExists
-	}
 	if _, err := s.resolveSafe(rel); err != nil {
+		return err
+	}
+	if err := s.checkDirPath(rel); err != nil {
 		return err
 	}
 	return os.MkdirAll(s.absPath(rel), 0o755)
@@ -504,21 +566,7 @@ func (s *Store) ensureParentDir(rel string) error {
 	if parent == "" {
 		return nil
 	}
-	if _, err := s.resolveSafe(parent); err != nil {
-		return err
-	}
-	cur := ""
-	for _, part := range strings.Split(parent, "/") {
-		if cur == "" {
-			cur = part
-		} else {
-			cur += "/" + part
-		}
-		if s.Exists(cur) && !s.IsDir(cur) {
-			return fmt.Errorf("%w: destination parent /%s is a file", ErrExists, cur)
-		}
-	}
-	return os.MkdirAll(s.absPath(parent), 0o755)
+	return s.MkdirAll(parent)
 }
 
 func (s *Store) Move(from, to string) error {

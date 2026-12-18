@@ -28,6 +28,7 @@ type Server struct {
 	watchHub   *watch.Hub
 	aiClient   *http.Client
 	aiLimiter  *aiLimiter
+	ttsLimiter *aiLimiter
 
 	shellMux   *http.ServeMux
 	contentMux *http.ServeMux
@@ -47,6 +48,7 @@ func New(cfg config.Config, bm *buckets.Manager, stateCache *state.StoreCache, a
 		watchHub:   watch.NewHub(),
 		aiClient:   newAIHTTPClient(),
 		aiLimiter:  newAILimiter(),
+		ttsLimiter: newAILimiter(),
 		shellMux:   http.NewServeMux(),
 		contentMux: http.NewServeMux(),
 	}
@@ -93,12 +95,14 @@ func (s *Server) registerRoutes() {
 	// Editor AI assistant (shell host only, instance admins only)
 	s.shellMux.HandleFunc("GET /api/ai/status", s.handleAIStatus)
 	s.shellMux.HandleFunc("POST /api/ai/chat", s.handleAIChat)
+	s.shellMux.HandleFunc("POST /api/ai/tts", s.handleAITTS)
 
 	// Search & Git history API (shell host only)
 	s.shellMux.HandleFunc("GET /api/search", s.handleSearchAPI)
 	s.shellMux.HandleFunc("GET /api/history", s.handleHistoryLog)
 	s.shellMux.HandleFunc("POST /api/history/commit", s.handleHistoryCommit)
 	s.shellMux.HandleFunc("GET /api/history/show", s.handleHistoryShow)
+	s.shellMux.HandleFunc("GET /api/history/diff", s.handleHistoryDiff)
 	s.shellMux.HandleFunc("POST /api/history/restore", s.handleHistoryRestore)
 
 	// Embedded TypeScript UI (shell host only)

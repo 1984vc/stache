@@ -11,7 +11,8 @@ import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
 import { TableKit } from "@tiptap/extension-table";
 import Image from "@tiptap/extension-image";
-import { Markdown, MarkdownManager } from "@tiptap/markdown";
+import { Markdown, type MarkdownManager } from "@tiptap/markdown";
+import { createMarkdownManager } from "./markdown";
 import Collaboration from "@tiptap/extension-collaboration";
 import { CollaborationCaret } from "@tiptap/extension-collaboration-caret";
 import * as Y from "yjs";
@@ -149,7 +150,7 @@ function buildExtensions(withHistory = false) {
 
 /** Parse markdown into the Yjs fragment the collaboration plugin reads. */
 function seedFragment(doc: Y.Doc, extensions: ReturnType<typeof buildExtensions>, markdown: string): void {
-  const manager = new MarkdownManager({ extensions });
+  const manager = createMarkdownManager(extensions);
   const json = manager.parse(markdown);
   const schema = getSchema(extensions);
   prosemirrorJSONToYXmlFragment(schema, json, doc.getXmlFragment(FIELD));
@@ -178,7 +179,7 @@ export async function startEditor(options: StartEditorOptions): Promise<StacheEd
   const { mount, toolbar, stash, path, user } = options;
   const userColor = colorFor(user.email);
   const extensions = buildExtensions();
-  const manager = new MarkdownManager({ extensions });
+  const manager = createMarkdownManager(extensions);
 
   const doc = new Y.Doc();
   const awareness = new Awareness(doc);
@@ -378,7 +379,7 @@ function splitFrontmatter(md: string): { frontmatter: string; body: string } {
 export async function startLocalMarkdownEditor(options: StartLocalEditorOptions): Promise<StacheEditorHandle> {
   const { mount, toolbar, initialMarkdown, onSave } = options;
   const extensions = buildExtensions(true);
-  const manager = new MarkdownManager({ extensions });
+  const manager = createMarkdownManager(extensions);
 
   let { frontmatter, body: initialBody } = splitFrontmatter(initialMarkdown);
   const fullMarkdown = (body: string) => (frontmatter ? frontmatter + "\n" + body.replace(/^\r?\n+/, "") : body);

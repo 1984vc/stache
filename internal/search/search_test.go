@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/1984vc/1984-stache/internal/store"
 )
@@ -59,6 +60,19 @@ func TestGlobAndGrep(t *testing.T) {
 		if m.Line != 0 || m.Text != "" {
 			t.Fatalf("files_only should omit line/text: %+v", m)
 		}
+	}
+
+	// GlobWithOptions defaults to mtime descending with size & updatedAt metadata.
+	older := time.Now().Add(-2 * time.Hour)
+	newer := time.Now().Add(-10 * time.Minute)
+	_ = os.Chtimes(filepath.Join(st.Root(), "docs/a.md"), older, older)
+	_ = os.Chtimes(filepath.Join(st.Root(), "docs/sub/b.md"), newer, newer)
+	byMtime, trunc, err := GlobWithOptions(st, GlobOptions{BasePath: "/", Pattern: "**/*.md", Limit: 10})
+	if err != nil || trunc || len(byMtime) != 2 {
+		t.Fatalf("GlobWithOptions mtime: entries=%+v trunc=%v err=%v", byMtime, trunc, err)
+	}
+	if byMtime[0].Path != "/docs/sub/b.md" || byMtime[1].Path != "/docs/a.md" || byMtime[0].Size == 0 || byMtime[0].UpdatedAt == "" {
+		t.Fatalf("expected newest-first with size/updatedAt, got %+v", byMtime)
 	}
 
 	// GlobWithOptions truncation.

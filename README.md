@@ -306,8 +306,10 @@ Environment variables (flags: `-listen`, `-content-listen`, `-data`, `-public-or
 | `DEV_MODE` | `0` | Enables `/dev/login` (local development only) |
 | `STACHE_ADMIN_TOKEN` | *(empty)* | Static admin bearer token (local testing only) |
 | `STACHE_GIT_HISTORY` | `1` | Set `0` to disable per-bucket git auto-commits |
-| `OPENROUTER_API_KEY` | *(empty)* | Optional OpenRouter API key for the admin-only markdown editor AI assistant (empty disables it) |
+| `OPENROUTER_API_KEY` | *(empty)* | Optional OpenRouter API key for the admin-only markdown editor AI assistant and TTS listener (empty disables both) |
 | `OPENROUTER_MODEL` | `deepseek/deepseek-chat` | Model forced by the server for all editor AI requests |
+| `OPENROUTER_TTS_MODEL` | `openai/gpt-4o-mini-tts-2025-12-15` | Text-to-speech model used by Markdown Listen |
+| `OPENROUTER_TTS_VOICE` | `nova` | Voice passed to the TTS model |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible upstream base URL |
 | `OPENROUTER_MAX_TOKENS` | `4096` | Maximum completion tokens per editor AI request |
 
@@ -336,18 +338,19 @@ POST /mcp                                 Bearer-only Streamable HTTP MCP
 # Buckets
 GET|POST /api/buckets, GET|PATCH|DELETE /api/buckets/{bucket}
 
-# Editor AI (shell origin only, instance admins only)
-GET  /api/ai/status                                    {enabled, model}
+# Editor AI & Markdown TTS (shell origin only, instance admins only)
+GET  /api/ai/status                                    {enabled, model, tts, ttsModel, ttsVoice}
 POST /api/ai/chat                                      SSE proxy to OpenRouter with TipTap tools
+POST /api/ai/tts                                       streaming OpenRouter TTS (audio/mpeg)
 
 # Filesystem, SQLite & JavaScript (bucket-scoped)
 GET  /api/access?bucket=team&path=/dir
 GET  /api/fs/list?bucket=team&path=/
 GET  /api/fs/stat?bucket=team&path=/file
 GET|HEAD|PUT /api/fs/file?bucket=team&path=/file    If-Match / If-None-Match CAS, Range
-GET  /api/fs/read?bucket=team&path=/file            windowed text read (line numbers, outline, binary guard)
-POST /api/fs/edit                                    atomic multi-hunk / line-range / heading edit + diff
-GET  /api/fs/glob?bucket=team&pattern=**/*.md       glob paths (sort=name|mtime)
+GET  /api/fs/read?bucket=team&path=/file            windowed text read (url, line numbers, auto outline, binary guard)
+POST /api/fs/edit                                    atomic multi-hunk search-and-replace + unified diff
+GET  /api/fs/glob?bucket=team&pattern=**/*.md       glob files newest-first ({path, size, updatedAt, url})
 GET  /api/fs/tree?bucket=team&path=/dir              recursive file manifest + sha256 + revision
 POST /api/fs/sync                                    atomic delta push guarded by expected_revision
 POST /api/fs/dir, /api/fs/move, /api/fs/copy, /api/fs/js
@@ -366,7 +369,7 @@ GET|PUT|PATCH|DELETE /api/stashes/{slug}/state
 GET|POST /api/stashes/{slug}/comments, PATCH /api/stashes/{slug}/comments/{id}
 GET  /api/stashes/{slug}/collab                     WebSocket (TipTap + Yjs)
 GET  /api/search?bucket=team&q=...&path=/...
-GET  /api/history?bucket=team, POST /api/history/commit, GET /api/history/show, POST /api/history/restore
+GET  /api/history?bucket=team, POST /api/history/commit, GET /api/history/show, GET /api/history/diff, POST /api/history/restore
 ```
 
 The **content origin** serves `/s/*`, `/api/access`, path-scoped `/api/fs/*` (including `sqlite/query`, `sqlite/exec`, `sqlite/batch`, `sqlite/schema`, `/api/fs/watch` SSE), `/api/search`, `/_assets/location.js`, favicon/robots, and the `/_open` handshake. It does not expose bucket management, shares, tokens, MCP, `sqlite/diff`, history, or state APIs.
