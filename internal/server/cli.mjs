@@ -811,6 +811,14 @@ function handleProfile(args) {
         if (p.token) entry.headers = { Authorization: "Bearer " + p.token };
         servers["stache-" + name] = entry;
       }
+      const legacy = readLegacyToken();
+      if (Object.keys(servers).length === 0 && legacy) {
+        servers["stache-default"] = {
+          type: "http",
+          url: DEFAULT_ORIGIN + "/mcp",
+          headers: { Authorization: "Bearer " + legacy },
+        };
+      }
       console.log(JSON.stringify({ mcpServers: servers }, null, 2));
       break;
     }

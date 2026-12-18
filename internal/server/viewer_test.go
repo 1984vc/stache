@@ -332,6 +332,42 @@ func TestPublicShareOpenRedirectsAnonymousToContentOrigin(t *testing.T) {
 	}
 }
 
+func TestShellShareRawRedirectsToContentOrigin(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/report.md", []byte("# Raw Report\n"), admin); rec.Code != 200 {
+		t.Fatalf("seed public file: %d %s", rec.Code, rec.Body.String())
+	}
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/pub","access":{"public":true}}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share public: %d %s", recShare.Code, recShare.Body.String())
+	}
+	token := shareTokenFromResponse(t, recShare.Body.String())
+	rawPath := withShareToken("/s/main/pub/report.md?raw=1", token)
+
+	// Shell /s/...?raw=1 hands off to /api/open instead of returning the SPA shell.
+	rec := doReq(srv, "GET", "stache.example.com", rawPath, nil, nil)
+	wantOpen := "/api/open?next=" + url.QueryEscape(rawPath)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != wantOpen {
+		t.Fatalf("shell raw redirect: %d %q (want %q)", rec.Code, rec.Header().Get("Location"), wantOpen)
+	}
+	rec = doReq(srv, "GET", "stache.example.com", rec.Header().Get("Location"), nil, nil)
+	wantContent := "https://staches.example.com" + rawPath
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != wantContent {
+		t.Fatalf("open raw handoff: %d %q (want %q)", rec.Code, rec.Header().Get("Location"), wantContent)
+	}
+	rec = doReq(srv, "GET", "staches.example.com", rawPath, nil, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "# Raw Report\n" {
+		t.Fatalf("content raw bytes: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestPublicShareTokenCookieAndLinkPropagation(t *testing.T) {
 	srv := newTestServer(t, func(r *http.Request) *Identity {
 		if r.Header.Get("X-Test-User") == "admin" {

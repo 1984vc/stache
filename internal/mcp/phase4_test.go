@@ -285,6 +285,9 @@ func TestMCPEditMultiHunkURLsAutoOutlineCaseCollisionHistoryAndToolFiltering(t *
 	if strings.Contains(shareOut, `"isError":true`) || !strings.Contains(shareOut, `/s/main/Docs/spec.md`) {
 		t.Fatalf("legacy share_file callTool should remain compatible: %s", shareOut)
 	}
+	if strings.Contains(shareOut, `https://stache.example.com/s/main/Docs/spec.md`) {
+		t.Fatalf("share url should be path-based like the HTTP shares API: %s", shareOut)
+	}
 
 	// Short Markdown file omits auto-outline; truncated/long Markdown auto-attaches headings.
 	shortRead := mcpCall(t, h, "good", "read_file", map[string]any{"path": "/Docs/spec.md"})

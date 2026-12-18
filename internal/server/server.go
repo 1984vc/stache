@@ -112,7 +112,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /settings/buckets/{bucket}", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /activate", ui.ServeShellHTML)
 	if s.cfg.SeparateContentHost() {
-		s.shellMux.HandleFunc("GET /s/", ui.ServeShellHTML)
+		s.shellMux.HandleFunc("GET /s/", s.handleShellShare)
 	}
 	// Clean workspace URLs: /<bucket> and /<bucket>/<path>
 	s.shellMux.HandleFunc("/", s.handleWorkspaceShell)
@@ -394,6 +394,17 @@ func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleShellShare serves the SPA shell for viewer URLs on the shell origin.
+// Raw downloads (?raw=1) are handed to the /api/open handshake so clients that
+// follow redirects reach the content origin and receive the raw bytes.
+func (s *Server) handleShellShare(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("raw") == "1" {
+		http.Redirect(w, r, "/api/open?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
+		return
+	}
+	ui.ServeShellHTML(w, r)
+}
+
 func (s *Server) handleWorkspaceShell(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
@@ -448,8 +459,6 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	}
 	if sh != nil && tokenMatchesShare(nextToken, sh) {
 		s.setShareTokenCookie(w, sh.TokenValue())
-	} else if sh != nil && sh.Access.Public && s.requestHasShareToken(r, sh) {
-		next = appendShareQuery(next, sh.TokenValue())
 	}
 	allowed := false
 	if sh != nil {

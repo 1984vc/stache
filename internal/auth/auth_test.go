@@ -329,6 +329,51 @@ func TestBrokerES256LoginFlow(t *testing.T) {
 	}
 }
 
+func TestDeviceStartRejectsInvalidRequests(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{
+		Listen:       "127.0.0.1:8080",
+		DataDir:      t.TempDir(),
+		PublicOrigin: "https://stache.example.com",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	h := NewHandler(cfg, st)
+	mux := http.NewServeMux()
+	h.RegisterShellRoutes(mux)
+
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"malformed json", "{", http.StatusBadRequest},
+		{"missing name", `{}`, http.StatusBadRequest},
+		{"blank name", `{"name":"   "}`, http.StatusBadRequest},
+		{"valid", `{"name":"agent"}`, http.StatusOK},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "https://stache.example.com/api/device/start", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s: status = %d, want %d (%s)", tc.name, rec.Code, tc.want, rec.Body.String())
+		}
+		if tc.want == http.StatusOK {
+			var out map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["device_code"] == "" || out["verification_uri"] == "" {
+				t.Fatalf("valid device start response: %v %s", err, rec.Body.String())
+			}
+		}
+	}
+}
+
 func TestOAuthRedirectURIValidation(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(filepath.Join(t.TempDir(), ".stache", "app.db"), "")

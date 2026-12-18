@@ -55,6 +55,25 @@ func TestMCPBearerOnlyAndTools(t *testing.T) {
 		t.Fatalf("expected 401 with resource_metadata, got %d %q", rec.Code, rec.Header().Get("WWW-Authenticate"))
 	}
 
+	// Browser-based MCP clients get CORS preflight support.
+	pre := httptest.NewRequest(http.MethodOptions, "http://stache.example.com/mcp", nil)
+	pre.Header.Set("Origin", "https://inspector.example.com")
+	pre.Header.Set("Access-Control-Request-Method", "POST")
+	pre.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
+	prec := httptest.NewRecorder()
+	h.ServeHTTP(prec, pre)
+	if prec.Code != http.StatusNoContent ||
+		prec.Header().Get("Access-Control-Allow-Origin") != "https://inspector.example.com" ||
+		!strings.Contains(prec.Header().Get("Vary"), "Origin") ||
+		!strings.Contains(prec.Header().Get("Access-Control-Allow-Methods"), "POST") ||
+		!strings.Contains(prec.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Fatalf("unexpected CORS preflight: %d headers=%v", prec.Code, prec.Header())
+	}
+	corsRec := call("", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if corsRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("request without Origin should not get CORS headers")
+	}
+
 	// tools/list returns run_js and no query_csv/edit_csv
 	rec = call("Bearer good", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"run_js"`) || strings.Contains(rec.Body.String(), `"edit_csv"`) {

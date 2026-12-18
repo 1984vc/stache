@@ -69,8 +69,8 @@
   "vars": {
     "ENVIRONMENT": "production",
     "AUTH_MODE": "broker",
-    "AUTH_URL": "https://grant.1984vc.com",
-    "AUTH_ISSUER": "https://grant.1984vc.com",
+    "AUTH_URL": "https://auth.1984.vc",
+    "AUTH_ISSUER": "https://auth.1984.vc",
     "PUBLIC_ORIGIN": "https://stache.1984-dev.workers.dev",
     "STACHE_BUCKET_NAME": "1984-stache",
     "SEARCH_ENABLED": "1",

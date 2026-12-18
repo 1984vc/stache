@@ -97,8 +97,21 @@ type toolDef struct {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// /mcp is Bearer-only, so permissive CORS is safe and lets browser-based
+	// MCP clients (e.g. Inspectors) connect cross-origin.
+	if origin := r.Header.Get("Origin"); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+		w.Header().Set("Access-Control-Max-Age", "600")
+	}
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
+		w.Header().Set("Allow", "POST, OPTIONS")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -1511,7 +1524,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			_, _ = b.Store.Unshare(sh.Slug)
 			return fail(fmt.Errorf("share slug %q already exists in bucket %q", sh.Slug, other.Slug))
 		}
-		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + publicShareViewerURL(b.Slug, &sh), "created": created}, false
+		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": publicShareViewerURL(b.Slug, &sh), "created": created}, false
 
 	case "update_share":
 		var a struct {
@@ -1537,7 +1550,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"share": updated, "bucket": b.Slug, "path": apiPath(updated.Path), "url": h.cfg.PublicOrigin + publicShareViewerURL(b.Slug, &updated)}, false
+		return map[string]any{"share": updated, "bucket": b.Slug, "path": apiPath(updated.Path), "url": publicShareViewerURL(b.Slug, &updated)}, false
 
 	case "get_share":
 		var a struct {
@@ -1548,7 +1561,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": h.cfg.PublicOrigin + publicShareViewerURL(b.Slug, sh)}, false
+		return map[string]any{"share": sh, "bucket": b.Slug, "path": apiPath(sh.Path), "url": publicShareViewerURL(b.Slug, sh)}, false
 
 	case "list_shares":
 		var a struct {
@@ -1571,7 +1584,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 				"file":   sh.File,
 				"title":  sh.Title,
 				"public": sh.Access.Public,
-				"url":    h.cfg.PublicOrigin + publicShareViewerURL(b.Slug, sh),
+				"url":    publicShareViewerURL(b.Slug, sh),
 			})
 		}
 		return map[string]any{"bucket": b.Slug, "shares": out}, false
@@ -2115,12 +2128,12 @@ func toolDefinitions() []toolDef {
 		}, "path")},
 		{Name: "glob_files", Description: "Find files matching a glob pattern (supports **) sorted most-recently-modified first, returning {path, size, updatedAt, url} metadata.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Glob pattern"), "path": str("Base directory, bucket:/path, or Stache URL"), "limit": intT("Max matches")}, "pattern")},
 		{Name: "grep_files", Description: "Search file contents within a bucket (uses rg if available).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "pattern": str("Regex or literal pattern"), "path": str("Base directory, bucket:/path, or Stache URL"), "include": str("Filename glob filter"), "case_sensitive": boolT("Case sensitive (default true)"), "literal": boolT("Fixed string search"), "limit": intT("Max matches"), "context": intT("Lines of surrounding context (0-5)"), "files_only": boolT("Return matching file paths only")}, "pattern")},
-		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. Return a JSON-serializable value with `return` (for example `return rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "code")},
+		{Name: "run_js", Description: "Run a sandboxed JavaScript script (strict function body, synchronous host globals: fs, csv, sqlite, print, console; native JSON) scoped to one bucket with transactional filesystem and SQLite changes. `sqlite.query(...)` returns `{columns, rows, rowCount, truncated}`; `sqlite.exec(...)` returns `{rowsAffected, lastInsertRowid, sha256, size}` plus `columns/rows/rowCount/truncated` when a RETURNING statement yields rows; `sqlite.batch(...)` returns `{sha256, size, statements:[...]}`; `sqlite.tables(...)` returns an array of names. Return a JSON-serializable value with `return` (for example `return sqlite.query(...).rows.length;`). No Node APIs, modules, timers, or network.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "code": str("JavaScript source code (strict function body; use return ... for the result)"), "dry_run": boolT("Run without committing writes"), "timeout_ms": intT("Timeout in ms (default 5000, max 15000)")}, "code")},
 		{Name: "sqlite_query", Description: "Run a read-only SQL query against a SQLite file inside a bucket. Pass sha to query a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sql": str("SQL query"), "params": paramsT, "max_rows": intT("Max rows (default 500)"), "sha": str("Optional git commit SHA to query a historical snapshot (bucket admin)")}, "path", "sql")},
 		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Accepts either sql (+ params) or statements[] for atomic multi-statement parameterized batches. Foreign keys are enforced by default; supports RETURNING rows.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sql": str("SQL statement(s) to execute"), "params": paramsT, "statements": map[string]any{"type": "array", "description": "Optional atomic list of {sql, params?} statements", "items": map[string]any{"type": "object", "properties": map[string]any{"sql": str("SQL statement"), "params": paramsT}, "required": []string{"sql"}}}, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "path")},
 		{Name: "sqlite_diff", Description: "Compute a semantic SQLite schema and row diff between two git commits, or between a commit and the current working file. Bucket admins only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "from_sha": str("Older commit SHA (default: latest commit touching path / parent of to_sha)"), "to_sha": str("Newer commit SHA (omit to compare against the working file)"), "tables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "max_changes": intT("Max stored row changes (default 200, max 2000)"), "include_schema": boolT("Include schema DDL changes (default true)")}, "path")},
 		{Name: "sqlite_schema", Description: "Inspect SQLite schema metadata in one call: PRAGMA user_version, tables (columns, PK, foreign keys, indexes, row counts), views, and triggers. Pass sha to inspect a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sha": str("Optional git commit SHA for a historical snapshot (bucket admin)")}, "path")},
-		{Name: "share_directory", Description: "Share a directory or a single file inside a bucket (pass a file path or the file field to share one file while keeping siblings private).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
+		{Name: "share_directory", Description: "Share a directory or a single file inside a bucket (pass a file path or the file field to share one file while keeping siblings private). Returns a path-based viewer URL (resolve against the server origin).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
 		{Name: "update_share", Description: "Update an existing share's metadata or access. Pass new_slug only when an admin explicitly wants to rename the internal API slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "new_slug": str("Optional admin override to rename the internal API slug; omit unless explicitly asked"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
 		{Name: "get_share", Description: "Inspect a share by slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "list_shares", Description: "List shares in a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT})},

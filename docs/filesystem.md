@@ -218,13 +218,13 @@ curl -s -X POST https://stache.example.com/api/fs/sqlite/query \
 - SQLite mutations take a shared bucket snapshot lock; git commits take the exclusive lock so a commit never captures a mid-write database. Journal/WAL/SHM files are ignored by git.
 - `POST /api/fs/sqlite/diff` computes a semantic schema + row diff (schema changes, added/removed columns, inserted/deleted/updated rows with exact changed columns, PK/composite PK/WITHOUT ROWID/rowid fallback, truncation bounds with full counts). `to_sha` omitted compares the working file to the latest commit touching the path; `from_sha` omitted compares a commit to its first parent. Shell origin only, bucket admin.
 - `GET /api/fs/sqlite/schema` returns `userVersion`, tables with columns/PK/foreign keys/indexes/row counts, views, and triggers; supports historical `sha` for bucket admins.
-- In JavaScript (`run_js`), `sqlite.query(path, sql, params?)`, `sqlite.exec(path, sql, params?, opts?)`, `sqlite.batch(path, stmts, opts?)`, and `sqlite.tables(path)` operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes. `exec` and `batch` support `RETURNING` and `{foreign_keys:false}`.
+- In JavaScript (`run_js`), `sqlite.query(path, sql, params?)` returns `{columns, rows, rowCount, truncated}`, `sqlite.exec(path, sql, params?, opts?)` returns `{rowsAffected, lastInsertRowid, sha256, size}` plus `columns/rows/rowCount/truncated` when `RETURNING` yields rows, `sqlite.batch(path, stmts, opts?)` returns `{sha256, size, statements:[...]}`, and `sqlite.tables(path)` returns an array of names. They operate against staged database bytes so file and DB changes commit or roll back together with `fs` writes. `exec` and `batch` support `RETURNING` and `{foreign_keys:false}`.
 
 ## Viewer URLs
 
 `GET /s/<bucket>/<path>` serves shared content (or bucket-admin previews of unshared content):
 
-- Markdown (`.md`/`.markdown`) is rendered on the fly with GFM tables/tasks/strikethrough and displayed in a responsive light/dark template. `?raw=1` returns raw bytes.
+- Markdown (`.md`/`.markdown`) is rendered on the fly with GFM tables/tasks/strikethrough and displayed in a responsive light/dark template. `?raw=1` returns raw bytes on the content origin; when origins are split, the shell origin's `/s/...?raw=1` redirects through `/api/open?next=...` to the content origin (follow redirects).
 - Raw file downloads: `GET`/`HEAD /api/fs/file?bucket=team&path=/file` streams exact bytes with Content-Type, ETag, Range, and conditional-request support (Bearer token or session/view cookie on the matching origin). Use it for large/binary downloads; MCP `read_file` returns file content as JSON text.
 - Directories redirect to a trailing slash, then render the first present entry of `index.html`, `index.md`, `index.markdown`, `README.md`; otherwise show a directory listing. `?view=files` forces the listing.
 - Extensionless paths inside a share try `<path>.html` then `<path>.md`.
@@ -314,7 +314,7 @@ MCP and the embedded `/cli` helper use the same operations:
 - Filesystem: `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`; discovery also mentions `/cli` directory sync (`clone`/`pull`/`push`/`status`) and `/api/fs/tree`/`/api/fs/sync`
 - SQLite/JavaScript: `sqlite_query`, `sqlite_exec`, `sqlite_batch`, `sqlite_diff`, `sqlite_schema`, `run_js`
 - Context: `get_context` (loads ancestor `AGENTS.md` files; `ls` returns a `contextFiles` hint)
-- Shares: `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory`
+- Shares: `share_directory` *(directory or single file)*, `update_share`, `get_share`, `list_shares`, `unshare_directory`
 - State/comments: `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment`
 
 ## Scoped tokens and live updates

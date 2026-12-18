@@ -105,7 +105,7 @@ For `/s/<bucket>/<path>`:
 1. Bucket lookup matches slug or title (case-insensitive).
 2. Path is validated with normal path rules (no `.stache`, `.git`, symlinks, etc.).
 3. Authorization succeeds if the caller is a bucket admin or the nearest covering share allows the caller. Unauthenticated users see a sign-in gate or `401`; authenticated unauthorized users get `403`.
-4. Directories render `index.html`/`index.md`/`index.markdown`/`README.md` or a listing (`?view=files` forces listing). Single-file shares render only their target file. Markdown is rendered on the fly; `?raw=1` returns raw bytes.
+4. Directories render `index.html`/`index.md`/`index.markdown`/`README.md` or a listing (`?view=files` forces listing). Single-file shares render only their target file. Markdown is rendered on the fly; `?raw=1` returns raw bytes on the content origin (when origins are split, the shell origin's `/s/...?raw=1` redirects through `/api/open`).
 5. When origins are split, the shell frames the content origin through `/api/open`; the resulting `stache_view` cookie is scoped to the share's bucket + path and expires after one hour.
 
 ## Permission checks

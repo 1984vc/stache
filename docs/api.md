@@ -242,7 +242,7 @@ POST /api/fs/js
 → {"output":"","result":1,"written":[...],"committed":true,"dryRun":false}
 ```
 
-Scripts run as a strict function body with synchronous globals `fs` (`read`, `write`, `delete`, `mkdir`, `exists`, `list`, `stat`), `sqlite` (`query`, `exec`, `tables`), `csv` (`parse`, `stringify`), `print`, and `console` (`log`/`info`/`warn`/`error`/`debug`), plus native `JSON` and other standard JS built-ins. Return a JSON-serializable value with `return`; host functions throw a JS `Error` on failure. There are no Node APIs, modules, timers, network, or arbitrary host filesystem APIs.
+Scripts run as a strict function body with synchronous globals `fs` (`read`, `write`, `delete`, `mkdir`, `exists`, `list`, `stat`), `sqlite` (`query`, `exec`, `batch`, `tables`), `csv` (`parse`, `stringify`), `print`, and `console` (`log`/`info`/`warn`/`error`/`debug`), plus native `JSON` and other standard JS built-ins. `sqlite.query(...)` returns `{columns, rows, rowCount, truncated}`, `sqlite.exec(...)` returns `{rowsAffected, lastInsertRowid, sha256, size}` (plus `columns/rows/rowCount/truncated` when `RETURNING` yields rows), `sqlite.batch(...)` returns `{sha256, size, statements:[...]}`, and `sqlite.tables(...)` returns an array of names. Return a JSON-serializable value with `return`; host functions throw a JS `Error` on failure. There are no Node APIs, modules, timers, network, or arbitrary host filesystem APIs.
 
 `dry_run: true` executes and returns outputs/result without committing. Timeouts are capped at 15000 ms; output at 256 KiB. Filesystem and SQLite changes share one optimistic transaction and roll back together on script error, timeout, or commit conflict.
 
@@ -463,7 +463,7 @@ Supported JSON-RPC methods: `initialize`, `ping`, `tools/list`, `tools/call`, `r
 | `sqlite_query`, `sqlite_exec` | `bucket`, `path`, `sql`, `params`, `max_rows` / `create`, `expected_sha256`, `foreign_keys`; `sqlite_query` accepts historical `sha` |
 | `sqlite_batch` | `bucket`, `path`, `statements` (`[{sql, params}]`), `create`, `expected_sha256`, `foreign_keys` |
 | `sqlite_diff`, `sqlite_schema` | `bucket`, `path` (+ `from_sha`/`to_sha`/`tables`/`max_changes`/`include_schema`; schema accepts historical `sha`) |
-| `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; `share_file` (or `share_directory` with a file path/`file`) scopes to one file; `list_shares` takes `bucket` |
+| `share_directory`, `update_share`, `get_share`, `list_shares`, `unshare_directory` | share metadata/access; pass a file path or `file` to `share_directory` to scope to one file; `list_shares` takes `bucket`; share responses include a path-based `url` (resolve against the server origin) |
 | `get_state`, `put_state`, `patch_state`, `reset_state` | share `slug`, value/patch, optional `if_match` |
 | `list_comments`, `add_comment`, `resolve_comment` | share `slug`, `id`, `file`, `anchor`, `body`, `resolved` |
 
@@ -503,7 +503,7 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 - Paths are normalized segment by segment; `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected. `.stache` is blocked for non-admin reads and writes; bucket admins can read metadata but not write it via FS APIs.
 - `GET /s/<bucket>` redirects to `/s/<bucket>/`; directory paths redirect to a trailing slash.
 - Directory requests render `index.html`, `index.md`, `index.markdown`, or `README.md`, else a directory listing; `?view=files` forces the listing.
-- Files can be downloaded raw with `GET`/`HEAD /api/fs/file?bucket=<bucket>&path=<path>` (exact bytes, `Content-Type`, `ETag`, `Range`; Bearer token or viewer/session cookie). Prefer this over MCP `read_file` text JSON for large or binary files; `/s/<bucket>/<path>?raw=1` also returns raw viewer bytes.
+- Files can be downloaded raw with `GET`/`HEAD /api/fs/file?bucket=<bucket>&path=<path>` (exact bytes, `Content-Type`, `ETag`, `Range`; Bearer token or viewer/session cookie). Prefer this over MCP `read_file` text JSON for large or binary files; `/s/<bucket>/<path>?raw=1` also returns raw viewer bytes on the content origin (on split-origin deployments, shell-origin `?raw=1` redirects through `/api/open?next=...` to the content origin; follow redirects).
 - Markdown is rendered per request with Goldmark GFM; `?raw=1` serves raw bytes.
 - HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.

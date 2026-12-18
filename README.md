@@ -239,7 +239,7 @@ https://<PUBLIC_ORIGIN>/mcp
 | **Filesystem** | `ls`, `stat`, `mkdir`, `mv`, `cp`, `rm` *(cross-bucket `mv`/`cp` when admin of both)* |
 | **Files & Search** | `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_files`, `run_js` |
 | **SQLite** | `sqlite_query` *(live or historical `sha`)*, `sqlite_exec` *(auto-transactional, FK on, `RETURNING`, `expected_sha256` CAS)*, `sqlite_batch` *(atomic multi-statement/row-level locking)*, `sqlite_diff` *(semantic schema/row history diff)*, `sqlite_schema` *(one-call introspection)* |
-| **Sharing** | `share_directory`, `share_file`, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
+| **Sharing** | `share_directory` *(directory or single file)*, `update_share`, `get_share`, `list_shares`, `unshare_directory` |
 | **State & Comments** | `get_state`, `put_state`, `patch_state`, `reset_state`, `list_comments`, `add_comment`, `resolve_comment` |
 
 Every bucket-scoped tool takes a `bucket` argument. Metadata lives under `.stache/` and is readable by bucket admins through the filesystem APIs but never exposed publicly.
@@ -256,7 +256,7 @@ fs.write("/crm/summary.md", "# CRM\n\nTotal contacts: " + rows.rows[0][0] + "\n"
 return rows.rowCount;
 ```
 
-Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you need to handle errors in-script. No Node APIs, modules, timers, network, or arbitrary host filesystem access are exposed.
+`sqlite.query(...)` returns `{columns, rows, rowCount, truncated}`, `sqlite.exec(...)` returns `{rowsAffected, lastInsertRowid, sha256, size}` (plus `columns/rows/rowCount/truncated` with `RETURNING`), and `sqlite.tables(...)` returns an array of names. Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you need to handle errors in-script. No Node APIs, modules, timers, network, or arbitrary host filesystem access are exposed.
 
 ---
 
@@ -280,7 +280,7 @@ Host functions throw a JS `Error` on failure, so wrap in `try`/`catch` if you ne
 
 - **Plain files are the source of truth.** There is no separate index to synchronize; shares and metadata live in `.stache/` next to the files they describe.
 - **Hidden/protected paths:** `.stache/` is never exposed publicly or in non-admin listings; `.git/`, symlinks, `.env`, `.dev.vars`, and `.npmrc` are rejected everywhere.
-- **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes).
+- **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes on the content origin; on split-origin deployments the shell origin redirects `?raw=1` through `/api/open`).
 - **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
 - **Directory sync:** `GET /api/fs/tree?bucket=<bucket>&path=<dir>` returns a recursive file manifest (`files` with per-file sha256/size plus a `revision`); `POST /api/fs/sync` applies atomic `put`/`delete` batches guarded by `expected_revision` and returns the new manifest. The `/cli` helper wraps this as `clone`, `pull`, `push`, and `status` plus `login`, `put`, `get`, and `ls`, keeping local sync metadata in `.stache/sync.json`.
 - **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest, and internal API slugs are auto-generated with a 12-char base36 suffix (admins can override). Public shares also receive an unguessable 12-char base36 token appended as `?share=<token>` (public viewer/API requests require it; valid visits set a share cookie so relative links and apps keep working). Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
