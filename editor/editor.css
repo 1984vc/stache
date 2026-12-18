@@ -224,6 +224,13 @@
   margin: 1.6em 0;
 }
 
+.stache-editor .tableWrapper {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+
 .stache-editor table {
   border-collapse: collapse;
   width: 100%;
@@ -615,6 +622,27 @@
   background: #2a2a35;
   border-color: #3a3a4a;
   color: #ececf1;
+}
+
+@media (max-width: 720px) {
+  .ed-canvas {
+    padding: 28px 16px 30vh;
+  }
+
+  .stache-editor table {
+    table-layout: auto;
+    width: max-content;
+    min-width: 100%;
+    overflow: visible;
+  }
+
+  .stache-editor th,
+  .stache-editor td {
+    min-width: 7rem;
+    max-width: 18rem;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
 }
 
 @media (max-width: 900px) {

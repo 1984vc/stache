@@ -100,6 +100,7 @@ func IsMarkdown(path string) bool {
 var mdRenderer = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
 var externalAnchorRe = regexp.MustCompile(`<a\s+href="https?://[^"]*"[^>]*>`)
+var markdownTableRe = regexp.MustCompile(`(?s)<table>(.*?)</table>`)
 
 // addExternalLinkTargets ensures external http(s) links rendered by goldmark
 // (including GFM autolinks) open in a new tab rather than navigating the
@@ -111,6 +112,13 @@ func addExternalLinkTargets(rendered string) string {
 		}
 		return tag[:len(tag)-1] + ` target="_blank" rel="noopener noreferrer">`
 	})
+}
+
+// wrapMarkdownTables puts each GFM table in a horizontal scroll container so
+// narrow screens scroll sideways instead of squeezing columns into unreadable
+// strips.
+func wrapMarkdownTables(rendered string) string {
+	return markdownTableRe.ReplaceAllString(rendered, `<div class="table-scroll"><table>$1</table></div>`)
 }
 
 var markdownPage = template.Must(template.New("md").Parse(`<!doctype html>
@@ -159,12 +167,16 @@ pre{background:var(--code);border:1px solid var(--line);border-radius:10px;paddi
 pre code{background:transparent;padding:0;font-size:.86em}
 img{max-width:100%;height:auto;border-radius:10px}
 hr{border:0;border-top:1px solid var(--line);margin:2em 0}
-table{width:100%;border-collapse:collapse;margin:1.2em 0;font-size:.94em;display:block;overflow-x:auto}
-th,td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
+.table-scroll{margin:1.2em 0;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:thin;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.table-scroll table{width:max-content;min-width:100%;border-collapse:collapse;margin:0;font-size:.94em}
+th,td{border:0;border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top;min-width:7rem;max-width:20rem;white-space:normal;overflow-wrap:break-word}
+th:last-child,td:last-child{border-right:0}
+tbody tr:last-child td{border-bottom:0}
 th{background:var(--quote);font-weight:600}
 tr:nth-child(even) td{background:color-mix(in srgb,var(--quote) 55%,transparent)}
 input[type=checkbox]{margin-right:.4em}
 @media (max-width:720px){main{padding:0 14px}.top{padding:14px 14px 0}article{padding:24px 20px;border-radius:12px;font-size:16px}h1{font-size:1.7em}}
+@media (max-width:480px){article{padding:20px 14px}}
 </style>
 </head>
 <body>
@@ -208,9 +220,9 @@ func RenderMarkdownHTMLWithNav(fallbackTitle, source, navHTML, actionsHTML strin
 	var out bytes.Buffer
 	err := markdownPage.Execute(&out, map[string]any{
 		"Title":   title,
-		"Body":    template.HTML(addExternalLinkTargets(htmlBody.String())), //nolint:gosec // goldmark sanitized rendering
-		"Nav":     template.HTML(navHTML),                                   //nolint:gosec // escaped by caller
-		"Actions": template.HTML(actionsHTML),                               //nolint:gosec // escaped by caller
+		"Body":    template.HTML(wrapMarkdownTables(addExternalLinkTargets(htmlBody.String()))), //nolint:gosec // goldmark sanitized rendering
+		"Nav":     template.HTML(navHTML),                                                       //nolint:gosec // escaped by caller
+		"Actions": template.HTML(actionsHTML),                                                   //nolint:gosec // escaped by caller
 	})
 	return out.String(), err
 }

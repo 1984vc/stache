@@ -206,8 +206,11 @@ func TestRenderMarkdownHTML(t *testing.T) {
 	if !strings.Contains(html, "<title>Quarterly Plan</title>") {
 		t.Fatalf("missing frontmatter title in html: %s", html)
 	}
-	if !strings.Contains(html, "<table>") {
-		t.Fatalf("missing GFM table in html: %s", html)
+	if !strings.Contains(html, `<div class="table-scroll"><table>`) {
+		t.Fatalf("missing wrapped GFM table in html: %s", html)
+	}
+	if !strings.Contains(html, "width:max-content") || strings.Contains(html, "display:block;overflow-x:auto") {
+		t.Fatalf("markdown table CSS should scroll without squeezing: %s", html)
 	}
 }
 
