@@ -1,5 +1,5 @@
 import "./styles.css";
-import { createUnlockedAudio, openTTSPlayer, type TTSPlayerHandle } from "./tts-player";
+import { createUnlockedAudio, createUnlockedAudioContext, openTTSPlayer, type TTSPlayerHandle } from "./tts-player";
 
 interface User {
   email: string;
@@ -909,7 +909,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     errSlot.replaceChildren(msg ? el("div", { class: "error" }, msg) : "");
   };
 
-  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement) => {
+  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement, audioContext: AudioContext | null) => {
     try {
       const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(filePath)}`);
       ttsHandle?.close();
@@ -919,12 +919,14 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         markdown: text,
         title: filePath.split("/").filter(Boolean).pop() || "Document",
         audio,
+        audioContext,
         onClose: () => {
           ttsHandle = null;
         },
       });
     } catch (err: any) {
       audio.remove();
+      if (audioContext) void audioContext.close().catch(() => {});
       showError(`Listen failed: ${err.message}`);
     }
   };
@@ -1474,7 +1476,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
               onClick: async () => {
                 // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
                 const audio = createUnlockedAudio();
-                await openListen(bucket.slug, activePath, audio);
+                const audioContext = createUnlockedAudioContext();
+                await openListen(bucket.slug, activePath, audio, audioContext);
               },
             },
             "Listen",
@@ -2042,7 +2045,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     }
   }
   let ttsHandle: TTSPlayerHandle | null = null;
-  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement) => {
+  const openListen = async (bucketSlug: string, filePath: string, audio: HTMLAudioElement, audioContext: AudioContext | null) => {
     try {
       const text = await apiText(`/api/fs/file?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(filePath)}`);
       ttsHandle?.close();
@@ -2052,12 +2055,14 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
         markdown: text,
         title: filePath.split("/").filter(Boolean).pop() || "Document",
         audio,
+        audioContext,
         onClose: () => {
           ttsHandle = null;
         },
       });
     } catch (err: any) {
       audio.remove();
+      if (audioContext) void audioContext.close().catch(() => {});
       toast(`Listen failed: ${err.message}`);
     }
   };
@@ -2270,7 +2275,8 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
               onClick: async () => {
                 // Must run synchronously inside the tap gesture to unlock audio on iOS Safari.
                 const audio = createUnlockedAudio();
-                await openListen(bucketSlug, rel, audio);
+                const audioContext = createUnlockedAudioContext();
+                await openListen(bucketSlug, rel, audio, audioContext);
               },
             },
             "Listen",

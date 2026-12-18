@@ -7,6 +7,8 @@ export interface TTSPlayerOptions {
   title: string;
   /** Optional pre-unlocked audio element created synchronously in a user gesture (iOS Safari). */
   audio?: HTMLAudioElement;
+  /** Optional pre-unlocked AudioContext for progressive PCM playback created in a user gesture. */
+  audioContext?: AudioContext | null;
   onClose?: () => void;
 }
 
@@ -15,8 +17,17 @@ export interface TTSPlayerHandle {
 }
 
 type PlaybackState = "idle" | "loading" | "playing" | "paused" | "stopped" | "error";
+type PlayMode = "none" | "pcm" | "blob";
+
+interface CachedPcm {
+  sampleRate: number;
+  channels: number;
+  bytes: Uint8Array;
+}
 
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
+const MAX_CACHE_ENTRIES = 30;
+const EMPTY_BYTES = new Uint8Array(0);
 
 function buildSilentWavDataUri(): string {
   const sampleRate = 8000;
@@ -76,6 +87,31 @@ export function createUnlockedAudio(): HTMLAudioElement {
   return audio;
 }
 
+/**
+ * Create and unlock an AudioContext during a user gesture so progressive PCM
+ * streaming can start without waiting for the full paragraph download.
+ */
+export function createUnlockedAudioContext(): AudioContext | null {
+  try {
+    const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctor) return null;
+    const ctx: AudioContext = new Ctor();
+    try {
+      const buf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // Unlock ping is best effort.
+    }
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
 function readInitialSpeed(): number {
   try {
     const raw = localStorage.getItem("stache.tts.speed");
@@ -87,8 +123,54 @@ function readInitialSpeed(): number {
   return 1;
 }
 
+function isPcmContentType(contentType: string): boolean {
+  const ct = contentType.toLowerCase();
+  return ct.includes("pcm") || ct.includes("l16") || ct.startsWith("audio/raw");
+}
+
+function parsePcmInfo(contentType: string): { sampleRate: number; channels: number } {
+  const rateMatch = /rate=(\d+)/i.exec(contentType);
+  const channelsMatch = /channels=(\d+)/i.exec(contentType);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  const channels = channelsMatch ? Number(channelsMatch[1]) : 1;
+  return {
+    sampleRate: Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 24000,
+    channels: Number.isFinite(channels) && channels >= 1 && channels <= 2 ? channels : 1,
+  };
+}
+
+function decodePcm16(bytes: Uint8Array, channels: number): Float32Array<ArrayBuffer> {
+  const frameBytes = 2 * Math.max(1, channels);
+  const frames = Math.floor(bytes.length / frameBytes);
+  const out = new Float32Array(frames);
+  if (frames === 0) return out;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (channels <= 1) {
+    for (let i = 0; i < frames; i++) {
+      out[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    return out;
+  }
+  for (let i = 0; i < frames; i++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) {
+      sum += view.getInt16((i * channels + c) * 2, true) / 32768;
+    }
+    out[i] = sum / channels;
+  }
+  return out;
+}
+
+function mergeBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
 export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
-  const { bucket, path, markdown, title, onClose } = options;
+  const { markdown, title, onClose } = options;
   const segments: TTSSegment[] = parseMarkdownForTTS(markdown);
   const audio = options.audio || document.createElement("audio");
   audio.setAttribute("playsinline", "");
@@ -110,8 +192,20 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
   let programmaticScrollTimer = 0;
   let lastSessionKey = "";
 
-  const cache = new Map<number, string>();
-  const inflight = new Map<number, { controller: AbortController; promise: Promise<string> }>();
+  let audioCtx: AudioContext | null = options.audioContext || null;
+  let playMode: PlayMode = "none";
+  let activePcmSources: AudioBufferSourceNode[] = [];
+  let pcmChainEnd = 0;
+  let pcmSegmentStart = 0;
+  let pcmScheduledDuration = 0;
+  let pcmPendingSources = 0;
+  let pcmStreamDone = false;
+  let pcmTimer = 0;
+
+  let currentController: AbortController | null = null;
+  const pcmCache = new Map<number, CachedPcm>();
+  const blobCache = new Map<number, string>();
+  const inflight = new Map<number, { controller: AbortController; promise: Promise<void> }>();
 
   // ── DOM ────────────────────────────────────────────────────────────────
   const root = document.createElement("div");
@@ -246,14 +340,273 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
   root.append(panel, audio);
   document.body.append(root);
 
-  // ── Audio fetch / cache / prefetch ─────────────────────────────────────
-  async function fetchSegmentUrl(index: number, signal: AbortSignal): Promise<string> {
-    const seg = segments[index];
-    if (!seg) throw new Error("No paragraph selected.");
+  // ── Audio context / PCM helpers ────────────────────────────────────────
+  function getAudioContext(): AudioContext | null {
+    if (audioCtx) return audioCtx;
+    try {
+      const Ctor = (window as any).AudioContext || (window as any).webkitAudioContext;
+      if (!Ctor) return null;
+      audioCtx = new Ctor();
+    } catch {
+      return null;
+    }
+    return audioCtx;
+  }
+
+  function resumeAudioContext(): void {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state === "suspended") void ctx.resume().catch(() => {});
+  }
+
+  function stopPcmSources(): void {
+    for (const src of activePcmSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // already ended or never started
+      }
+    }
+    activePcmSources = [];
+    pcmPendingSources = 0;
+    pcmStreamDone = false;
+    pcmChainEnd = 0;
+    pcmSegmentStart = 0;
+    pcmScheduledDuration = 0;
+  }
+
+  function syncPcmTimer(): void {
+    const shouldRun = playMode === "pcm" && !closed && playbackState === "playing";
+    if (shouldRun && !pcmTimer) {
+      pcmTimer = window.setInterval(updateProgress, 200);
+    } else if (!shouldRun && pcmTimer) {
+      window.clearInterval(pcmTimer);
+      pcmTimer = 0;
+    }
+  }
+
+  function setPcmCache(index: number, value: CachedPcm): void {
+    pcmCache.set(index, value);
+    while (pcmCache.size > MAX_CACHE_ENTRIES) {
+      const first = pcmCache.keys().next().value as number | undefined;
+      if (first === undefined || first === index) break;
+      pcmCache.delete(first);
+    }
+  }
+
+  function setBlobCache(index: number, url: string): void {
+    blobCache.set(index, url);
+    while (blobCache.size > MAX_CACHE_ENTRIES) {
+      const first = blobCache.keys().next().value as number | undefined;
+      if (first === undefined || first === index) break;
+      const old = blobCache.get(first);
+      blobCache.delete(first);
+      if (old) URL.revokeObjectURL(old);
+    }
+  }
+
+  function schedulePcmChunk(samples: Float32Array<ArrayBuffer>, sampleRate: number, token: number): void {
+    const ctx = audioCtx;
+    if (!ctx || samples.length === 0) return;
+    const buffer = ctx.createBuffer(1, samples.length, sampleRate);
+    try {
+      buffer.copyToChannel(samples, 0);
+    } catch {
+      return;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.value = speed;
+    src.connect(ctx.destination);
+    const lead = 0.06;
+    const startAt = Math.max(ctx.currentTime + lead, pcmChainEnd);
+    if (pcmPendingSources === 0) pcmSegmentStart = startAt;
+    const duration = buffer.duration / speed;
+    pcmChainEnd = startAt + duration;
+    pcmScheduledDuration = Math.max(0, pcmChainEnd - pcmSegmentStart);
+    pcmPendingSources++;
+    activePcmSources.push(src);
+    src.onended = () => {
+      pcmPendingSources = Math.max(0, pcmPendingSources - 1);
+      const idx = activePcmSources.indexOf(src);
+      if (idx >= 0) activePcmSources.splice(idx, 1);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+      if (closed || token !== playToken || playMode !== "pcm") return;
+      if (playbackState === "playing") {
+        updateProgress();
+        if (pcmStreamDone && pcmPendingSources === 0) {
+          loadedIndex = null;
+          if (activeIndex < segments.length - 1) {
+            void startPlayback(activeIndex + 1);
+          } else {
+            finished = true;
+            setState("stopped");
+          }
+        }
+      }
+    };
+    src.start(startAt);
+  }
+
+  async function playPcmBytes(cached: CachedPcm, index: number, token: number): Promise<void> {
+    const ctx = getAudioContext();
+    if (!ctx) {
+      setState("error", "Streaming audio is not supported in this browser.");
+      return;
+    }
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        // ignore resume rejection; scheduling below still works on most browsers
+      }
+    }
+    if (token !== playToken || closed) return;
+    const samples = decodePcm16(cached.bytes, cached.channels);
+    if (samples.length === 0) {
+      setState("error", "Audio stream returned no audio.");
+      return;
+    }
+    playMode = "pcm";
+    loadedIndex = index;
+    pcmStreamDone = false;
+    pcmPendingSources = 0;
+    pcmChainEnd = 0;
+    pcmSegmentStart = 0;
+    pcmScheduledDuration = 0;
+    schedulePcmChunk(samples, cached.sampleRate, token);
+    pcmStreamDone = true;
+    setState("playing");
+    prefetchIndex(index + 1);
+  }
+
+  async function streamPcmResponse(
+    res: Response,
+    index: number,
+    token: number,
+    controller: AbortController,
+  ): Promise<void> {
+    const { sampleRate, channels } = parsePcmInfo(res.headers.get("content-type") || "");
+    const ctx = getAudioContext();
+    if (!ctx) {
+      setState("error", "Streaming audio is not supported in this browser.");
+      return;
+    }
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        // ignore; playback scheduling below may still continue
+      }
+    }
+    if (token !== playToken || closed) return;
+    const reader = res.body?.getReader();
+    if (!reader) {
+      try {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (token !== playToken || closed) return;
+        const cached: CachedPcm = { sampleRate, channels, bytes };
+        setPcmCache(index, cached);
+        await playPcmBytes(cached, index, token);
+      } catch (err: any) {
+        if (token !== playToken || closed) return;
+        if (err?.name === "AbortError") return;
+        setState("error", err?.message || "Could not load audio.");
+      }
+      return;
+    }
+
+    const frameBytes = 2 * channels;
+    let leftover = EMPTY_BYTES;
+    const allChunks: Uint8Array[] = [];
+    let totalLen = 0;
+    let started = false;
+
+    const startSegment = () => {
+      if (started) return;
+      started = true;
+      playMode = "pcm";
+      loadedIndex = index;
+      pcmStreamDone = false;
+      pcmPendingSources = 0;
+      pcmChainEnd = 0;
+      pcmSegmentStart = 0;
+      pcmScheduledDuration = 0;
+      setState("playing");
+      prefetchIndex(index + 1);
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (token !== playToken || closed) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          controller.abort();
+          return;
+        }
+        if (value && value.length > 0) {
+          const combined = leftover.length > 0 ? mergeBytes(leftover, value) : value;
+          const usable = combined.length - (combined.length % frameBytes);
+          if (usable > 0) {
+            const pcmBytes = combined.slice(0, usable);
+            allChunks.push(pcmBytes);
+            totalLen += usable;
+            const samples = decodePcm16(pcmBytes, channels);
+            if (!started) startSegment();
+            schedulePcmChunk(samples, sampleRate, token);
+          }
+          leftover = usable < combined.length ? combined.slice(usable) : EMPTY_BYTES;
+        }
+        if (done) break;
+      }
+    } catch (err: any) {
+      if (token !== playToken || closed) return;
+      if (err?.name === "AbortError") return;
+      setState("error", err?.message || "Audio stream failed.");
+      return;
+    }
+
+    if (token !== playToken || closed) return;
+    pcmStreamDone = true;
+    if (!started) {
+      setState("error", "Audio stream returned no audio.");
+      return;
+    }
+    if (totalLen > 0) {
+      const bytes = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const chunk of allChunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      setPcmCache(index, { sampleRate, channels, bytes });
+    }
+    if (pcmPendingSources === 0 && playMode === "pcm" && token === playToken) {
+      loadedIndex = null;
+      if (activeIndex < segments.length - 1) {
+        void startPlayback(activeIndex + 1);
+      } else {
+        finished = true;
+        setState("stopped");
+      }
+    }
+  }
+
+  // ── Fetch / cache / prefetch ───────────────────────────────────────────
+  async function fetchTTS(spokenText: string, signal: AbortSignal): Promise<Response> {
     const res = await fetch("/api/ai/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Stache-CSRF": "1" },
-      body: JSON.stringify({ input: seg.spokenText }),
+      body: JSON.stringify({ input: spokenText }),
       signal,
     });
     if (!res.ok) {
@@ -266,36 +619,55 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
       }
       throw new Error(msg);
     }
-    const blob = await res.blob();
-    if (closed || signal.aborted) throw new DOMException("Aborted", "AbortError");
-    const url = URL.createObjectURL(blob);
-    cache.set(index, url);
-    return url;
+    return res;
   }
 
-  function getSegmentUrl(index: number): Promise<string> {
-    const cached = cache.get(index);
-    if (cached) return Promise.resolve(cached);
-    const existing = inflight.get(index);
-    if (existing) return existing.promise;
-    const controller = new AbortController();
-    const promise = fetchSegmentUrl(index, controller.signal).finally(() => {
-      const cur = inflight.get(index);
-      if (cur && cur.controller === controller) inflight.delete(index);
-    });
-    inflight.set(index, { controller, promise });
-    return promise;
-  }
-
-  function abortFetches(): void {
-    for (const { controller } of inflight.values()) controller.abort();
+  function abortAllFetches(): void {
+    if (currentController) {
+      try {
+        currentController.abort();
+      } catch {
+        // ignore
+      }
+      currentController = null;
+    }
+    for (const { controller } of inflight.values()) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }
     inflight.clear();
+  }
+
+  async function prefetchSegment(index: number, signal: AbortSignal): Promise<void> {
+    const seg = segments[index];
+    if (!seg) return;
+    const res = await fetchTTS(seg.spokenText, signal);
+    const ct = res.headers.get("content-type") || "";
+    if (isPcmContentType(ct)) {
+      const { sampleRate, channels } = parsePcmInfo(ct);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (closed || signal.aborted) return;
+      setPcmCache(index, { sampleRate, channels, bytes });
+    } else {
+      const blob = await res.blob();
+      if (closed || signal.aborted) return;
+      setBlobCache(index, URL.createObjectURL(blob));
+    }
   }
 
   function prefetchIndex(index: number): void {
     if (closed || index < 0 || index >= segments.length) return;
-    if (cache.has(index) || inflight.has(index)) return;
-    void getSegmentUrl(index).catch(() => {
+    if (pcmCache.has(index) || blobCache.has(index) || inflight.has(index)) return;
+    const controller = new AbortController();
+    const promise = prefetchSegment(index, controller.signal).finally(() => {
+      const cur = inflight.get(index);
+      if (cur && cur.controller === controller) inflight.delete(index);
+    });
+    inflight.set(index, { controller, promise });
+    void promise.catch(() => {
       // Prefetch failures are non-fatal; foreground playback will retry.
     });
   }
@@ -308,7 +680,7 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
   function statusText(): string {
     switch (playbackState) {
       case "loading":
-        return "Loading audio…";
+        return "Buffering…";
       case "playing":
         return "Playing";
       case "paused":
@@ -344,8 +716,13 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
 
   function updateProgress(): void {
     const total = segments.length;
-    const dur = audio.duration;
-    const within = Number.isFinite(dur) && dur > 0 ? Math.min(1, Math.max(0, audio.currentTime / dur)) : 0;
+    let within = 0;
+    if (playMode === "pcm" && audioCtx && pcmScheduledDuration > 0) {
+      within = Math.min(1, Math.max(0, (audioCtx.currentTime - pcmSegmentStart) / pcmScheduledDuration));
+    } else if (playMode === "blob") {
+      const dur = audio.duration;
+      within = Number.isFinite(dur) && dur > 0 ? Math.min(1, Math.max(0, audio.currentTime / dur)) : 0;
+    }
     const frac = total > 0 ? Math.min(1, Math.max(0, (activeIndex + within) / total)) : 0;
     progressFill.style.width = `${(frac * 100).toFixed(2)}%`;
   }
@@ -370,6 +747,7 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     speedBtn.textContent = speedLabel(speed);
     root.dataset.state = playbackState;
     syncMediaSession();
+    syncPcmTimer();
     updateProgress();
   }
 
@@ -401,37 +779,12 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     setState("error", err?.name === "NotAllowedError" ? "Tap Play to start audio." : err?.message || "Playback failed.");
   }
 
-  async function startPlayback(index: number): Promise<void> {
-    if (segments.length === 0) return;
-    const idx = Math.max(0, Math.min(index, segments.length - 1));
-    const token = ++playToken;
-    abortFetches();
-    finished = false;
-    activeIndex = idx;
-    loadedIndex = null;
-    setState("loading");
-    try {
-      audio.pause();
-    } catch {
-      // ignore
-    }
-    if (!userScrolledAway) scrollActiveIntoView(true);
-
-    let url: string;
-    try {
-      url = await getSegmentUrl(idx);
-    } catch (err: any) {
-      if (token !== playToken || closed) return;
-      if (err?.name === "AbortError") return;
-      setState("error", err?.message || "Could not load audio.");
-      return;
-    }
-    if (token !== playToken || closed) return;
-
+  async function playBlobUrl(url: string, index: number, token: number): Promise<void> {
+    playMode = "blob";
+    loadedIndex = index;
     audio.src = url;
-    loadedIndex = idx;
     audio.playbackRate = speed;
-    prefetchIndex(idx + 1);
+    prefetchIndex(index + 1);
     try {
       await audio.play();
     } catch (err: any) {
@@ -440,25 +793,97 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     }
   }
 
+  async function startPlayback(index: number): Promise<void> {
+    if (segments.length === 0) return;
+    const idx = Math.max(0, Math.min(index, segments.length - 1));
+    const token = ++playToken;
+    abortAllFetches();
+    stopPcmSources();
+    playMode = "none";
+    try {
+      audio.pause();
+    } catch {
+      // ignore
+    }
+    finished = false;
+    activeIndex = idx;
+    loadedIndex = null;
+    setState("loading");
+    resumeAudioContext();
+    if (!userScrolledAway) scrollActiveIntoView(true);
+
+    const cachedPcm = pcmCache.get(idx);
+    if (cachedPcm) {
+      await playPcmBytes(cachedPcm, idx, token);
+      return;
+    }
+    const cachedBlob = blobCache.get(idx);
+    if (cachedBlob) {
+      await playBlobUrl(cachedBlob, idx, token);
+      return;
+    }
+
+    const controller = new AbortController();
+    currentController = controller;
+    try {
+      const seg = segments[idx];
+      if (!seg) return;
+      const res = await fetchTTS(seg.spokenText, controller.signal);
+      if (token !== playToken || closed) {
+        controller.abort();
+        return;
+      }
+      const ct = res.headers.get("content-type") || "";
+      if (isPcmContentType(ct)) {
+        await streamPcmResponse(res, idx, token, controller);
+      } else {
+        const blob = await res.blob();
+        if (token !== playToken || closed) return;
+        const url = URL.createObjectURL(blob);
+        setBlobCache(idx, url);
+        await playBlobUrl(url, idx, token);
+      }
+    } catch (err: any) {
+      if (token !== playToken || closed) return;
+      if (err?.name === "AbortError") return;
+      setState("error", err?.message || "Could not load audio.");
+    } finally {
+      if (currentController === controller) currentController = null;
+    }
+  }
+
   function togglePlay(): void {
     if (segments.length === 0) return;
+    resumeAudioContext();
     if (playbackState === "playing") {
-      audio.pause();
+      if (playMode === "pcm") {
+        if (audioCtx) void audioCtx.suspend().catch(() => {});
+        setState("paused");
+      } else {
+        audio.pause();
+      }
       return;
     }
     if (playbackState === "loading") {
       playToken++;
-      abortFetches();
+      abortAllFetches();
+      stopPcmSources();
+      playMode = "none";
       setState("paused");
       return;
     }
     if (playbackState === "paused") {
-      if (loadedIndex === activeIndex && audio.src && !audio.ended) {
+      if (playMode === "pcm" && loadedIndex === activeIndex && activePcmSources.length > 0 && audioCtx) {
+        void audioCtx.resume().catch(() => {});
+        setState("playing");
+        return;
+      }
+      if (playMode === "blob" && loadedIndex === activeIndex && audio.src && !audio.ended) {
         audio.playbackRate = speed;
         void audio.play().catch(handlePlayError);
-      } else {
-        void startPlayback(activeIndex);
+        return;
       }
+      void startPlayback(activeIndex);
       return;
     }
     if (finished) {
@@ -470,9 +895,18 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
 
   function stopPlayback(): void {
     playToken++;
-    abortFetches();
+    abortAllFetches();
+    stopPcmSources();
+    if (playMode === "pcm" && audioCtx) {
+      try {
+        void audioCtx.suspend().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
     finished = false;
     loadedIndex = null;
+    playMode = "none";
     setState("stopped");
     try {
       audio.pause();
@@ -485,20 +919,33 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
 
   function jumpTo(index: number): void {
     if (closed || segments.length === 0) return;
+    resumeAudioContext();
     userScrolledAway = false;
     showReturnButton(false);
     void startPlayback(index);
   }
 
+  function elapsedInSegment(): number {
+    if (playMode === "pcm" && audioCtx) {
+      return Math.max(0, audioCtx.currentTime - pcmSegmentStart);
+    }
+    if (playMode === "blob") return audio.currentTime || 0;
+    return 0;
+  }
+
   function prevParagraph(): void {
     if (segments.length === 0) return;
-    if ((playbackState === "playing" || playbackState === "paused") && audio.currentTime > 1.5 && loadedIndex === activeIndex) {
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // ignore
+    if ((playbackState === "playing" || playbackState === "paused") && elapsedInSegment() > 1.5) {
+      if (playMode === "blob") {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        updateProgress();
+      } else if (playMode === "pcm") {
+        jumpTo(activeIndex);
       }
-      updateProgress();
       return;
     }
     jumpTo(Math.max(0, activeIndex - 1));
@@ -521,20 +968,20 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     updateUI();
   }
 
-  // ── Audio events ───────────────────────────────────────────────────────
+  // ── Audio events (non-PCM fallback path) ───────────────────────────────
   audio.onplay = () => {
-    if (closed) return;
+    if (closed || playMode !== "blob") return;
     if (loadedIndex !== null && loadedIndex === activeIndex) {
       setState("playing");
       prefetchIndex(activeIndex + 1);
     }
   };
   audio.onpause = () => {
-    if (closed) return;
+    if (closed || playMode !== "blob") return;
     if (playbackState === "playing") setState("paused");
   };
   audio.onended = () => {
-    if (closed) return;
+    if (closed || playMode !== "blob") return;
     if (loadedIndex !== activeIndex) return;
     loadedIndex = null;
     if (activeIndex < segments.length - 1) {
@@ -545,7 +992,7 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     }
   };
   audio.onerror = () => {
-    if (closed || loadedIndex === null) return;
+    if (closed || playMode !== "blob" || loadedIndex === null) return;
     setState("error", "Audio playback failed. Tap Play to retry.");
   };
   audio.ontimeupdate = () => updateProgress();
@@ -619,8 +1066,16 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
         if (playbackState !== "playing" && playbackState !== "loading") togglePlay();
       });
       navigator.mediaSession.setActionHandler("pause", () => {
-        if (playbackState === "playing") audio.pause();
-        else if (playbackState === "loading") togglePlay();
+        if (playbackState === "playing") {
+          if (playMode === "pcm") {
+            if (audioCtx) void audioCtx.suspend().catch(() => {});
+            setState("paused");
+          } else {
+            audio.pause();
+          }
+        } else if (playbackState === "loading") {
+          togglePlay();
+        }
       });
       navigator.mediaSession.setActionHandler("stop", () => stopPlayback());
       navigator.mediaSession.setActionHandler("previoustrack", () => prevParagraph());
@@ -635,7 +1090,10 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
     if (closed) return;
     closed = true;
     playToken++;
-    abortFetches();
+    abortAllFetches();
+    stopPcmSources();
+    window.clearInterval(pcmTimer);
+    pcmTimer = 0;
     try {
       audio.onplay = null;
       audio.onpause = null;
@@ -649,6 +1107,14 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
       audio.load();
     } catch {
       // ignore
+    }
+    if (audioCtx) {
+      try {
+        void audioCtx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+      audioCtx = null;
     }
     window.clearTimeout(programmaticScrollTimer);
     window.removeEventListener("keydown", onKeyDown);
@@ -667,18 +1133,17 @@ export function openTTSPlayer(options: TTSPlayerOptions): TTSPlayerHandle {
         // ignore
       }
     }
-    for (const url of cache.values()) URL.revokeObjectURL(url);
-    cache.clear();
+    for (const url of blobCache.values()) URL.revokeObjectURL(url);
+    blobCache.clear();
+    pcmCache.clear();
     root.remove();
     audio.remove();
     onClose?.();
   }
 
   updateUI();
-  // Begin reading the first paragraph right away; the audio element was unlocked in the Listen tap.
+  // Begin reading the first paragraph right away; audio was unlocked in the Listen tap.
   void startPlayback(0);
-  void bucket;
-  void path;
-
+  void options;
   return { close };
 }

@@ -208,7 +208,7 @@ func TestAITTSStreamingAndGuards(t *testing.T) {
 		capturedAccept = r.Header.Get("Accept")
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &captured)
-		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Content-Type", "audio/pcm;rate=24000;channels=1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(audioBytes)
 	}))
@@ -253,18 +253,18 @@ func TestAITTSStreamingAndGuards(t *testing.T) {
 		t.Fatalf("oversized input should be 400: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Admin bearer streams audio/wav with server-controlled model/voice/format/instructions.
+	// Admin bearer streams PCM with server-controlled model/voice/format/instructions.
 	rec = doReq(srv, "POST", "stache.example.com", "/api/ai/tts", ttsBody, map[string]string{"X-Test-User": "admin"})
-	if rec.Code != 200 || rec.Header().Get("Content-Type") != "audio/wav" {
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "audio/pcm;rate=24000;channels=1" {
 		t.Fatalf("admin tts: %d %q %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 	}
 	if string(rec.Body.Bytes()) != string(audioBytes) {
 		t.Fatalf("tts audio body mismatch: %v", rec.Body.Bytes())
 	}
-	if capturedAuth != "Bearer test-key" || capturedReferer != "https://stache.example.com" || capturedTitle != "Stache" || capturedAccept != "audio/wav" {
+	if capturedAuth != "Bearer test-key" || capturedReferer != "https://stache.example.com" || capturedTitle != "Stache" || capturedAccept != "audio/pcm;rate=24000;channels=1" {
 		t.Fatalf("upstream headers = auth:%q referer:%q title:%q accept:%q", capturedAuth, capturedReferer, capturedTitle, capturedAccept)
 	}
-	if captured["model"] != "google/gemini-3.8-flash-tts" || captured["voice"] != "Rasalgethi" || captured["instructions"] != "British BBC accent" || captured["response_format"] != "wav" || captured["input"] != "Hello world" {
+	if captured["model"] != "google/gemini-3.8-flash-tts" || captured["voice"] != "Rasalgethi" || captured["instructions"] != "British BBC accent" || captured["response_format"] != "pcm" || captured["input"] != "Hello world" {
 		t.Fatalf("upstream payload not hardened: %+v", captured)
 	}
 	if format, ct := ttsResponseFormat("openai/gpt-4o-mini-tts-2025-12-15"); format != "mp3" || ct != "audio/mpeg" {

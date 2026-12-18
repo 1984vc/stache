@@ -295,7 +295,8 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 func ttsResponseFormat(model string) (format, contentType string) {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if strings.Contains(m, "gemini") && strings.Contains(m, "tts") {
-		return "wav", "audio/wav"
+		// Raw PCM lets the browser start playing as soon as the first chunks arrive.
+		return "pcm", "audio/pcm;rate=24000;channels=1"
 	}
 	return "mp3", "audio/mpeg"
 }
@@ -361,7 +362,7 @@ func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 	defer s.ttsLimiter.release(limitKey)
 
 	// Server-controlled model/voice/format: client overrides are never forwarded.
-	// Gemini TTS models support wav/pcm (not mp3); other models support mp3.
+	// Gemini TTS models stream pcm (mp3 is rejected); other models support mp3.
 	responseFormat, audioContentType := ttsResponseFormat(s.cfg.OpenRouterTTSModel)
 	payload := map[string]any{
 		"model":           s.cfg.OpenRouterTTSModel,
@@ -443,6 +444,11 @@ func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 			"message": "Response streaming is not supported by this server.",
 		})
 		return
+	}
+	// Prefer the upstream audio Content-Type when present so rate/channels hints
+	// (for example audio/pcm;rate=24000;channels=1) reach the browser.
+	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); strings.HasPrefix(strings.ToLower(ct), "audio/") {
+		audioContentType = ct
 	}
 	w.Header().Set("Content-Type", audioContentType)
 	w.Header().Set("Cache-Control", "private, no-store")
