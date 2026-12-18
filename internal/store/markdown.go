@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"html/template"
+	"regexp"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -97,6 +98,20 @@ func IsMarkdown(path string) bool {
 }
 
 var mdRenderer = goldmark.New(goldmark.WithExtensions(extension.GFM))
+
+var externalAnchorRe = regexp.MustCompile(`<a\s+href="https?://[^"]*"[^>]*>`)
+
+// addExternalLinkTargets ensures external http(s) links rendered by goldmark
+// (including GFM autolinks) open in a new tab rather than navigating the
+// content-origin preview iframe.
+func addExternalLinkTargets(rendered string) string {
+	return externalAnchorRe.ReplaceAllStringFunc(rendered, func(tag string) string {
+		if strings.Contains(strings.ToLower(tag), "target=") {
+			return tag
+		}
+		return tag[:len(tag)-1] + ` target="_blank" rel="noopener noreferrer">`
+	})
+}
 
 var markdownPage = template.Must(template.New("md").Parse(`<!doctype html>
 <html lang="en">
@@ -193,9 +208,9 @@ func RenderMarkdownHTMLWithNav(fallbackTitle, source, navHTML, actionsHTML strin
 	var out bytes.Buffer
 	err := markdownPage.Execute(&out, map[string]any{
 		"Title":   title,
-		"Body":    template.HTML(htmlBody.String()), //nolint:gosec // goldmark sanitized rendering
-		"Nav":     template.HTML(navHTML),           //nolint:gosec // escaped by caller
-		"Actions": template.HTML(actionsHTML),       //nolint:gosec // escaped by caller
+		"Body":    template.HTML(addExternalLinkTargets(htmlBody.String())), //nolint:gosec // goldmark sanitized rendering
+		"Nav":     template.HTML(navHTML),                                   //nolint:gosec // escaped by caller
+		"Actions": template.HTML(actionsHTML),                               //nolint:gosec // escaped by caller
 	})
 	return out.String(), err
 }

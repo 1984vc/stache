@@ -589,3 +589,38 @@ func TestShareAutoSlugAndAdminOverride(t *testing.T) {
 		t.Fatalf("expected duplicate slug conflict, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestMarkdownExternalLinksOpenInNewTab(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+
+	md := "# Digest\n\n[Tweet](https://x.com/example/status/123)\n\nhttps://github.com/1984vc/stache\n\n[Local](./other.md) and [Anchor](#digest)\n\n`https://code.example.com`\n"
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/daily/digest.md", []byte(md), admin); rec.Code != 200 {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := doReq(srv, "GET", "staches.example.com", "/s/main/daily/digest.md", nil, admin)
+	if rec.Code != 200 {
+		t.Fatalf("viewer get: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`<a href="https://x.com/example/status/123" target="_blank" rel="noopener noreferrer">Tweet</a>`,
+		`<a href="https://github.com/1984vc/stache" target="_blank" rel="noopener noreferrer">https://github.com/1984vc/stache</a>`,
+		`<a href="./other.md">Local</a>`,
+		`<a href="#digest">Anchor</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("rendered markdown missing %q in:\n%s", want, body)
+		}
+	}
+	// /_assets/location.js also marks external links inside iframes.
+	jsRec := doReq(srv, "GET", "staches.example.com", "/_assets/location.js", nil, nil)
+	if jsRec.Code != 200 || !strings.Contains(jsRec.Body.String(), `a.target="_blank"`) {
+		t.Fatalf("location.js missing external link target handling: %d", jsRec.Code)
+	}
+}
