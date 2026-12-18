@@ -308,8 +308,9 @@ Environment variables (flags: `-listen`, `-content-listen`, `-data`, `-public-or
 | `STACHE_GIT_HISTORY` | `1` | Set `0` to disable per-bucket git auto-commits |
 | `OPENROUTER_API_KEY` | *(empty)* | Optional OpenRouter API key for the admin-only markdown editor AI assistant and TTS listener (empty disables both) |
 | `OPENROUTER_MODEL` | `deepseek/deepseek-chat` | Model forced by the server for all editor AI requests |
-| `OPENROUTER_TTS_MODEL` | `openai/gpt-4o-mini-tts-2025-12-15` | Text-to-speech model used by Markdown Listen |
-| `OPENROUTER_TTS_VOICE` | `nova` | Voice passed to the TTS model |
+| `OPENROUTER_TTS_MODEL` | `google/gemini-3.8-flash-tts` | Text-to-speech model used by Markdown Listen |
+| `OPENROUTER_TTS_VOICE` | `Rasalgethi` | Voice passed to the TTS model |
+| `OPENROUTER_TTS_INSTRUCTIONS` | `British BBC accent` | Optional delivery instructions passed to the TTS model |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible upstream base URL |
 | `OPENROUTER_MAX_TOKENS` | `4096` | Maximum completion tokens per editor AI request |
 

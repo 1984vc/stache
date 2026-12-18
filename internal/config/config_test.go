@@ -27,8 +27,8 @@ func TestConfigValidateAndHosts(t *testing.T) {
 	if MatchHost("evil.example.com", cfg.PublicHost(), cfg.PublicScheme()) {
 		t.Fatalf("unexpected match for unknown host")
 	}
-	if cfg.OpenRouterTTSModel != "openai/gpt-4o-mini-tts-2025-12-15" || cfg.OpenRouterTTSVoice != "nova" {
-		t.Fatalf("unexpected TTS defaults: model=%q voice=%q", cfg.OpenRouterTTSModel, cfg.OpenRouterTTSVoice)
+	if cfg.OpenRouterTTSModel != "google/gemini-3.8-flash-tts" || cfg.OpenRouterTTSVoice != "Rasalgethi" || cfg.OpenRouterTTSInstructions != "British BBC accent" {
+		t.Fatalf("unexpected TTS defaults: model=%q voice=%q instructions=%q", cfg.OpenRouterTTSModel, cfg.OpenRouterTTSVoice, cfg.OpenRouterTTSInstructions)
 	}
 }
 

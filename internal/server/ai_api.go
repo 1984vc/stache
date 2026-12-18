@@ -292,6 +292,14 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func ttsResponseFormat(model string) (format, contentType string) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(m, "gemini") && strings.Contains(m, "tts") {
+		return "wav", "audio/wav"
+	}
+	return "mp3", "audio/mpeg"
+}
+
 func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireAdminMutation(w, r)
 	if !ok {
@@ -353,13 +361,18 @@ func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 	defer s.ttsLimiter.release(limitKey)
 
 	// Server-controlled model/voice/format: client overrides are never forwarded.
+	// Gemini TTS models support wav/pcm (not mp3); other models support mp3.
+	responseFormat, audioContentType := ttsResponseFormat(s.cfg.OpenRouterTTSModel)
 	payload := map[string]any{
 		"model":           s.cfg.OpenRouterTTSModel,
 		"input":           input,
-		"response_format": "mp3",
+		"response_format": responseFormat,
 	}
 	if v := strings.TrimSpace(s.cfg.OpenRouterTTSVoice); v != "" {
 		payload["voice"] = v
+	}
+	if v := strings.TrimSpace(s.cfg.OpenRouterTTSInstructions); v != "" {
+		payload["instructions"] = v
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -375,7 +388,7 @@ func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 	}
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.OpenRouterAPIKey)
 	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set("Accept", "audio/mpeg")
+	upReq.Header.Set("Accept", audioContentType)
 	upReq.Header.Set("HTTP-Referer", s.cfg.PublicOrigin)
 	upReq.Header.Set("X-Title", "Stache")
 
@@ -431,7 +444,7 @@ func (s *Server) handleAITTS(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Content-Type", audioContentType)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Accel-Buffering", "no")

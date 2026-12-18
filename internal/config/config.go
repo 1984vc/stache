@@ -31,12 +31,13 @@ type Config struct {
 	AdminToken string
 
 	// Editor AI assistant (OpenRouter-compatible API). Disabled when the key is empty.
-	OpenRouterAPIKey    string
-	OpenRouterModel     string
-	OpenRouterTTSModel  string
-	OpenRouterTTSVoice  string
-	OpenRouterBaseURL   string
-	OpenRouterMaxTokens int
+	OpenRouterAPIKey          string
+	OpenRouterModel           string
+	OpenRouterTTSModel        string
+	OpenRouterTTSVoice        string
+	OpenRouterTTSInstructions string
+	OpenRouterBaseURL         string
+	OpenRouterMaxTokens       int
 
 	publicURL  *url.URL
 	contentURL *url.URL
@@ -44,28 +45,29 @@ type Config struct {
 
 func FromEnv() (Config, error) {
 	cfg := Config{
-		Listen:              envOr("STACHE_LISTEN", "127.0.0.1:8080"),
-		DataDir:             envOr("STACHE_DATA_DIR", "./data"),
-		InstanceName:        strings.TrimSpace(os.Getenv("STACHE_NAME")),
-		PublicOrigin:        envOr("PUBLIC_ORIGIN", "http://127.0.0.1:8080"),
-		ContentOrigin:       strings.TrimSpace(os.Getenv("CONTENT_ORIGIN")),
-		AdminEmails:         splitCSV(os.Getenv("ADMIN_EMAILS")),
-		DevMode:             envBool("DEV_MODE"),
-		GoogleClientID:      strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
-		GoogleClientSecret:  strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
-		GoogleHostedDomain:  strings.TrimSpace(os.Getenv("GOOGLE_HOSTED_DOMAIN")),
-		AuthBrokerURL:       strings.TrimSpace(os.Getenv("AUTH_BROKER_URL")),
-		AuthBrokerIssuer:    strings.TrimSpace(firstNonEmpty(os.Getenv("AUTH_BROKER_ISSUER"), os.Getenv("AUTH_ISSUER"))),
-		AuthBrokerClientID:  strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
-		AuthBrokerSecret:    strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
-		SessionSecret:       strings.TrimSpace(os.Getenv("SESSION_SECRET")),
-		AdminToken:          strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
-		OpenRouterAPIKey:    strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
-		OpenRouterModel:     envOr("OPENROUTER_MODEL", "deepseek/deepseek-chat"),
-		OpenRouterTTSModel:  envOr("OPENROUTER_TTS_MODEL", "openai/gpt-4o-mini-tts-2025-12-15"),
-		OpenRouterTTSVoice:  envOr("OPENROUTER_TTS_VOICE", "nova"),
-		OpenRouterBaseURL:   envOr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-		OpenRouterMaxTokens: envInt("OPENROUTER_MAX_TOKENS", 4096),
+		Listen:                    envOr("STACHE_LISTEN", "127.0.0.1:8080"),
+		DataDir:                   envOr("STACHE_DATA_DIR", "./data"),
+		InstanceName:              strings.TrimSpace(os.Getenv("STACHE_NAME")),
+		PublicOrigin:              envOr("PUBLIC_ORIGIN", "http://127.0.0.1:8080"),
+		ContentOrigin:             strings.TrimSpace(os.Getenv("CONTENT_ORIGIN")),
+		AdminEmails:               splitCSV(os.Getenv("ADMIN_EMAILS")),
+		DevMode:                   envBool("DEV_MODE"),
+		GoogleClientID:            strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		GoogleClientSecret:        strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
+		GoogleHostedDomain:        strings.TrimSpace(os.Getenv("GOOGLE_HOSTED_DOMAIN")),
+		AuthBrokerURL:             strings.TrimSpace(os.Getenv("AUTH_BROKER_URL")),
+		AuthBrokerIssuer:          strings.TrimSpace(firstNonEmpty(os.Getenv("AUTH_BROKER_ISSUER"), os.Getenv("AUTH_ISSUER"))),
+		AuthBrokerClientID:        strings.TrimSpace(os.Getenv("AUTH_BROKER_CLIENT_ID")),
+		AuthBrokerSecret:          strings.TrimSpace(os.Getenv("AUTH_BROKER_SECRET")),
+		SessionSecret:             strings.TrimSpace(os.Getenv("SESSION_SECRET")),
+		AdminToken:                strings.TrimSpace(os.Getenv("STACHE_ADMIN_TOKEN")),
+		OpenRouterAPIKey:          strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
+		OpenRouterModel:           envOr("OPENROUTER_MODEL", "deepseek/deepseek-chat"),
+		OpenRouterTTSModel:        envOr("OPENROUTER_TTS_MODEL", "google/gemini-3.8-flash-tts"),
+		OpenRouterTTSVoice:        envOr("OPENROUTER_TTS_VOICE", "Rasalgethi"),
+		OpenRouterTTSInstructions: envOr("OPENROUTER_TTS_INSTRUCTIONS", "British BBC accent"),
+		OpenRouterBaseURL:         envOr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+		OpenRouterMaxTokens:       envInt("OPENROUTER_MAX_TOKENS", 4096),
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -116,10 +118,13 @@ func (c *Config) Validate() error {
 		c.OpenRouterModel = "deepseek/deepseek-chat"
 	}
 	if strings.TrimSpace(c.OpenRouterTTSModel) == "" {
-		c.OpenRouterTTSModel = "openai/gpt-4o-mini-tts-2025-12-15"
+		c.OpenRouterTTSModel = "google/gemini-3.8-flash-tts"
 	}
 	if strings.TrimSpace(c.OpenRouterTTSVoice) == "" {
-		c.OpenRouterTTSVoice = "nova"
+		c.OpenRouterTTSVoice = "Rasalgethi"
+	}
+	if strings.TrimSpace(c.OpenRouterTTSInstructions) == "" {
+		c.OpenRouterTTSInstructions = "British BBC accent"
 	}
 	if c.OpenRouterMaxTokens <= 0 {
 		c.OpenRouterMaxTokens = 4096
