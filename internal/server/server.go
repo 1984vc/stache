@@ -130,10 +130,12 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
 	s.shellMux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	s.shellMux.HandleFunc("GET /favicon.ico", s.handleFavicon)
+	s.shellMux.HandleFunc("GET /og/{bucket}", s.handleOGImage)
 	s.shellMux.HandleFunc("GET /cli", s.handleCLIScript)
 	s.contentMux.HandleFunc("GET /robots.txt", s.handleRobotsTxt)
 	s.contentMux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	s.contentMux.HandleFunc("GET /favicon.ico", s.handleFavicon)
+	s.contentMux.HandleFunc("GET /og/{bucket}", s.handleOGImage)
 
 	// Auth & OAuth 2.1 routes
 	if s.auth != nil {
@@ -404,7 +406,42 @@ func (s *Server) handleShellShare(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/api/open?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
 		return
 	}
+	meta := s.shellSharePreviewMeta(r)
+	if meta != "" {
+		ui.ServeShellHTMLWithHead(w, r, meta)
+		return
+	}
 	ui.ServeShellHTML(w, r)
+}
+
+func (s *Server) shellSharePreviewMeta(r *http.Request) string {
+	rest := strings.TrimPrefix(r.URL.Path, "/s/")
+	if rest == "" {
+		return ""
+	}
+	bucketSeg := rest
+	sub := ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		bucketSeg = rest[:i]
+		sub = rest[i+1:]
+	}
+	b := s.findBucketBySegment(bucketSeg)
+	if b == nil {
+		return ""
+	}
+	cleanSub, err := store.CleanPath(sub, true)
+	if err != nil {
+		return ""
+	}
+	shares := b.Store.SharesForPath(cleanSub)
+	for _, cand := range shares {
+		if !cand.Access.Public || !s.requestHasShareToken(r, cand) {
+			continue
+		}
+		isDir := b.Store.IsDir(cleanSub) || strings.HasSuffix(r.URL.Path, "/")
+		return s.sharePreviewMetaHTML(b, cand, cleanSub, isDir)
+	}
+	return ""
 }
 
 func (s *Server) handleWorkspaceShell(w http.ResponseWriter, r *http.Request) {

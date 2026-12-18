@@ -209,6 +209,29 @@ func TestSharesAndMoveDeleteInvariants(t *testing.T) {
 	}
 }
 
+func TestExtractMarkdownPreview(t *testing.T) {
+	src := "```md\n# Not a heading\n```\n\n## **Strix** Q4 [Report](https://example.com)\n\nFirst paragraph with `code` and **bold** text.\n\n![Chart](chart.png)\n"
+	got := ExtractMarkdownPreview(src)
+	if got.HeadingTitle != "Strix Q4 Report" {
+		t.Fatalf("heading title = %q", got.HeadingTitle)
+	}
+	if got.Description != "First paragraph with code and bold text." {
+		t.Fatalf("description = %q", got.Description)
+	}
+	if got.Image != "chart.png" {
+		t.Fatalf("image = %q", got.Image)
+	}
+
+	front := "---\ntitle: Front Title\ndescription: Front description\nimage: hero.png\n---\n# Body Heading\n\nBody text.\n"
+	frontGot := ExtractMarkdownPreview(front)
+	if frontGot.FrontmatterTitle != "Front Title" || frontGot.Description != "Front description" || frontGot.Image != "hero.png" {
+		t.Fatalf("frontmatter preview = %+v", frontGot)
+	}
+	if frontGot.HeadingTitle != "Body Heading" {
+		t.Fatalf("body heading = %q", frontGot.HeadingTitle)
+	}
+}
+
 func TestRenderMarkdownHTML(t *testing.T) {
 	src := "---\ntitle: \"Quarterly Plan\"\n---\n# Heading\n\n| A | B |\n| - | - |\n| 1 | 2 |\n"
 	html, err := RenderMarkdownHTML("plan.md", src)

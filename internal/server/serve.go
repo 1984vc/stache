@@ -35,6 +35,7 @@ var listingTmpl = template.Must(template.New("listing").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+{{if .Head}}{{.Head}}{{end}}
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>if(window!==window.top)document.documentElement.classList.add("in-frame");</script>
 <style>
@@ -417,12 +418,15 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 			return
 		}
 		token := publicShareToken(sh)
-		rendered, err := store.RenderMarkdownHTMLWithNav(
-			filepath.Base(rel),
-			string(data),
-			s.viewerCrumbs(b, rel, true, token),
-			s.viewerActions(b, sh, rel, true, token),
-		)
+		preview := resolveSharePreview(b, sh, rel, false)
+		rendered, err := store.RenderMarkdownHTMLWithOptions(store.MarkdownRenderOptions{
+			FallbackTitle: filepath.Base(rel),
+			TitleOverride: preview.Title,
+			Source:        string(data),
+			NavHTML:       s.viewerCrumbs(b, rel, true, token),
+			ActionsHTML:   s.viewerActions(b, sh, rel, true, token),
+			HeadHTML:      s.sharePreviewMetaHTML(b, sh, rel, false),
+		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "markdown_render_failed"})
 			return
@@ -448,6 +452,18 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 
 	ct := store.ContentTypeFor(info.Name())
 	if isDocContentType(ct) {
+		if meta := s.sharePreviewMetaHTML(b, sh, rel, false); meta != "" && r.URL.Query().Get("raw") != "1" && info.Size() <= 5<<20 {
+			if data, readErr := b.Store.ReadFile(rel); readErr == nil {
+				out := injectHTMLMeta(data, meta)
+				s.setDocHeaders(w, sh, ct)
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(out)
+				}
+				return
+			}
+		}
 		s.setDocHeaders(w, sh, ct)
 	} else {
 		w.Header().Set("Content-Type", ct)
@@ -508,6 +524,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 	var buf bytes.Buffer
 	_ = listingTmpl.Execute(&buf, struct {
 		Title       string
+		Head        template.HTML
 		BucketTitle string
 		Subpath     string
 		Nav         template.HTML
@@ -517,6 +534,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		AccessLabel string
 	}{
 		Title:       title,
+		Head:        template.HTML(s.sharePreviewMetaHTML(b, sh, rel, true)), //nolint:gosec // escaped by helper
 		BucketTitle: b.Title,
 		Subpath:     apiPath(rel),
 		Nav:         template.HTML(s.viewerCrumbs(b, rel, false, token)),      //nolint:gosec // escaped

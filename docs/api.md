@@ -354,6 +354,14 @@ Response shape (`shareSummary`): `{bucket, bucketTitle, slug, path, file, title,
 
 `GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; path immutable, admins may override `slug`), `POST /api/shares/{slug}/expand` (single-file share -> containing folder, preserving token/links), `DELETE /api/shares/{slug}` (removes only that share's metadata; files and other shares remain; returns `{"unshared":true,"share":{...}}`). Share metadata uses `.stache/share.json` for the first share in a directory and `.stache/shares/<slug>.json` for additional shares.
 
+### Link previews
+
+Public share pages (Markdown documents, folder listings, index HTML apps, and split-origin shell `/s/...` routes) emit Open Graph and Twitter Card metadata (`og:title`, `og:description`, `og:image`, `og:url`, `twitter:card=summary_large_image`) for rich unfurls in WhatsApp, Slack, Telegram, Discord, and similar apps. Restricted shares and missing-token responses never emit preview metadata.
+
+- **Markdown titles** use an explicit custom share title, then frontmatter `title:`, then the first Markdown heading (`h1`–`h3` in document order, falling back to any heading), then the filename.
+- **Descriptions** use an explicit share description, then frontmatter `description:`/`excerpt:`, then the first paragraph, then a generic bucket description. Markdown frontmatter `image:` or the first Markdown image is used when it resolves to a public file under the share.
+- **Preview images:** `GET /og/{bucket}?path=/dir/file.md&share=<token>&v=<hash>` returns a 1200×630 branded PNG card (cache-busted by `v`). Directory shares with `index.html`/`index.md` use the index document's metadata. The same authorization and public share token rules apply as viewer requests.
+
 ## State API
 
 State is stored per share in `<share-dir>/.stache/state.db`; `slug` comes from the share. Default `state.enabled` is true; state max size defaults to 256 KiB (configurable via `state.maxBytes`).

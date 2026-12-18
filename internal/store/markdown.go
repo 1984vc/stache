@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/text"
 )
 
 var contentTypes = map[string]string{
@@ -129,6 +131,7 @@ var markdownPage = template.Must(template.New("md").Parse(`<!doctype html>
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}}</title>
+{{if .Head}}{{.Head}}{{end}}
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>if(window!==window.top)document.documentElement.classList.add("in-frame");</script>
 <style>
@@ -191,6 +194,154 @@ input[type=checkbox]{margin-right:.4em}
 </html>
 `))
 
+// MarkdownPreview holds lightweight metadata extracted from a Markdown
+// document for titles, link preview cards, and descriptions.
+type MarkdownPreview struct {
+	FrontmatterTitle string
+	HeadingTitle     string
+	Description      string
+	Image            string
+}
+
+func splitMarkdownFrontmatter(source string) (map[string]string, string) {
+	meta := map[string]string{}
+	body := source
+	if !strings.HasPrefix(source, "---") {
+		return meta, body
+	}
+	end := strings.Index(source, "\n---")
+	if end <= 3 {
+		return meta, body
+	}
+	front := strings.TrimSpace(source[3:end])
+	rest := source[end+4:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		body = rest[nl+1:]
+	} else {
+		body = ""
+	}
+	for _, line := range strings.Split(front, "\n") {
+		line = strings.TrimSpace(line)
+		idx := strings.IndexByte(line, ':')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:idx]))
+		val := strings.TrimSpace(line[idx+1:])
+		val = strings.Trim(val, `"'`)
+		if val != "" {
+			meta[key] = val
+		}
+	}
+	return meta, body
+}
+
+// ExtractMarkdownPreview parses Markdown (after optional frontmatter) using
+// Goldmark's AST to find the first heading, first paragraph, and first image.
+func ExtractMarkdownPreview(source string) MarkdownPreview {
+	meta, body := splitMarkdownFrontmatter(source)
+	out := MarkdownPreview{
+		FrontmatterTitle: meta["title"],
+		Description:      firstNonEmpty(meta["description"], meta["excerpt"]),
+		Image:            meta["image"],
+	}
+	doc := mdRenderer.Parser().Parse(text.NewReader([]byte(body)))
+	var firstHeading *ast.Heading
+	var fallbackHeading *ast.Heading
+	var firstParagraph *ast.Paragraph
+	for n := doc.FirstChild(); n != nil; n = n.NextSibling() {
+		switch v := n.(type) {
+		case *ast.Heading:
+			if fallbackHeading == nil {
+				fallbackHeading = v
+			}
+			if firstHeading == nil && v.Level <= 3 {
+				firstHeading = v
+			}
+		case *ast.Paragraph:
+			if firstParagraph == nil {
+				firstParagraph = v
+			}
+		}
+	}
+	if firstHeading == nil {
+		firstHeading = fallbackHeading
+	}
+	if firstHeading != nil {
+		out.HeadingTitle = strings.TrimSpace(inlinePlainText(firstHeading, []byte(body)))
+	}
+	if firstParagraph != nil && out.Description == "" {
+		out.Description = strings.TrimSpace(collapseWhitespace(inlinePlainText(firstParagraph, []byte(body))))
+	}
+	if out.Image == "" {
+		_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			if img, ok := n.(*ast.Image); ok {
+				dest := strings.TrimSpace(string(img.Destination))
+				if dest != "" {
+					out.Image = dest
+					return ast.WalkStop, nil
+				}
+			}
+			return ast.WalkContinue, nil
+		})
+	}
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func inlinePlainText(n ast.Node, source []byte) string {
+	var b strings.Builder
+	collectInlineText(n, source, &b)
+	return b.String()
+}
+
+func collectInlineText(n ast.Node, source []byte, b *strings.Builder) {
+	switch v := n.(type) {
+	case *ast.Text:
+		b.Write(v.Segment.Value(source))
+		if v.SoftLineBreak() || v.HardLineBreak() {
+			b.WriteByte(' ')
+		}
+		return
+	case *ast.String:
+		b.Write(v.Value)
+		return
+	case *ast.AutoLink:
+		b.Write(v.Label(source))
+		return
+	case *ast.RawHTML:
+		return
+	}
+	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+		collectInlineText(c, source, b)
+	}
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// MarkdownRenderOptions configures Markdown page rendering.
+type MarkdownRenderOptions struct {
+	FallbackTitle string
+	TitleOverride string
+	Source        string
+	NavHTML       string
+	ActionsHTML   string
+	HeadHTML      string
+}
+
 func RenderMarkdownHTML(fallbackTitle, source string) (string, error) {
 	return RenderMarkdownHTMLWithNav(fallbackTitle, source, "", "")
 }
@@ -198,20 +349,28 @@ func RenderMarkdownHTML(fallbackTitle, source string) (string, error) {
 // RenderMarkdownHTMLWithNav renders markdown with optional trusted header
 // breadcrumb/action HTML supplied by the viewer.
 func RenderMarkdownHTMLWithNav(fallbackTitle, source, navHTML, actionsHTML string) (string, error) {
-	body := source
-	title := strings.TrimSuffix(fallbackTitle, filepathExt(fallbackTitle))
-	if strings.HasPrefix(source, "---") {
-		if end := strings.Index(source, "\n---"); end > 3 {
-			front := source[3:end]
-			body = strings.TrimPrefix(source[end+4:], "\n")
-			for _, line := range strings.Split(front, "\n") {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "title:") {
-					if t := strings.TrimSpace(strings.TrimPrefix(line, line[:strings.Index(line, ":")+1])); t != "" {
-						title = strings.Trim(t, `"'`)
-					}
-				}
-			}
-		}
+	return RenderMarkdownHTMLWithOptions(MarkdownRenderOptions{
+		FallbackTitle: fallbackTitle,
+		Source:        source,
+		NavHTML:       navHTML,
+		ActionsHTML:   actionsHTML,
+	})
+}
+
+// RenderMarkdownHTMLWithOptions renders markdown with optional trusted header
+// HTML and extra <head> metadata supplied by the viewer.
+func RenderMarkdownHTMLWithOptions(opts MarkdownRenderOptions) (string, error) {
+	source := opts.Source
+	preview := ExtractMarkdownPreview(source)
+	_, body := splitMarkdownFrontmatter(source)
+	title := strings.TrimSuffix(opts.FallbackTitle, filepathExt(opts.FallbackTitle))
+	if preview.FrontmatterTitle != "" {
+		title = preview.FrontmatterTitle
+	} else if preview.HeadingTitle != "" {
+		title = preview.HeadingTitle
+	}
+	if opts.TitleOverride != "" {
+		title = opts.TitleOverride
 	}
 	var htmlBody bytes.Buffer
 	if err := mdRenderer.Convert([]byte(body), &htmlBody); err != nil {
@@ -220,9 +379,10 @@ func RenderMarkdownHTMLWithNav(fallbackTitle, source, navHTML, actionsHTML strin
 	var out bytes.Buffer
 	err := markdownPage.Execute(&out, map[string]any{
 		"Title":   title,
+		"Head":    template.HTML(opts.HeadHTML),                                                 //nolint:gosec // escaped by caller
 		"Body":    template.HTML(wrapMarkdownTables(addExternalLinkTargets(htmlBody.String()))), //nolint:gosec // goldmark sanitized rendering
-		"Nav":     template.HTML(navHTML),                                                       //nolint:gosec // escaped by caller
-		"Actions": template.HTML(actionsHTML),                                                   //nolint:gosec // escaped by caller
+		"Nav":     template.HTML(opts.NavHTML),                                                  //nolint:gosec // escaped by caller
+		"Actions": template.HTML(opts.ActionsHTML),                                              //nolint:gosec // escaped by caller
 	})
 	return out.String(), err
 }

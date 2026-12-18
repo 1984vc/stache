@@ -14,7 +14,7 @@ import (
 
 func (s *Server) handleRobotsTxt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
+	_, _ = w.Write([]byte("User-agent: *\nDisallow: /\nAllow: /s/\nAllow: /og/\n"))
 }
 
 const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6d8dff"/><stop offset="100%" stop-color="#4338ca"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#bg)"/><path fill="#ffffff" d="M32 30C29 24.5 24 22.5 19.5 23.5 14 24.7 11.5 30.5 9 33 7.6 34.4 6.2 34.2 5.6 33.2 5.1 32.3 5.5 31.1 6.4 30.7 5 29.8 3.2 30.8 3.2 33 3.2 36.2 6.4 39.2 11.5 40 18.5 41.1 26.5 38.5 32 36.2 37.5 38.5 45.5 41.1 52.5 40 57.6 39.2 60.8 36.2 60.8 33 60.8 30.8 59 29.8 57.6 30.7 58.5 31.1 58.9 32.3 58.4 33.2 57.8 34.2 56.4 34.4 55 33 52.5 30.5 50 24.7 44.5 23.5 40 22.5 35 24.5 32 30Z"/></svg>`

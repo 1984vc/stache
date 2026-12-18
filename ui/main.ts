@@ -23,6 +23,7 @@ interface Share {
   path: string;
   file?: string;
   title: string;
+  description?: string;
   url: string;
   accessSummary: string;
   access: { public: boolean; members?: boolean; emails?: string[]; roles?: string[]; write?: boolean };
@@ -769,6 +770,39 @@ function shareModal(
     ),
   );
 
+  const previewTitleInput = el("input", {
+    class: "input",
+    placeholder: "Auto from first heading or filename",
+  }) as HTMLInputElement;
+  previewTitleInput.value = existing?.title || "";
+  const previewDescInput = el("input", {
+    class: "input",
+    placeholder: "Auto from first paragraph (used in link previews)",
+  }) as HTMLInputElement;
+  previewDescInput.value = existing?.description || "";
+  const previewField = el(
+    "div",
+    { class: "field" },
+    el("span", { class: "field-label" }, "Link preview"),
+    el(
+      "label",
+      { class: "field" },
+      el("span", { class: "field-hint" }, "Preview title"),
+      previewTitleInput,
+    ),
+    el(
+      "label",
+      { class: "field" },
+      el("span", { class: "field-hint" }, "Preview description"),
+      previewDescInput,
+    ),
+    el(
+      "span",
+      { class: "field-hint" },
+      "For Markdown, leave title blank to use the first heading. Used for WhatsApp, Slack, Telegram, and other link previews.",
+    ),
+  );
+
   const modalTitle = el("h3", {}, existing ? "Share settings" : "Share folder");
   const targetLabel = el("span", { class: "mono muted", style: "font-size:12px" });
   const saveBtn = el("button", { class: "btn primary", type: "submit" }, existing ? "Save sharing" : "Share folder") as HTMLButtonElement;
@@ -877,10 +911,14 @@ function shareModal(
         saveBtn.disabled = true;
         try {
           const slugValue = slugInput.value.trim();
+          const previewTitle = previewTitleInput.value.trim();
+          const previewDesc = previewDescInput.value.trim();
           let createdShare: Share | null = null;
           if (existing) {
             const patch: Record<string, unknown> = { access };
             if (slugValue && slugValue !== existing.slug) patch.slug = slugValue;
+            if (previewTitle !== (existing.title || "")) patch.title = previewTitle;
+            if (previewDesc !== (existing.description || "")) patch.description = previewDesc;
             await api(`/api/shares/${encodeURIComponent(existing.slug)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
@@ -890,6 +928,8 @@ function shareModal(
             const body: Record<string, unknown> = { bucket: bucket.slug, path: dirPath, access };
             if (targetMode === "file") body.file = relFile;
             if (slugValue) body.slug = slugValue;
+            if (previewTitle) body.title = previewTitle;
+            if (previewDesc) body.description = previewDesc;
             if (opts.forceNew) body.new = true;
             const res = await api<{ share: Share }>("/api/shares", {
               method: "POST",
@@ -917,6 +957,7 @@ function shareModal(
       { class: "modal-body" },
       errSlot,
       targetBox,
+      previewField,
       slugField,
       el(
         "div",
