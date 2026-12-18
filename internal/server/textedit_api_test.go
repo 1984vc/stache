@@ -59,7 +59,7 @@ func TestFSReadEditGlobCaseCollisionAndHistoryDiff(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &readResp); err != nil {
 		t.Fatalf("decode read: %v", err)
 	}
-	if readResp.SHA256 == "" || readResp.URL != "https://stache.example.com/main/Docs/plan.md" || readResp.ShareURL != "https://stache.example.com/s/main/Docs/plan.md" || !strings.Contains(readResp.Content, "3: ## Tasks") || len(readResp.Headings) != 3 {
+	if readResp.SHA256 == "" || readResp.URL != "https://stache.example.com/main/Docs/plan.md" || !strings.HasPrefix(readResp.ShareURL, "https://stache.example.com/s/main/Docs/plan.md?share=") || !strings.Contains(readResp.Content, "3: ## Tasks") || len(readResp.Headings) != 3 {
 		t.Fatalf("unexpected read response: %+v", readResp)
 	}
 
@@ -100,7 +100,7 @@ func TestFSReadEditGlobCaseCollisionAndHistoryDiff(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &editResp); err != nil {
 		t.Fatalf("decode edit: %v", err)
 	}
-	if editResp.Applied != 2 || editResp.SHA256 == readResp.SHA256 || editResp.URL != "https://stache.example.com/main/Docs/plan.md" || editResp.ShareURL != "https://stache.example.com/s/main/Docs/plan.md" || !strings.Contains(editResp.Diff, "+- [x] first item") {
+	if editResp.Applied != 2 || editResp.SHA256 == readResp.SHA256 || editResp.URL != "https://stache.example.com/main/Docs/plan.md" || !strings.HasPrefix(editResp.ShareURL, "https://stache.example.com/s/main/Docs/plan.md?share=") || !strings.Contains(editResp.Diff, "+- [x] first item") {
 		t.Fatalf("unexpected edit resp: %+v", editResp)
 	}
 

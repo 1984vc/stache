@@ -1,7 +1,10 @@
 package server
 
 import (
+	"crypto/subtle"
+	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 
@@ -210,6 +213,129 @@ func accessAllows(a store.Access, id *Identity) bool {
 	return false
 }
 
+const shareTokenCookiePrefix = "stache_share_"
+
+func shareTokenCookieName(token string) string {
+	return shareTokenCookiePrefix + token
+}
+
+func tokenMatchesShare(candidate string, sh *store.Share) bool {
+	if sh == nil {
+		return false
+	}
+	token := strings.TrimSpace(sh.TokenValue())
+	candidate = strings.TrimSpace(candidate)
+	if token == "" || candidate == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1
+}
+
+func (s *Server) requestHasShareToken(r *http.Request, sh *store.Share) bool {
+	if sh == nil {
+		return true
+	}
+	token := strings.TrimSpace(sh.TokenValue())
+	if token == "" {
+		return true
+	}
+	if tokenMatchesShare(r.URL.Query().Get("share"), sh) {
+		return true
+	}
+	for _, c := range r.Cookies() {
+		if c.Name == shareTokenCookieName(token) && c.Value == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) setShareTokenCookie(w http.ResponseWriter, token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     shareTokenCookieName(token),
+		Value:    "1",
+		Path:     "/",
+		MaxAge:   30 * 24 * 60 * 60,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   strings.HasPrefix(strings.ToLower(s.cfg.PublicOrigin), "https://"),
+	})
+}
+
+// publicShareToken returns the unguessable token to include in public share
+// URLs, or "" for restricted shares.
+func publicShareToken(sh *store.Share) string {
+	if sh == nil || !sh.Access.Public {
+		return ""
+	}
+	return sh.TokenValue()
+}
+
+func appendShareQuery(href, token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return href
+	}
+	sep := "?"
+	if strings.Contains(href, "?") {
+		sep = "&"
+	}
+	return href + sep + "share=" + url.QueryEscape(token)
+}
+
+func (s *Server) shareTokenExempt(b *buckets.Bucket, id *Identity) bool {
+	return s.isBucketAdmin(b, id) || (id != nil && id.Via == "view")
+}
+
+func (s *Server) canReadShareRequest(r *http.Request, b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if !s.canReadShare(b, sh, id) {
+		return false
+	}
+	if sh == nil || s.shareTokenExempt(b, id) {
+		return true
+	}
+	if sh.Access.Public && !s.requestHasShareToken(r, sh) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) canWriteShareRequest(r *http.Request, b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if !s.canWriteShare(b, sh, id) {
+		return false
+	}
+	if sh == nil || s.shareTokenExempt(b, id) {
+		return true
+	}
+	if sh.Access.Public && !s.requestHasShareToken(r, sh) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) canWriteStateRequest(r *http.Request, b *buckets.Bucket, sh *store.Share, id *Identity) bool {
+	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
+		return false
+	}
+	if s.shareTokenExempt(b, id) {
+		return true
+	}
+	if sh.Access.Public && !s.requestHasShareToken(r, sh) {
+		return false
+	}
+	if s.canWriteShare(b, sh, id) {
+		return true
+	}
+	if sh.State.Write == nil {
+		return false
+	}
+	return accessAllows(*sh.State.Write, id)
+}
+
 func (s *Server) canReadShare(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
 	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
 		return false
@@ -228,19 +354,6 @@ func (s *Server) canWriteShare(b *buckets.Bucket, sh *store.Share, id *Identity)
 		return true
 	}
 	return sh.Access.Write && accessAllows(sh.Access, id)
-}
-
-func (s *Server) canWriteState(b *buckets.Bucket, sh *store.Share, id *Identity) bool {
-	if sh == nil || !tokenScopeAllowsPath(id, b, sh.Path) {
-		return false
-	}
-	if s.canWriteShare(b, sh, id) {
-		return true
-	}
-	if sh.State.Write == nil {
-		return false
-	}
-	return accessAllows(*sh.State.Write, id)
 }
 
 func (s *Server) resolveBucketForAPI(w http.ResponseWriter, bucketSlug string) (*buckets.Bucket, bool) {
@@ -277,7 +390,7 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 			return nil, nil, "", false, false
 		}
 		sh := b.Store.ShareForPath(rel)
-		if s.isBucketAdmin(b, id) || (sh != nil && accessAllows(sh.Access, id)) {
+		if s.isBucketAdmin(b, id) || (sh != nil && s.canReadShareRequest(r, b, sh, id)) {
 			return b, id, rel, false, true
 		}
 		s.writeAccessDenied(w, id)
@@ -305,7 +418,7 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 		return nil, nil, "", false, false
 	}
 	sh := b.Store.ShareForPath(rel)
-	if sh != nil && accessAllows(sh.Access, id) {
+	if sh != nil && s.canReadShareRequest(r, b, sh, id) {
 		return b, id, rel, false, true
 	}
 	s.writeAccessDenied(w, id)
@@ -334,7 +447,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 			return nil, nil, "", false, false
 		}
 		sh := b.Store.ShareForPath(rel)
-		if s.isBucketAdmin(b, id) || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id)) {
+		if s.isBucketAdmin(b, id) || (sh != nil && s.canWriteShareRequest(r, b, sh, id)) {
 			return b, id, rel, false, true
 		}
 		s.writeAccessDenied(w, id)
@@ -365,7 +478,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 		return nil, nil, "", false, false
 	}
 	sh := b.Store.ShareForPath(rel)
-	if sh != nil && sh.Access.Write && accessAllows(sh.Access, id) {
+	if sh != nil && s.canWriteShareRequest(r, b, sh, id) {
 		if id != nil && !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 			return nil, nil, "", false, false
 		}
@@ -375,13 +488,31 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 	return nil, nil, "", false, false
 }
 
+func (s *Server) unauthorizedHint() string {
+	return fmt.Sprintf(
+		"Missing, invalid, or expired bearer token for %s (%s). Start device login via POST %s/api/device/start (see %s/llms.txt) or connect via MCP OAuth at %s/mcp.",
+		s.cfg.InstanceName, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin,
+	)
+}
+
+func (s *Server) writeUnauthorized(w http.ResponseWriter, r *http.Request, prefix string) {
+	msg := s.unauthorizedHint()
+	if strings.TrimSpace(prefix) != "" {
+		msg = strings.TrimSpace(prefix) + " " + msg
+	}
+	if r != nil && s.cfg.PublicOrigin != "" {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.cfg.PublicOrigin))
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]string{
+		"error":   "unauthorized",
+		"message": msg,
+	})
+}
+
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
 	id := s.authenticate(r)
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{
-			"error":   "unauthorized",
-			"message": "Sign in as an admin to use this endpoint.",
-		})
+		s.writeUnauthorized(w, r, "Sign in as an admin to use this endpoint.")
 		return nil, false
 	}
 	if !s.isAdmin(id) {
@@ -448,7 +579,7 @@ func (s *Server) requireAdminMutation(w http.ResponseWriter, r *http.Request) (*
 func (s *Server) requireBucketAdmin(w http.ResponseWriter, r *http.Request, bucketSlug string) (*buckets.Bucket, *Identity, bool) {
 	id := s.authenticate(r)
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "message": "Sign in as a bucket admin."})
+		s.writeUnauthorized(w, r, "Sign in as a bucket admin.")
 		return nil, nil, false
 	}
 	bucketSlug = strings.TrimSpace(bucketSlug)
@@ -510,7 +641,7 @@ func (s *Server) requireBucketAdminManagementMutation(w http.ResponseWriter, r *
 func (s *Server) requireBucketManager(w http.ResponseWriter, r *http.Request, bucketSlug string, mutation bool) (*buckets.Bucket, *Identity, bool) {
 	id := s.authenticate(r)
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		s.writeUnauthorized(w, r, "")
 		return nil, nil, false
 	}
 	b := s.buckets.Get(bucketSlug)
@@ -530,7 +661,7 @@ func (s *Server) requireBucketManager(w http.ResponseWriter, r *http.Request, bu
 
 func (s *Server) writeAccessDenied(w http.ResponseWriter, id *Identity) {
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		s.writeUnauthorized(w, nil, "")
 		return
 	}
 	writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})

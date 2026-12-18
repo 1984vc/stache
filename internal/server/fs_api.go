@@ -46,7 +46,11 @@ func (s *Server) workspaceURL(bucketSlug, rel string) string {
 }
 
 func (s *Server) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) string {
-	if b == nil || b.Store.ShareForPath(rel) == nil {
+	if b == nil {
+		return ""
+	}
+	sh := b.Store.ShareForPath(rel)
+	if sh == nil {
 		return ""
 	}
 	base := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/s/" + url.PathEscape(b.Slug)
@@ -55,6 +59,9 @@ func (s *Server) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) stri
 	}
 	if isDir && !strings.HasSuffix(base, "/") {
 		base += "/"
+	}
+	if token := publicShareToken(sh); token != "" {
+		base = appendShareQuery(base, token)
 	}
 	return base
 }

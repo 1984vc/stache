@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -68,7 +69,11 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("update slugless share: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/notes/readme.md", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") {
+	notesToken := shareTokenFromResponse(t, rec.Body.String())
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/notes/readme.md", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("public share without token should be 404: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/notes/readme.md", notesToken), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") {
 		t.Fatalf("public markdown after update: %d %s", rec.Code, rec.Body.String())
 	}
 	// Directory with index.md renders index instead of a listing.
@@ -298,20 +303,79 @@ func TestPublicShareOpenRedirectsAnonymousToContentOrigin(t *testing.T) {
 	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/index.html", []byte("<!doctype html><h1>Public</h1>"), admin); rec.Code != 200 {
 		t.Fatalf("seed public file: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
-		[]byte(`{"bucket":"main","path":"/pub","access":{"public":true}}`), admin); rec.Code != 201 {
-		t.Fatalf("share public: %d %s", rec.Code, rec.Body.String())
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/pub","access":{"public":true}}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share public: %d %s", recShare.Code, recShare.Body.String())
 	}
+	pubToken := shareTokenFromResponse(t, recShare.Body.String())
+	// Clean path without token is hidden.
 	rec := doReq(srv, "GET", "stache.example.com", "/api/open?next=/s/main/pub/", nil, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("public open without token should be 404, got %d %s", rec.Code, rec.Body.String())
+	}
+	pubNext := withShareToken("/s/main/pub/", pubToken)
+	rec = doReq(srv, "GET", "stache.example.com", "/api/open?next="+url.QueryEscape(pubNext), nil, nil)
 	if rec.Code != http.StatusFound {
 		t.Fatalf("open public: %d %s", rec.Code, rec.Body.String())
 	}
-	if loc := rec.Header().Get("Location"); loc != "https://staches.example.com/s/main/pub/" {
-		t.Fatalf("anonymous public open should go to content origin, got %q", loc)
+	wantLoc := "https://staches.example.com" + pubNext
+	if loc := rec.Header().Get("Location"); loc != wantLoc {
+		t.Fatalf("anonymous public open should go to content origin %q, got %q", wantLoc, loc)
 	}
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/pub/", nil, nil)
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/pub/", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("anonymous public content without token should be 404: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", pubNext, nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Public") {
 		t.Fatalf("anonymous public content: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPublicShareTokenCookieAndLinkPropagation(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/a.txt", []byte("alpha"), admin); rec.Code != 200 {
+		t.Fatalf("put a: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/sub/b.txt", []byte("beta"), admin); rec.Code != 200 {
+		t.Fatalf("put b: %d %s", rec.Code, rec.Body.String())
+	}
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/pub","public":true}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share pub: %d %s", recShare.Code, recShare.Body.String())
+	}
+	token := shareTokenFromResponse(t, recShare.Body.String())
+
+	// Tokenized listing sets the share cookie and propagates the token in links.
+	listPath := withShareToken("/s/main/pub/", token)
+	rec := doReq(srv, "GET", "staches.example.com", listPath, nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "a.txt") {
+		t.Fatalf("tokenized listing: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Header().Get("Set-Cookie"), shareTokenCookieName(token)+"=1") {
+		t.Fatalf("viewer did not set share cookie: %q", rec.Header().Get("Set-Cookie"))
+	}
+	if !strings.Contains(rec.Body.String(), withShareToken("/s/main/pub/a.txt", token)) {
+		t.Fatalf("directory listing did not propagate share token: %s", rec.Body.String())
+	}
+
+	// The cookie authorizes clean viewer and API reads on the content origin.
+	cookieHdr := map[string]string{"Cookie": shareCookieHeader(token)}
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/pub/a.txt", nil, cookieHdr); rec.Code != 200 || rec.Body.String() != "alpha" {
+		t.Fatalf("viewer with share cookie: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/api/fs/file?bucket=main&path=/pub/a.txt", nil, nil); rec.Code == 200 {
+		t.Fatalf("public API without share token/cookie should be denied: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", "/api/fs/file?bucket=main&path=/pub/a.txt", nil, cookieHdr); rec.Code != 200 || rec.Body.String() != "alpha" {
+		t.Fatalf("content API with share cookie: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -339,19 +403,29 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/skills/stache-apps/SKILL.md") || !strings.Contains(rec.Body.String(), "stache://guides/apps") {
 		t.Fatalf("/llms.txt missing apps skill references: %d %s", rec.Code, rec.Body.String())
 	}
+	for _, want := range []string{"This Stache server is stache.example.com (https://stache.example.com).", "## Authentication", "/api/device/start", "/api/device/poll"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("/llms.txt missing auth guidance %q: %s", want, rec.Body.String())
+		}
+	}
 	if !strings.Contains(rec.Body.String(), "Raw file downloads") || !strings.Contains(rec.Body.String(), "/api/fs/file?bucket=") {
 		t.Fatalf("/llms.txt missing raw file download guidance: %d %s", rec.Code, rec.Body.String())
 	}
-	for _, want := range []string{"/api/fs/tree", "/api/fs/sync", "stache clone", "/feedback/YYYYDDMM-[summary-of-issue].md"} {
+	for _, want := range []string{"/api/fs/tree", "/api/fs/sync", "stache clone", "stache login", "stache put", "/AgentFeedback/YYYY-MM-DD-[summary-of-issue].md"} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/llms.txt missing directory sync guidance %q: %s", want, rec.Body.String())
 		}
+	}
+	// Anonymous API 401s include actionable recovery guidance and OAuth metadata.
+	rec = doReq(srv, "GET", "stache.example.com", "/api/buckets", nil, nil)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "/api/device/start") || !strings.Contains(rec.Body.String(), "/mcp") || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "oauth-protected-resource") {
+		t.Fatalf("401 missing recovery hint: %d %q %s", rec.Code, rec.Header().Get("WWW-Authenticate"), rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "stache.example.com", "/cli", nil, nil)
 	if rec.Code != 200 {
 		t.Fatalf("GET /cli: %d", rec.Code)
 	}
-	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "handleProfile", "profile mcp", "/api/fs/sync", "expected_revision", "/feedback/YYYYDDMM-[summary-of-issue].md", "https://stache.example.com"} {
+	for _, want := range []string{"cloneRepo", "pullRepo", "pushRepo", "handleProfile", "profile mcp", "loginCommand", "/api/device/start", "readLegacyToken", "put <local-file>", "/api/fs/sync", "expected_revision", "/AgentFeedback/YYYY-MM-DD-[summary-of-issue].md", "https://stache.example.com"} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/cli missing %q", want)
 		}
@@ -394,27 +468,30 @@ func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {
 		t.Fatalf("create file share: %d %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`"file":"report.md"`, `"path":"/private/report.md"`, `"url":"/s/main/private/report.md"`} {
+	fileToken := shareTokenFromResponse(t, body)
+	fileShareURL := "/s/main/private/report.md?share=" + fileToken
+	for _, want := range []string{`"file":"report.md"`, `"path":"/private/report.md"`, `"token":"` + fileToken + `"`, `"url":"` + fileShareURL + `"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("file share response missing %s: %s", want, body)
 		}
 	}
+	memberWithToken := headersWithCookie(member, fileToken)
 
 	// Open handoff for the file share points at the content origin file URL.
-	rec = doReq(srv, "GET", "stache.example.com", "/api/open?next=/s/main/private/report.md", nil, nil)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://staches.example.com/s/main/private/report.md" {
+	rec = doReq(srv, "GET", "stache.example.com", "/api/open?next="+url.QueryEscape(fileShareURL), nil, nil)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://staches.example.com"+fileShareURL {
 		t.Fatalf("open file share: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
 	// Public viewer renders only that file; raw download works; Folder action is hidden.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/private/report.md", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", fileShareURL, nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Secret Report</h1>") || !strings.Contains(rec.Body.String(), "Raw") {
 		t.Fatalf("render shared file: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "sibling secret") || strings.Contains(rec.Body.String(), ">Folder<") {
 		t.Fatalf("single-file viewer leaked folder chrome or sibling: %s", rec.Body.String())
 	}
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/private/report.md?raw=1", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/private/report.md?raw=1", fileToken), nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Secret Report") {
 		t.Fatalf("raw shared file: %d %s", rec.Code, rec.Body.String())
 	}
@@ -436,21 +513,25 @@ func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {
 		t.Fatalf("expected 403 for nested sibling, got %d", rec.Code)
 	}
 
+	// Public share APIs require the share token (cookie or query) for non-admin callers.
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/private/report.md", nil, member); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without share token on public API, got %d %s", rec.Code, rec.Body.String())
+	}
 	// Path APIs enforce the same single-file boundary.
-	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/private/report.md", nil, member); rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Secret Report") {
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/private/report.md", nil, memberWithToken); rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Secret Report") {
 		t.Fatalf("member raw target: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/private/sibling.txt", nil, member); rec.Code != http.StatusForbidden {
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/file?bucket=main&path=/private/sibling.txt", nil, memberWithToken); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for member sibling API, got %d", rec.Code)
 	}
-	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/private", nil, member); rec.Code != http.StatusForbidden {
+	if rec := doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/private", nil, memberWithToken); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for member directory list, got %d", rec.Code)
 	}
-	rec = doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/private/report.md", nil, member)
+	rec = doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/private/report.md", nil, memberWithToken)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canRead":true`) || !strings.Contains(rec.Body.String(), `"file":"report.md"`) {
 		t.Fatalf("access target: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/private/sibling.txt", nil, member)
+	rec = doReq(srv, "GET", "stache.example.com", "/api/access?bucket=main&path=/private/sibling.txt", nil, memberWithToken)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"canRead":false`) || !strings.Contains(rec.Body.String(), `"share":null`) {
 		t.Fatalf("access sibling should be denied: %d %s", rec.Code, rec.Body.String())
 	}
@@ -478,13 +559,13 @@ func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"file":"report.md"`) {
 		t.Fatalf("upgrade file share write: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/private/report.md", []byte("# Updated\n"), member); rec.Code != 200 {
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/private/report.md", []byte("# Updated\n"), memberWithToken); rec.Code != 200 {
 		t.Fatalf("member write target: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/private/sibling.txt", []byte("hacked"), member); rec.Code != http.StatusForbidden {
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/private/sibling.txt", []byte("hacked"), memberWithToken); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 writing sibling, got %d", rec.Code)
 	}
-	if rec := doReq(srv, "DELETE", "stache.example.com", "/api/fs?bucket=main&path=/private/report.md", nil, member); rec.Code != http.StatusForbidden {
+	if rec := doReq(srv, "DELETE", "stache.example.com", "/api/fs?bucket=main&path=/private/report.md", nil, memberWithToken); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 deleting shared file target, got %d", rec.Code)
 	}
 	rec = doReq(srv, "GET", "stache.example.com", "/api/shares?bucket=main", nil, admin)
@@ -506,10 +587,14 @@ func TestShareFileByDirectPath(t *testing.T) {
 	}
 	rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
 		[]byte(`{"bucket":"main","path":"/other/single.txt","public":true}`), admin)
-	if rec.Code != 201 || !strings.Contains(rec.Body.String(), `"file":"single.txt"`) || !strings.Contains(rec.Body.String(), `"url":"/s/main/other/single.txt"`) {
+	if rec.Code != 201 || !strings.Contains(rec.Body.String(), `"file":"single.txt"`) {
 		t.Fatalf("share direct file path: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/other/single.txt", nil, nil)
+	directToken := shareTokenFromResponse(t, rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"url":"/s/main/other/single.txt?share=`+directToken+`"`) {
+		t.Fatalf("direct file share url missing token: %s", rec.Body.String())
+	}
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/other/single.txt", directToken), nil, nil)
 	if rec.Code != 200 || rec.Body.String() != "single" {
 		t.Fatalf("direct file share content: %d %q", rec.Code, rec.Body.String())
 	}

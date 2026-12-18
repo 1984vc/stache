@@ -73,6 +73,7 @@ func TestSQLiteAPIAndAdminMetadataFS(t *testing.T) {
 	if rec.Code != 201 {
 		t.Fatalf("share /crm: %d %s", rec.Code, rec.Body.String())
 	}
+	crmToken := shareTokenFromResponse(t, rec.Body.String())
 	rec = doReq(srv, "GET", "stache.example.com", "/api/fs/list?bucket=main&path=/crm", nil, adminHdr)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `".stache"`) {
 		t.Fatalf("admin list should include .stache: %d %s", rec.Code, rec.Body.String())
@@ -91,7 +92,7 @@ func TestSQLiteAPIAndAdminMetadataFS(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for public .stache, got %d", rec.Code)
 	}
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/crm/contacts.sqlite", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/crm/contacts.sqlite", crmToken), nil, nil)
 	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/vnd.sqlite3" {
 		t.Fatalf("public sqlite file: %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}

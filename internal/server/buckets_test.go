@@ -152,6 +152,7 @@ func TestBucketsIsolationCrossMoveAndShares(t *testing.T) {
 	if rec.Code != 201 {
 		t.Fatalf("share: %d %s", rec.Code, rec.Body.String())
 	}
+	importsToken := shareTokenFromResponse(t, rec.Body.String())
 	if rec := doReq(srv, "GET", "stache.example.com", "/api/shares?bucket=mdp", nil, team); rec.Code != http.StatusForbidden {
 		t.Fatalf("team admin listing mdp shares should be 403, got %d", rec.Code)
 	}
@@ -169,7 +170,10 @@ func TestBucketsIsolationCrossMoveAndShares(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 duplicate slug across buckets, got %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/mdp/import/moved.md", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Team note") {
+	if rec := doReq(srv, "GET", "staches.example.com", "/s/mdp/import/moved.md", nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("public share without token should be 404: %d", rec.Code)
+	}
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/mdp/import/moved.md", importsToken), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Team note") {
 		t.Fatalf("public share serve: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -218,10 +222,12 @@ func TestBucketsCrossMoveSharedDirCarriesShareAndState(t *testing.T) {
 	if rec := doReq(srv, "POST", "stache.example.com", "/api/fs/dir", []byte(`{"bucket":"mdp","path":"/dest"}`), mdp); rec.Code != 201 {
 		t.Fatalf("mkdir: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
-		[]byte(`{"bucket":"team","path":"/docs","slug":"docs","public":true}`), team); rec.Code != 201 {
+	rec := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"team","path":"/docs","slug":"docs","public":true}`), team)
+	if rec.Code != 201 {
 		t.Fatalf("share: %d %s", rec.Code, rec.Body.String())
 	}
+	docsToken := shareTokenFromResponse(t, rec.Body.String())
 	if rec := doReq(srv, "PUT", "stache.example.com", "/api/stashes/docs/state", []byte(`{"v":1}`), team); rec.Code != 200 {
 		t.Fatalf("state: %d %s", rec.Code, rec.Body.String())
 	}
@@ -233,14 +239,14 @@ func TestBucketsCrossMoveSharedDirCarriesShareAndState(t *testing.T) {
 	if rec := doReq(srv, "GET", "stache.example.com", "/api/shares?bucket=team", nil, team); rec.Code != 200 || strings.Contains(rec.Body.String(), `"slug":"docs"`) {
 		t.Fatalf("team should no longer own share: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := doReq(srv, "GET", "stache.example.com", "/api/shares?bucket=mdp", nil, mdp)
+	rec = doReq(srv, "GET", "stache.example.com", "/api/shares?bucket=mdp", nil, mdp)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"slug":"docs"`) || !strings.Contains(rec.Body.String(), `"path":"/dest/docs"`) {
 		t.Fatalf("mdp should own moved share: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/mdp/dest/docs/", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Docs") {
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/mdp/dest/docs/", docsToken), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Docs") {
 		t.Fatalf("public moved share: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doReq(srv, "GET", "stache.example.com", "/api/stashes/docs/state", nil, nil)
+	rec = doReq(srv, "GET", "stache.example.com", withShareToken("/api/stashes/docs/state", docsToken), nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"v":1`) {
 		t.Fatalf("moved share state: %d %s", rec.Code, rec.Body.String())
 	}

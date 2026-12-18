@@ -8,7 +8,7 @@ stache is a plain filesystem on disk with sharing and agent APIs layered on top.
 - **Paths are bucket-relative.** API paths look like `/crm/vc/vc.sqlite` and are prefixed with `?bucket=team` on HTTP or `"bucket": "team"` in JSON/MCP. `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected.
 - **A share is a directory or single-file binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`; the share covers that directory and its entire subtree at `/s/team/crm/...`. To share one file only, set `"file": "report.md"` (relative to the directory containing `.stache/share.json`); only `/team/crm/report.md` is exposed and siblings stay private. Shares cannot overlap or nest (`409 nested_share`), and one directory holds one share.
 - **Access is uniform inside a share.** Share rules apply to every descendant (or the single shared file). Non-admins with `write: true` can create/edit/delete inside a directory share (except the shared root itself) or edit the single shared file, and run SQLite writes; read-only shares allow reads and SQLite queries only.
-- **Slugs are API keys, not URLs.** Each share gets an auto-generated slug (with a 12-char base36 suffix; admins can override it) for state/comments/collab APIs (`/api/stashes/{slug}/...`), but human-facing viewer URLs are always path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares.
+- **Slugs are API keys; public URLs carry a random token.** Each share gets an auto-generated slug (with a 12-char base36 suffix; admins can override it) for state/comments/collab APIs (`/api/stashes/{slug}/...`). Human-facing viewer URLs are path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares, with `?share=<12-char-base36-token>` appended for public shares. Public viewer and API access requires that token (a valid visit sets a share cookie so relative links and HTML apps work); bucket admins can preview clean paths.
 
 ## Layout
 
@@ -151,11 +151,18 @@ All routes require `?bucket=<slug>` for path operations (or `"bucket"` in JSON b
 
 Agents can download a bucket directory locally, edit it with normal tools, and push only the delta back to Stache. `GET /api/fs/tree?bucket=team&path=/crm` returns a recursive file manifest with sizes, SHA-256 hashes, and a deterministic `revision`. `POST /api/fs/sync` applies an atomic `put`/`delete` batch guarded by `expected_revision` and returns the new manifest.
 
-The zero-dependency Node helper served at `GET /cli` wraps this flow:
+The zero-dependency Node helper served at `GET /cli` wraps authentication, single-file operations, and directory sync:
 
 ```bash
 curl -fsS "$STACHE_ORIGIN/cli" -o stache.mjs
-export STACHE_ORIGIN=https://stache.example.com STACHE_TOKEN=stache_...
+
+# Authenticate via device flow (prints a verification URL + code) and save a profile.
+node stache.mjs login https://stache.example.com
+
+# Single-file helpers (accept <bucket>:/path or the profile default bucket):
+node stache.mjs put ./report.md team:/reports/report.md
+node stache.mjs get team:/reports/report.md ./downloads/report.md
+node stache.mjs ls team:/
 
 # Clone a directory locally, make edits, and push only what changed.
 node stache.mjs clone team:/crm ./crm
@@ -169,6 +176,8 @@ node stache.mjs pull
 node stache.mjs push -m "merge upstream and apply updates"
 ```
 
+- `stache login [origin]` drives `POST /api/device/start` → prints `verification_uri` and `user_code` → polls `/api/device/poll` → saves the profile in `~/.config/stache/config.json` (auto-selecting the bucket when the token has exactly one).
+- Profiles support multiple Stache servers (`-p <name>`, `STACHE_PROFILE`, `stache profile set|ls|use|rm|mcp`). Tokens are only sent to the origin recorded on their profile; an explicit profile overrides clone state, and a conflicting `STACHE_ORIGIN` errors instead of mixing credentials. A legacy raw `~/.config/stache/token` is accepted only for the CLI's default origin. Env overrides remain `STACHE_ORIGIN`, `STACHE_TOKEN`, `STACHE_BUCKET`, `STACHE_PROFILE`, `STACHE_CONFIG`.
 - Sync metadata lives locally in `.stache/sync.json` (never uploaded). Scanning skips `.stache`, `.git`, `.gitignore`, `.env`, `.dev.vars`, `.npmrc`, SQLite WAL/SHM journal files, and symlinks.
 - `push` sends `expected_revision` from `.stache/sync.json`. If anything in the remote directory changed since your last `clone`/`pull`, the server returns `409` without applying anything, forcing you to `pull` first.
 - `pull` applies non-conflicting remote changes and leaves non-conflicting local edits alone. For files changed on both sides, `pull` keeps your local file, saves upstream to `<file>.remote`, and updates `.stache/sync.json` to the new remote revision; `push` stays blocked until all `*.remote` files are merged and deleted.

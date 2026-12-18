@@ -537,6 +537,10 @@ func TestAutoShareSlugAndAdminOverride(t *testing.T) {
 			t.Fatalf("slug suffix is not base36: %q", sh.Slug)
 		}
 	}
+	if !isBase36Token(sh.Token) {
+		t.Fatalf("expected 12-char base36 share token, got %q", sh.Token)
+	}
+	originalToken := sh.Token
 
 	// Re-sharing the same path without a slug updates in place and keeps the slug.
 	same, created2, err := s.SharePath("docs", ShareInput{}, "alice@example.com")
@@ -547,8 +551,8 @@ func TestAutoShareSlugAndAdminOverride(t *testing.T) {
 	// Admins can override the slug on update.
 	custom := "my-docs"
 	updated, err := s.UpdateShare(sh.Slug, ShareInput{Slug: &custom}, "alice@example.com")
-	if err != nil || updated.Slug != custom {
-		t.Fatalf("override slug: %+v %v", updated, err)
+	if err != nil || updated.Slug != custom || updated.Token != originalToken {
+		t.Fatalf("override slug should preserve token: %+v %v", updated, err)
 	}
 	if s.ResolveShare(sh.Slug) != nil || s.ResolveShare(custom) == nil {
 		t.Fatalf("old slug should resolve to nil and new slug should resolve")

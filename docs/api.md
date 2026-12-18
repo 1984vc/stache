@@ -45,6 +45,8 @@ curl -s -X POST https://stache.example.com/api/device/poll \
 
 Codes expire after 10 minutes and are consumed once. Device-issued tokens are `full` scope with a 90-day TTL.
 
+**401 recovery:** `401 unauthorized` API responses identify this server by name and origin and include a `message` with the exact device-login and MCP OAuth recovery paths plus a `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource"` header. `/llms.txt` starts with the same server identity (`This Stache server is <name> (<origin>)`) and documents the same flow. `GET /cli` automates login with `stache login [origin]` (profiles are origin-scoped so an explicit/remembered token is never sent to a different Stache server; a legacy `~/.config/stache/token` is only used for the CLI's default origin).
+
 ## Route table
 
 ### Shell origin (and shared routes)
@@ -101,7 +103,7 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/shares?bucket=` | bucket admin | List shares in bucket |
 | `POST` | `/api/shares` | bucket admin + CSRF | Create or update share on bucket path |
 | `GET`, `PATCH`, `DELETE` | `/api/shares/{slug}` | bucket admin (+ CSRF for mutations) | Read/update/unshare |
-| `GET` | `/s/{bucket}/{path}` | path read | Viewer (shell frames content when split) |
+| `GET` | `/s/{bucket}/{path}?share={token}` | path read + share token | Viewer (shell frames content when split); public shares require the token query or cookie |
 | `GET` | `/api/open?next=/s/...` | path read | Shell→content open handshake |
 | `GET`, `PUT`, `PATCH`, `DELETE` | `/api/stashes/{slug}/state` | read / state write (+ CSRF) | Per-share JSON state |
 | `GET`, `POST` | `/api/stashes/{slug}/comments` | read / read + CSRF | List/add comments |
@@ -124,7 +126,7 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 Only these routes are registered on the content origin when split:
 
 - `GET /health`, `/robots.txt`, `/favicon.svg`, `/favicon.ico`
-- `GET /s/{bucket}/{path}` viewer, `GET /_assets/location.js`
+- `GET /s/{bucket}/{path}?share={token}` viewer (public shares require token query or share cookie), `GET /_assets/location.js`
 - `GET /_open` (view-grant handshake; sets `stache_view` cookie)
 - `GET /api/access`, `/api/fs/list`, `/api/fs/stat`, `/api/fs/file` (+ `HEAD`)
 - `PUT /api/fs/file`, `POST /api/fs/dir`, `/api/fs/move`, `/api/fs/copy`, `DELETE /api/fs`
@@ -341,6 +343,7 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 ```
 
 - `slug` is optional and auto-generated as `<bucket>-<path>-<12-char base36 suffix>`; callers/agents should omit it unless explicitly asked to set an override. Slugs are globally unique across buckets. Admins can rename one later with `PATCH /api/shares/{slug}` (`{"slug":"..."}`) or MCP `update_share` (`new_slug`).
+- Public shares include an auto-generated 12-char base36 `token` in the share summary and append `?share=<token>` to `share.url`. Public viewer and path API access requires that token (via query or the share cookie set by visiting the tokenized link); clean `/s/<bucket>/<path>` previews work for bucket admins.
 - `file` is optional: pass a file path relative to `path` (or pass the file itself as `path`) to share a single file. Only that file is readable; siblings and directory listings stay private. The response `path` is the file path and `url` has no trailing slash (e.g. `/s/team/crm/report.md`).
 - `kind`: `auto`, `app`, `markdown`, `static`, `file`, or `collection`.
 - `entryMode`: `auto` or `pinned` (with `entry`); `entry` is stored without a leading slash.
@@ -505,4 +508,4 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 - HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.
 - `GET /robots.txt` disallows crawling (`User-agent: * / Disallow: /`).
-- `GET /cli` serves a zero-dependency Node script driven by `STACHE_ORIGIN`, `STACHE_TOKEN`, and `STACHE_BUCKET`, supporting directory sync (`clone`, `pull`, `push`, `status`) plus `buckets`, `ls`, `cat`, `put`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, and `unshare`.
+- `GET /cli` serves a zero-dependency Node script supporting device-flow `login [origin]`, named multi-server profiles (`profile set|ls|use|rm|mcp`, origin-scoped tokens, legacy `~/.config/stache/token` fallback for the default origin), single-file helpers (`buckets`, `ls`, `cat`, `get`, `put [local] <target>`, `read`, `edit`, `grep`, `glob`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, `unshare`), and directory sync (`clone`, `pull`, `push`, `status`).

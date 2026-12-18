@@ -58,7 +58,7 @@ func (s *Server) handleStateGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(b, sh, id) {
+	if !s.canReadShareRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -77,7 +77,7 @@ func (s *Server) handleStatePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(b, sh, id) {
+	if !s.canWriteStateRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -122,7 +122,7 @@ func (s *Server) handleStatePatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(b, sh, id) {
+	if !s.canWriteStateRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -166,7 +166,7 @@ func (s *Server) handleStateDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canWriteState(b, sh, id) {
+	if !s.canWriteStateRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -189,7 +189,7 @@ func (s *Server) handleCommentsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if !s.canReadShare(b, sh, id) {
+	if !s.canReadShareRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -216,7 +216,7 @@ func (s *Server) handleCommentsCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if id == nil || !s.canReadShare(b, sh, id) {
+	if id == nil || !s.canReadShareRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}
@@ -264,7 +264,7 @@ func (s *Server) handleCommentPatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.authenticate(r)
-	if id == nil || !s.canReadShare(b, sh, id) {
+	if id == nil || !s.canReadShareRequest(r, b, sh, id) {
 		s.writeAccessDenied(w, id)
 		return
 	}

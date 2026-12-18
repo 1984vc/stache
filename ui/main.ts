@@ -16,6 +16,7 @@ interface Entry {
 
 interface Share {
   slug: string;
+  token?: string;
   bucket?: string;
   path: string;
   file?: string;
@@ -178,6 +179,14 @@ function isSQLitePath(p: string): boolean {
 function viewerUrl(bucket: string, rel: string, isDir = false): string {
   const enc = encodeFsPath(rel);
   return `/s/${encodeURIComponent(bucket)}${enc ? "/" + enc : ""}${isDir ? "/" : ""}`;
+}
+
+function shareUrlWithToken(bucket: string, rel: string, isDir: boolean, share: Share | null | undefined): string {
+  const base = `${location.origin}${viewerUrl(bucket, rel === "/" ? "" : rel, isDir)}`;
+  if (share?.access?.public && share.token) {
+    return `${base}?share=${encodeURIComponent(share.token)}`;
+  }
+  return base;
 }
 
 function workspaceUrl(bucket: string, rel = "/"): string {
@@ -425,7 +434,11 @@ function shareModal(
   };
   const currentWebUrl = (): string => {
     const target = currentTarget();
-    return `${location.origin}${viewerUrl(bucket.slug, target.path === "/" ? "" : target.path, target.isDir)}`;
+    const base = `${location.origin}${viewerUrl(bucket.slug, target.path === "/" ? "" : target.path, target.isDir)}`;
+    if (existing?.access?.public && existing.token) {
+      return `${base}?share=${encodeURIComponent(existing.token)}`;
+    }
+    return base;
   };
   const copyInput = el("input", { class: "input mono", readonly: "readonly", value: currentWebUrl() }) as HTMLInputElement;
   const copyBtn = el("button", { class: "btn", type: "button", onClick: () => copyText(currentWebUrl()) }, "Copy");
@@ -645,6 +658,7 @@ function shareModal(
         saveBtn.disabled = true;
         try {
           const slugValue = slugInput.value.trim();
+          let createdShare: Share | null = null;
           if (existing) {
             const patch: Record<string, unknown> = { access };
             if (slugValue && slugValue !== existing.slug) patch.slug = slugValue;
@@ -657,15 +671,20 @@ function shareModal(
             const body: Record<string, unknown> = { bucket: bucket.slug, path: dirPath, access };
             if (targetMode === "file") body.file = relFile;
             if (slugValue) body.slug = slugValue;
-            await api("/api/shares", {
+            const res = await api<{ share: Share }>("/api/shares", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(body),
             });
+            createdShare = res.share || null;
           }
           m.close();
-          toast("Sharing updated");
           onChanged();
+          if (createdShare?.url) {
+            copyText(`${location.origin}${createdShare.url}`, "Share link copied");
+          } else {
+            toast("Sharing updated");
+          }
         } catch (err: any) {
           saveBtn.disabled = false;
           errSlot.replaceChildren(el("div", { class: "error", style: "margin:0" }, err.message));
@@ -679,7 +698,13 @@ function shareModal(
       errSlot,
       targetBox,
       slugField,
-      el("div", { class: "field" }, el("span", { class: "field-label" }, "Web link"), el("div", { class: "copy-row" }, copyInput, copyBtn)),
+      el(
+        "div",
+        { class: "field" },
+        el("span", { class: "field-label" }, "Web link"),
+        el("div", { class: "copy-row" }, copyInput, copyBtn),
+        el("span", { class: "field-hint" }, "Public links include a random 12-character token to prevent enumeration."),
+      ),
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Who can access"), el("div", { class: "radio-group" }, pubCard, privCard)),
       restrictBox,
       el("div", { class: "field" }, el("span", { class: "field-label" }, "Permission"), el("div", { class: "radio-group" }, roCard, rwCard)),
@@ -895,14 +920,22 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
   // DOM skeleton
   const wsEl = el("div", { class: "ws" });
+  if (window.innerWidth <= 780) wsEl.classList.add("sidebar-collapsed");
   const sidebarEl = el("aside", { class: "ws-sidebar" });
   const mainEl = el("section", { class: "ws-main" });
   const barEl = el("header", { class: "canvas-bar" });
   const errSlot = el("div");
   const bodyEl = el("div", { class: "canvas-body" });
   const dropOverlay = el("div", { class: "drop-overlay" }, "Drop files to upload to this folder");
+  const sbBackdrop = el("div", {
+    class: "sb-backdrop",
+    onClick: () => {
+      wsEl.classList.add("sidebar-collapsed");
+      renderHeader();
+    },
+  });
   mainEl.append(barEl, errSlot, bodyEl);
-  wsEl.append(sidebarEl, mainEl);
+  wsEl.append(sidebarEl, sbBackdrop, mainEl);
   root.replaceChildren(wsEl);
 
   const showError = (msg: string) => {
@@ -1348,7 +1381,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
     // Right actions
     const right = el("div", { class: "bar-right" });
-    const publicLink = `${location.origin}${viewerUrl(bucket.slug, activePath === "/" ? "" : activePath, activeIsDir)}`;
+    const publicLink = shareUrlWithToken(bucket.slug, activePath === "/" ? "" : activePath, activeIsDir, containingShare);
 
     if (activeIsDir) {
       right.append(
@@ -1509,7 +1542,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           fileShareExisting ? "Share settings" : "Share",
         ),
         el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
-        el("a", { class: "btn sm", href: viewerUrl(bucket.slug, activePath, false), target: "_blank", rel: "noopener" }, "Open ↗"),
+        el("a", { class: "btn sm", href: publicLink, target: "_blank", rel: "noopener" }, "Open ↗"),
         el(
           "button",
           {
@@ -1949,6 +1982,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   ) {
     ttsHandle?.close();
     ttsHandle = null;
+    if (window.innerWidth <= 780) wsEl.classList.add("sidebar-collapsed");
     await cleanupEditor();
     const bucket = buckets.find((b) => b.slug.toLowerCase() === bucketSlug.toLowerCase());
     if (!bucket) return;
@@ -2137,10 +2171,22 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       return;
     }
     try {
-      accessInfo = await api(`/api/access?bucket=${encodeURIComponent(parsed.bucket)}&path=${encodeURIComponent(parsed.rel)}`);
+      const qs = new URLSearchParams({ bucket: parsed.bucket, path: parsed.rel });
+      const shareToken = new URLSearchParams(currentSearch).get("share");
+      if (shareToken) qs.set("share", shareToken);
+      accessInfo = await api(`/api/access?${qs.toString()}`);
     } catch {
       accessInfo = null;
     }
+  }
+
+  function preserveShareSearch(search: string): string {
+    const token = new URLSearchParams(currentSearch).get("share");
+    if (!token) return search;
+    const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+    if (!params.has("share")) params.set("share", token);
+    const out = params.toString();
+    return out ? `?${out}` : "";
   }
 
   function adminBucketFor(bucketSeg: string): Bucket | null {
@@ -2188,7 +2234,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
           el(
             "a",
             {
-              href: viewerUrl(bucketSeg, "", true),
+              href: viewerUrl(bucketSeg, "", true) + preserveShareSearch(""),
               onClick: (e: Event) => {
                 e.preventDefault();
                 void goTo(viewerUrl(bucketSeg, "", true), "", true);
@@ -2210,7 +2256,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
               el(
                 "a",
                 {
-                  href: target,
+                  href: target + preserveShareSearch(""),
                   onClick: (e: Event) => {
                     e.preventDefault();
                     void goTo(target, "", true);
@@ -2454,7 +2500,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     ttsHandle = null;
     await stopEditing();
     currentPathname = pathname;
-    currentSearch = search || "";
+    currentSearch = preserveShareSearch(search || "");
     const full = currentPathname + currentSearch;
     if (push && location.pathname + location.search !== full) {
       history.pushState(null, "", full);
@@ -2475,7 +2521,8 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       return;
     }
     if (payload.type === "stache:location" && !editing) {
-      const nextSearch = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
+      const rawSearch = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
+      const nextSearch = preserveShareSearch(rawSearch);
       if (payload.path !== currentPathname || nextSearch !== currentSearch) {
         currentPathname = payload.path;
         currentSearch = nextSearch;

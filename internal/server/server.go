@@ -297,10 +297,10 @@ func (s *Server) handleCollabWS(w http.ResponseWriter, r *http.Request) {
 	}
 	id := s.authenticate(r)
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		s.writeUnauthorized(w, r, "")
 		return
 	}
-	if !s.canWriteShare(b, sh, id) || scopeIsReadOnly(id.Scope) {
+	if !s.canWriteShareRequest(r, b, sh, id) || scopeIsReadOnly(id.Scope) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden", "message": "Write access required."})
 		return
 	}
@@ -373,8 +373,8 @@ func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
 		isAdmin = false
 	}
 	sh := b.Store.ShareForPath(rel)
-	canRead := s.isBucketAdmin(b, id) || (sh != nil && accessAllows(sh.Access, id))
-	canWrite := s.isBucketAdmin(b, id) || (sh != nil && sh.Access.Write && accessAllows(sh.Access, id))
+	canRead := s.isBucketAdmin(b, id) || (sh != nil && s.canReadShareRequest(r, b, sh, id))
+	canWrite := s.isBucketAdmin(b, id) || (sh != nil && s.canWriteShareRequest(r, b, sh, id))
 	if id != nil && scopeIsReadOnly(id.Scope) {
 		canWrite = false
 	}
@@ -436,6 +436,21 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	}
 	sh := b.Store.ShareForPath(cleanSub)
 	id := s.authenticate(r)
+	nextToken := ""
+	if u, err := url.Parse(next); err == nil {
+		nextToken = u.Query().Get("share")
+	}
+	if sh != nil && sh.Access.Public && !s.isBucketAdmin(b, id) {
+		if !tokenMatchesShare(nextToken, sh) && !s.requestHasShareToken(r, sh) {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	if sh != nil && tokenMatchesShare(nextToken, sh) {
+		s.setShareTokenCookie(w, sh.TokenValue())
+	} else if sh != nil && sh.Access.Public && s.requestHasShareToken(r, sh) {
+		next = appendShareQuery(next, sh.TokenValue())
+	}
 	allowed := false
 	if sh != nil {
 		allowed = s.canReadShare(b, sh, id)

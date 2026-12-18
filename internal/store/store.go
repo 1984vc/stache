@@ -69,6 +69,7 @@ type CSP struct {
 type Share struct {
 	SchemaVersion int         `json:"schemaVersion"`
 	Slug          string      `json:"slug"`
+	Token         string      `json:"token,omitempty"`
 	Path          string      `json:"-"`
 	Anchor        string      `json:"-"`
 	Anchored      bool        `json:"-"`
@@ -89,6 +90,38 @@ type Share struct {
 // IsFile reports whether this share is scoped to a single file rather than a
 // directory subtree.
 func (sh *Share) IsFile() bool { return sh != nil && sh.File != "" }
+
+func isBase36Token(s string) bool {
+	if len(s) != shareSlugSuffixLen {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// TokenValue returns the share's public URL token (12-char base36). Older
+// share files without an explicit token fall back to the 12-char suffix of
+// their auto-generated slug, then to the slug itself for custom slugs.
+func (sh *Share) TokenValue() string {
+	if sh == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(sh.Token); t != "" {
+		return t
+	}
+	slug := strings.TrimSpace(sh.Slug)
+	if i := strings.LastIndexByte(slug, '-'); i > 0 {
+		suffix := slug[i+1:]
+		if isBase36Token(suffix) {
+			return suffix
+		}
+	}
+	return slug
+}
 
 func (sh *Share) anchorPath() string {
 	if sh == nil {
@@ -1196,6 +1229,13 @@ func applyShareInput(existing *Share, input ShareInput, actor string) *Share {
 	}
 	if input.CSP != nil {
 		share.CSP = *input.CSP
+	}
+	if strings.TrimSpace(share.Token) == "" {
+		if existing != nil {
+			share.Token = existing.TokenValue()
+		} else {
+			share.Token = randomBase36(shareSlugSuffixLen)
+		}
 	}
 	share.UpdatedAt = now
 	return &share

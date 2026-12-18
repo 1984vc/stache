@@ -90,7 +90,7 @@ A share is stored beside the shared content at `<shared-dir>/.stache/share.json`
 
 Key rules:
 
-- **URLs are path-based:** `/s/<bucket>/<path>/...` for directories and `/s/<bucket>/<path-to-file>` for single-file shares. The share `slug` is an internal key used by `/api/stashes/{slug}/state`, `/comments`, `/collab`, and share management endpoints; it is auto-generated with a 12-char base36 suffix and admins can override it.
+- **URLs are path-based with a public token:** `/s/<bucket>/<path>/...` for directories and `/s/<bucket>/<path-to-file>` for single-file shares; public shares append `?share=<12-char-base36-token>` (stored as `token` in `.stache/share.json` and returned in `share.url`). Public viewer and API requests require that token (a valid visit sets a share cookie so relative links and apps work); bucket admins can preview clean paths. The share `slug` remains an internal key used by `/api/stashes/{slug}/state`, `/comments`, `/collab`, and share management endpoints; it is auto-generated with a 12-char base36 suffix and admins can override it.
 - **No nested/overlapping shares.** Sharing a directory that contains or is contained by an existing share returns `409 nested_share`. Share the ancestor instead. A directory can hold one share (folder or single file).
 - **Uniform subtree access.** Every descendant inherits the share's access rule and write flag. A single-file share covers only its specified file; sibling files and directory listings stay private.
 - **Write permission is explicit.** `access.write: true` lets non-admin readers edit/write/delete files inside the share and run SQLite writes/collab. They cannot delete or move the share root or touch `.stache`.

@@ -207,12 +207,21 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 
 	sh := b.Store.ShareForPath(cleanSub)
 	id := s.authenticate(r)
+	if sh != nil && sh.Access.Public && !s.shareTokenExempt(b, id) {
+		if !s.requestHasShareToken(r, sh) {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	if sh != nil && tokenMatchesShare(r.URL.Query().Get("share"), sh) {
+		s.setShareTokenCookie(w, sh.TokenValue())
+	}
 	if id != nil && (!tokenScopeAllowsPath(id, b, cleanSub) || (id.Via == "view" && !viewScopeAllows(b, id, cleanSub))) {
 		s.writeWebAccessDenied(w, r, id, b, cleanSub)
 		return
 	}
 	if sh != nil {
-		if !s.canReadShare(b, sh, id) {
+		if !s.canReadShareRequest(r, b, sh, id) {
 			s.writeWebAccessDenied(w, r, id, b, cleanSub)
 			return
 		}
@@ -319,7 +328,7 @@ func joinRel(dir, name string) string {
 
 func escapeHTML(v string) string { return stdhtml.EscapeString(v) }
 
-func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool) string {
+func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool, token string) string {
 	var parts []string
 	if rel != "" {
 		parts = strings.Split(rel, "/")
@@ -329,7 +338,7 @@ func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool) string
 	if rootLabel == "" {
 		rootLabel = b.Slug
 	}
-	rootHref := publicPathURL(b.Slug, "")
+	rootHref := appendShareQuery(publicPathURL(b.Slug, ""), token)
 	if len(parts) == 0 {
 		sb.WriteString(`<span class="here">` + escapeHTML(rootLabel) + `</span>`)
 		return sb.String()
@@ -343,27 +352,27 @@ func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool) string
 		if last {
 			sb.WriteString(`<span class="here">` + escapeHTML(part) + `</span>`)
 		} else {
-			sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, acc)) + `">` + escapeHTML(part) + `</a>`)
+			sb.WriteString(`<a href="` + escapeHTML(appendShareQuery(publicPathURL(b.Slug, acc), token)) + `">` + escapeHTML(part) + `</a>`)
 		}
 	}
 	return sb.String()
 }
 
-func (s *Server) viewerActions(b *buckets.Bucket, sh *store.Share, rel string, isFile bool) string {
+func (s *Server) viewerActions(b *buckets.Bucket, sh *store.Share, rel string, isFile bool, token string) string {
 	var sb strings.Builder
 	if isFile {
 		if sh == nil || !sh.IsFile() {
 			parent := parentOf(rel)
 			if parent != "" {
-				sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, parent)+"?view=files") + `">Folder</a>`)
+				sb.WriteString(`<a href="` + escapeHTML(appendShareQuery(publicPathURL(b.Slug, parent)+"?view=files", token)) + `">Folder</a>`)
 			} else {
-				sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, "")+"?view=files") + `">Folder</a>`)
+				sb.WriteString(`<a href="` + escapeHTML(appendShareQuery(publicPathURL(b.Slug, "")+"?view=files", token)) + `">Folder</a>`)
 			}
 		}
-		rawHref := "/s/" + url.PathEscape(b.Slug) + "/" + encodePathSegments(rel) + "?raw=1"
+		rawHref := appendShareQuery("/s/"+url.PathEscape(b.Slug)+"/"+encodePathSegments(rel)+"?raw=1", token)
 		sb.WriteString(`<a href="` + escapeHTML(rawHref) + `">Raw</a>`)
 	} else {
-		sb.WriteString(`<a href="` + escapeHTML(publicPathURL(b.Slug, rel)+"?view=files") + `">Files</a>`)
+		sb.WriteString(`<a href="` + escapeHTML(appendShareQuery(publicPathURL(b.Slug, rel)+"?view=files", token)) + `">Files</a>`)
 	}
 	return sb.String()
 }
@@ -390,11 +399,12 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 			http.NotFound(w, r)
 			return
 		}
+		token := publicShareToken(sh)
 		rendered, err := store.RenderMarkdownHTMLWithNav(
 			filepath.Base(rel),
 			string(data),
-			s.viewerCrumbs(b, rel, true),
-			s.viewerActions(b, sh, rel, true),
+			s.viewerCrumbs(b, rel, true, token),
+			s.viewerActions(b, sh, rel, true, token),
 		)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "markdown_render_failed"})
@@ -437,6 +447,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		return
 	}
 	base := publicPathURL(b.Slug, rel)
+	token := publicShareToken(sh)
 	filesSuffix := ""
 	if r.URL.Query().Get("view") == "files" {
 		filesSuffix = "?view=files"
@@ -451,9 +462,10 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 			ModTime: formatViewerTime(e.ModTime),
 		}
 		if e.Type == "dir" {
-			row.Href += "/" + filesSuffix
+			row.Href = appendShareQuery(href+"/"+filesSuffix, token)
 			row.Meta = "Folder"
 		} else {
+			row.Href = appendShareQuery(href, token)
 			row.Meta = formatSize(e.Size)
 			row.Ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(e.Name)), ".")
 			if len(row.Ext) > 5 {
@@ -466,7 +478,7 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 	var parentHref string
 	if rel != "" {
 		parent := parentOf(rel)
-		parentHref = publicPathURL(b.Slug, parent) + filesSuffix
+		parentHref = appendShareQuery(publicPathURL(b.Slug, parent)+filesSuffix, token)
 	}
 
 	title := b.Title
@@ -490,8 +502,8 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		Title:       title,
 		BucketTitle: b.Title,
 		Subpath:     apiPath(rel),
-		Nav:         template.HTML(s.viewerCrumbs(b, rel, false)),      //nolint:gosec // escaped
-		Actions:     template.HTML(s.viewerActions(b, sh, rel, false)), //nolint:gosec // escaped
+		Nav:         template.HTML(s.viewerCrumbs(b, rel, false, token)),      //nolint:gosec // escaped
+		Actions:     template.HTML(s.viewerActions(b, sh, rel, false, token)), //nolint:gosec // escaped
 		ParentHref:  parentHref,
 		Entries:     rows,
 		AccessLabel: serveShareLabel(sh),

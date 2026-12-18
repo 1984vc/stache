@@ -40,7 +40,7 @@ func bucketToSummary(b *buckets.Bucket, id *Identity, s *Server) bucketSummary {
 func (s *Server) handleBucketsList(w http.ResponseWriter, r *http.Request) {
 	id := s.authenticate(r)
 	if id == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		s.writeUnauthorized(w, r, "")
 		return
 	}
 	list := s.buckets.AdminBuckets(id.Email, id.Roles)

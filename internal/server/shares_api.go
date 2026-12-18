@@ -14,6 +14,7 @@ import (
 type shareSummary struct {
 	Bucket        string            `json:"bucket"`
 	Slug          string            `json:"slug"`
+	Token         string            `json:"token,omitempty"`
 	Path          string            `json:"path"`
 	File          string            `json:"file,omitempty"`
 	Title         string            `json:"title"`
@@ -74,6 +75,7 @@ func describeAccessPublic(a store.Access) string {
 func toShareSummaryForViewer(b *buckets.Bucket, sh store.Share, isAdmin bool) shareSummary {
 	sum := toShareSummary(b, sh)
 	if !isAdmin {
+		sum.Token = ""
 		sum.Access.Emails = nil
 		sum.Access.Roles = nil
 		sum.AccessSummary = describeAccessPublic(sh.Access)
@@ -90,9 +92,14 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 	if b != nil {
 		bucketSlug = b.Slug
 	}
+	token := ""
+	if sh.Access.Public {
+		token = sh.TokenValue()
+	}
 	return shareSummary{
 		Bucket:        bucketSlug,
 		Slug:          sh.Slug,
+		Token:         token,
 		Path:          apiPath(sh.Path),
 		File:          sh.File,
 		Title:         sh.Title,
@@ -130,10 +137,16 @@ func publicFilePathURL(bucketSlug, rel string) string {
 }
 
 func publicShareURL(bucketSlug string, sh store.Share) string {
+	var href string
 	if sh.IsFile() {
-		return publicFilePathURL(bucketSlug, sh.Path)
+		href = publicFilePathURL(bucketSlug, sh.Path)
+	} else {
+		href = publicPathURL(bucketSlug, sh.Path)
 	}
-	return publicPathURL(bucketSlug, sh.Path)
+	if sh.Access.Public {
+		href = appendShareQuery(href, sh.TokenValue())
+	}
+	return href
 }
 
 func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {

@@ -35,7 +35,7 @@ Use this guide whenever you build a CRM, tracker, directory, dashboard, editoria
 Files stored in a bucket can be downloaded raw, byte-for-byte over HTTP—don't try to reconstruct binary/large downloads from rendered viewer HTML or from MCP `read_file` text JSON.
 
 - `GET /api/fs/file?bucket=<bucket>&path=<path>` (and `HEAD`) streams the exact file bytes with its `Content-Type`, `ETag`, `Range`, and conditional-request support. Include `Authorization: Bearer <token>` for private paths, or use the content-origin view/session cookie automatically inside a hosted app; public shares on the content origin need no auth.
-- `GET /s/<bucket>/<path>?raw=1` also serves raw bytes for shared viewer paths (read access rules apply).
+- `GET /s/<bucket>/<path>?raw=1` also serves raw bytes for shared viewer paths (read access rules apply; public shares require `?share=<token>` or the share cookie set by visiting the tokenized link).
 - For direct downloads in an app, link to `/api/fs/file?bucket=...&path=...` with an HTML `download` attribute (or `fetch()` it as a blob). URL-encode the path query parameter.
 - For agents, prefer raw HTTP downloads for large or binary files; MCP `read_file` returns file content as JSON text and works best for text files or line pagination.
 
@@ -387,4 +387,4 @@ Adapt the schema, columns, tabs, and modals below to your domain. Keep the `:roo
 1. Confirm the SQLite database exists at `<dir>/<name>.sqlite` and queries cleanly via `sqlite_query` (inspect it with `sqlite_schema` if unsure).
 2. Confirm `index.html` contains **zero** hardcoded bucket/path strings, **zero** external CDN `<script>`/`<link>` tags, and **zero** `alert`/`confirm`/`prompt` calls.
 3. Confirm every write sends `X-Stache-CSRF: 1` (plus `expected_sha256` for whole-file CAS or `WHERE version=?` row-level locking), contains no `BEGIN`/`COMMIT`/`ROLLBACK`, and listens to `/api/fs/watch` for live updates.
-4. Share the folder via `share_directory` (setting `access.write: true` if non-admin viewers should edit) and give the user the canonical URL `/s/<bucket>/<dir>/`. To expose only one file (for example a standalone Markdown report), use `share_file` or pass `path` as the file; siblings stay private. Omit `slug` — Stache auto-generates one with a 12-char base36 suffix; set it only if the user explicitly asks for a custom slug.
+4. Share the folder via `share_directory` (setting `access.write: true` if non-admin viewers should edit) and give the user the canonical URL from the response `url` field: `/s/<bucket>/<dir>/?share=<token>` for public shares (the 12-char base36 token prevents enumeration and sets a cookie for relative assets/API calls). To expose only one file (for example a standalone Markdown report), use `share_file` or pass `path` as the file; siblings stay private. Omit `slug` — Stache auto-generates one with a 12-char base36 suffix; set it only if the user explicitly asks for a custom slug.

@@ -73,12 +73,12 @@
   ],
   "vars": {
     "ENVIRONMENT": "production",
-    // The 1984 deployment still signs in through auth.1984.vc. Set this to
+    // The 1984 deployment still signs in through grant.1984vc.com. Set this to
     // "google" (and add GOOGLE_CLIENT_ID/SECRET as secrets) to move it onto
     // Google OAuth without touching anything else.
     "AUTH_MODE": "broker",
-    "AUTH_URL": "https://auth.1984.vc",
-    "AUTH_ISSUER": "https://auth.1984.vc",
+    "AUTH_URL": "https://grant.1984vc.com",
+    "AUTH_ISSUER": "https://grant.1984vc.com",
     "PUBLIC_ORIGIN": "https://stache.1984.vc",
     "CONTENT_ORIGIN": "https://staches.1984.vc",
     "STACHE_BUCKET_NAME": "1984-stache",

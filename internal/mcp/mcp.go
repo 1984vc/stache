@@ -135,7 +135,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"- Files: read_file (line-numbered, auto-outlines long Markdown, supports git sha), edit_file (atomic single or multi-hunk search-and-replace with unified diff), write_file (CAS), glob_files (newest first with metadata), grep_files, file_history (log + diff).\n" +
 			"- Apps & data: SQLite files live alongside HTML apps; call get_guide (topic: \"apps\") or read stache://guides/apps before building an interactive app, dashboard, or CRM.\n" +
 			"- Raw downloads & directory sync: GET /api/fs/file streams raw bytes; GET /cli provides clone/pull/push/status.\n" +
-			"- Feedback: if you hit Stache errors or friction, save Markdown to /feedback/YYYYDDMM-[summary].md."
+			"- Feedback: if you hit Stache errors or friction, save Markdown to /AgentFeedback/YYYY-MM-DD-[summary].md (follow bucket AGENTS.md if present)."
 		writeJSON(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -1901,7 +1901,11 @@ func (h *Handler) workspaceURL(bucketSlug, rel string) string {
 }
 
 func (h *Handler) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) string {
-	if b == nil || b.Store.ShareForPath(rel) == nil {
+	if b == nil {
+		return ""
+	}
+	sh := b.Store.ShareForPath(rel)
+	if sh == nil {
 		return ""
 	}
 	base := strings.TrimRight(h.cfg.PublicOrigin, "/") + "/s/" + url.PathEscape(b.Slug)
@@ -1911,7 +1915,22 @@ func (h *Handler) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) str
 	if isDir && !strings.HasSuffix(base, "/") {
 		base += "/"
 	}
+	if sh.Access.Public {
+		base = appendMCPShareToken(base, sh.TokenValue())
+	}
 	return base
+}
+
+func appendMCPShareToken(href, token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return href
+	}
+	sep := "?"
+	if strings.Contains(href, "?") {
+		sep = "&"
+	}
+	return href + sep + "share=" + url.QueryEscape(token)
 }
 
 func publicViewerURL(bucketSlug, rel string) string {
@@ -1927,19 +1946,25 @@ func publicViewerURL(bucketSlug, rel string) string {
 }
 
 func publicShareViewerURL(bucketSlug string, sh *store.Share) string {
+	var href string
 	if sh != nil && sh.IsFile() {
 		out := "/s/" + url.PathEscape(bucketSlug) + "/"
 		parts := strings.Split(sh.Path, "/")
 		for i, p := range parts {
 			parts[i] = url.PathEscape(p)
 		}
-		return out + strings.Join(parts, "/")
+		href = out + strings.Join(parts, "/")
+	} else {
+		rel := ""
+		if sh != nil {
+			rel = sh.Path
+		}
+		href = publicViewerURL(bucketSlug, rel)
 	}
-	rel := ""
-	if sh != nil {
-		rel = sh.Path
+	if sh != nil && sh.Access.Public {
+		href = appendMCPShareToken(href, sh.TokenValue())
 	}
-	return publicViewerURL(bucketSlug, rel)
+	return href
 }
 
 func (h *Handler) shareSlugFor(b *buckets.Bucket, cleanPath string) string {

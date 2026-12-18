@@ -69,7 +69,7 @@ type IDTokenClaims struct {
 	Roles         []string `json:"roles"`
 }
 
-// BrokerClaims are the claims auth.1984.vc puts in its ES256 access tokens.
+// BrokerClaims are the claims grant.1984vc.com puts in its ES256 access tokens.
 // Roles arrive as a map of role name to boolean.
 type BrokerClaims struct {
 	Iss           string          `json:"iss"`

@@ -125,20 +125,22 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 
 	// Share directory as public.
 	shareReq := []byte(`{"bucket":"main","path":"/docs/q4","slug":"q4","public":true}`)
-	if rec := doReq(srv, "POST", "stache.example.com", "/api/shares", shareReq, adminHdr); rec.Code != 201 {
+	rec := doReq(srv, "POST", "stache.example.com", "/api/shares", shareReq, adminHdr)
+	if rec.Code != 201 {
 		t.Fatalf("share: %d %s", rec.Code, rec.Body.String())
 	}
+	q4Token := shareTokenFromResponse(t, rec.Body.String())
 
 	// Path-based web view URL: /s/<bucket>/<path>. Trailing slash redirects.
 	if rec := doReq(srv, "GET", "staches.example.com", "/s/main", nil, nil); rec.Code != 302 || rec.Header().Get("Location") != "/s/main/" {
 		t.Fatalf("expected 302 to /s/main/, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4", nil, nil); rec.Code != 302 || rec.Header().Get("Location") != "/s/main/docs/q4/" {
-		t.Fatalf("expected 302 to /s/main/docs/q4/, got %d %q", rec.Code, rec.Header().Get("Location"))
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4", q4Token), nil, nil); rec.Code != 302 || rec.Header().Get("Location") != withShareToken("/s/main/docs/q4/", q4Token) {
+		t.Fatalf("expected 302 to /s/main/docs/q4/?share=..., got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 
 	// Public markdown index rendered on the fly with CSP frame-ancestors.
-	rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4/", q4Token), nil, nil)
 	if rec.Code != 200 {
 		t.Fatalf("serve /s/main/docs/q4/: %d %s", rec.Code, rec.Body.String())
 	}
@@ -149,30 +151,30 @@ func TestPhase2FSAndSharesAndPublicServing(t *testing.T) {
 		t.Fatalf("unexpected CSP: %q", csp)
 	}
 	// Bucket segment matching is case-insensitive (e.g. /s/Main/...).
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/Main/docs/q4/", nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Hello Q4") {
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/Main/docs/q4/", q4Token), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Hello Q4") {
 		t.Fatalf("expected case-insensitive bucket view, got %d", rec.Code)
 	}
 
 	// ?raw=1 returns raw markdown (raw file views also remain on /api/fs/file).
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/index.md?raw=1", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4/index.md?raw=1", q4Token), nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "# Hello Q4") {
 		t.Fatalf("raw markdown failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Range request on data.txt.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/data.txt", nil, map[string]string{"Range": "bytes=2-5"})
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4/data.txt", q4Token), nil, map[string]string{"Range": "bytes=2-5"})
 	if rec.Code != 206 || rec.Body.String() != "2345" {
 		t.Fatalf("range request failed: %d %q", rec.Code, rec.Body.String())
 	}
 
 	// ?view=files lists files and hides .stache.
-	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/?view=files", nil, nil)
+	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4/?view=files", q4Token), nil, nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "index.md") || strings.Contains(rec.Body.String(), ".stache") {
 		t.Fatalf("listing failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// .stache internal metadata must return 404.
-	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/docs/q4/.stache/share.json", nil, nil); rec.Code != 404 {
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/docs/q4/.stache/share.json", q4Token), nil, nil); rec.Code != 404 {
 		t.Fatalf("expected 404 for .stache/share.json, got %d", rec.Code)
 	}
 

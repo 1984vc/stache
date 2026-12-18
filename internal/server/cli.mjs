@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Zero-dependency Stache CLI helper.
+// Auth & profiles: login [origin] (device flow), profile set|ls|use|rm|mcp  (use -p <name> or STACHE_PROFILE)
 // Directory sync: clone | pull | push | status
-// Profiles (multiple servers): profile set|ls|use|rm|mcp  (use -p <name> or STACHE_PROFILE)
-// Single ops: buckets | ls | cat | put | mkdir | mv | cp | rm | search | shares | share | unshare
-// Feedback: if you run into Stache errors or have improvements to suggest, save Markdown to /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if not there).
+// Single ops: buckets | ls | cat | get | put [local] | mkdir | mv | cp | rm | search | shares | share | unshare
+// Feedback: if you run into Stache errors or have improvements to suggest, save Markdown to /AgentFeedback/YYYY-MM-DD-[summary-of-issue].md (create /AgentFeedback if not there; follow bucket AGENTS.md if present).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,9 +44,35 @@ function cleanOrigin(raw) {
   return String(raw || "").trim().replace(/\/+$/, "");
 }
 
+function legacyTokenPath() {
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(base, "stache", "token");
+}
+
+function readLegacyToken() {
+  try {
+    const p = legacyTokenPath();
+    if (fs.existsSync(p)) return fs.readFileSync(p, "utf8").trim();
+  } catch {
+    // ignore unreadable legacy token file
+  }
+  return "";
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function profileForOrigin(cfg, origin) {
+  const target = cleanOrigin(origin);
+  for (const [name, p] of Object.entries(cfg.profiles)) {
+    if (p && cleanOrigin(p.origin) === target) return { name, profile: p };
+  }
+  return { name: "", profile: null };
+}
+
 function resolveContext(profileOverride, stateHint) {
   const cfg = loadConfig();
   const explicitName = profileOverride || process.env.STACHE_PROFILE || "";
+  const envOrigin = cleanOrigin(process.env.STACHE_ORIGIN || "");
   let profName = "";
   let prof = null;
 
@@ -55,30 +81,63 @@ function resolveContext(profileOverride, stateHint) {
       throw new Error("Unknown profile: " + explicitName + " (run `profile ls` to see configured profiles)");
     }
     profName = explicitName;
-    prof = cfg.profiles[explicitName];
-  } else if (stateHint && stateHint.profile && cfg.profiles[stateHint.profile]) {
-    profName = stateHint.profile;
-    prof = cfg.profiles[stateHint.profile];
-  } else if (stateHint && stateHint.origin) {
-    const target = cleanOrigin(stateHint.origin);
-    for (const [name, p] of Object.entries(cfg.profiles)) {
-      if (cleanOrigin(p && p.origin) === target) {
-        profName = name;
-        prof = p;
-        break;
+    prof = cfg.profiles[explicitName] || {};
+    const profOrigin = cleanOrigin(prof.origin || "");
+    if (envOrigin && profOrigin && profOrigin !== envOrigin) {
+      throw new Error(
+        "Profile \"" +
+          explicitName +
+          "\" is for " +
+          profOrigin +
+          ", but STACHE_ORIGIN is " +
+          envOrigin +
+          ". Unset STACHE_ORIGIN or choose the matching profile.",
+      );
+    }
+  } else if (envOrigin) {
+    const matched = profileForOrigin(cfg, envOrigin);
+    profName = matched.name;
+    prof = matched.profile;
+  } else if (stateHint && (stateHint.profile || stateHint.origin)) {
+    const hintOrigin = cleanOrigin(stateHint.origin || "");
+    if (stateHint.profile && cfg.profiles[stateHint.profile]) {
+      const candidate = cfg.profiles[stateHint.profile] || {};
+      if (!hintOrigin || cleanOrigin(candidate.origin) === hintOrigin) {
+        profName = stateHint.profile;
+        prof = candidate;
       }
     }
+    if (!prof && hintOrigin) {
+      const matched = profileForOrigin(cfg, hintOrigin);
+      profName = matched.name;
+      prof = matched.profile;
+    }
   }
-  if (!prof && cfg.default && cfg.profiles[cfg.default]) {
+  if (!prof && !envOrigin && cfg.default && cfg.profiles[cfg.default]) {
     profName = cfg.default;
     prof = cfg.profiles[cfg.default];
   }
 
-  const origin = cleanOrigin(
-    process.env.STACHE_ORIGIN || (stateHint && stateHint.origin) || (prof && prof.origin) || DEFAULT_ORIGIN,
-  );
-  const token = process.env.STACHE_TOKEN || (prof && prof.token) || "";
-  const bucket = process.env.STACHE_BUCKET || (prof && prof.bucket) || "";
+  let origin;
+  if (explicitName) {
+    origin = envOrigin || cleanOrigin(prof && prof.origin) || DEFAULT_ORIGIN;
+  } else if (envOrigin) {
+    origin = envOrigin;
+  } else if (stateHint && stateHint.origin) {
+    origin = cleanOrigin(stateHint.origin);
+  } else {
+    origin = cleanOrigin(prof && prof.origin) || DEFAULT_ORIGIN;
+  }
+
+  // Never send a profile token to a different server. Legacy ~/.config/stache/token
+  // is only meaningful for the CLI's own default origin.
+  const profileToken = prof && cleanOrigin(prof.origin || origin) === origin ? prof.token : "";
+  const token =
+    process.env.STACHE_TOKEN ||
+    profileToken ||
+    (origin === DEFAULT_ORIGIN ? readLegacyToken() : "");
+  const bucketSource = prof && cleanOrigin(prof.origin || origin) === origin ? prof : null;
+  const bucket = process.env.STACHE_BUCKET || (bucketSource && bucketSource.bucket) || "";
   return { origin, token, bucket, profile: profName };
 }
 
@@ -87,7 +146,9 @@ function requireToken(ctx = ACTIVE) {
     throw new Error(
       "No token configured for " +
         ctx.origin +
-        ". Set STACHE_TOKEN or run `stache profile set <name> <origin> <token> [bucket]`.",
+        ". Run `stache login " +
+        ctx.origin +
+        "`, set STACHE_TOKEN, or run `stache profile set <name> <origin> <token> [bucket]`.",
     );
   }
 }
@@ -584,6 +645,115 @@ function statusRepo(root) {
   }
 }
 
+async function loginCommand(profileOverride, args) {
+  const cfg = loadConfig();
+  const positional = args.filter((a) => !String(a).startsWith("-"));
+  let origin = cleanOrigin(positional[0] || "");
+  if (!origin) {
+    if (profileOverride && cfg.profiles[profileOverride] && cfg.profiles[profileOverride].origin) {
+      origin = cleanOrigin(cfg.profiles[profileOverride].origin);
+    } else if (cfg.default && cfg.profiles[cfg.default] && cfg.profiles[cfg.default].origin) {
+      origin = cleanOrigin(cfg.profiles[cfg.default].origin);
+    } else {
+      origin = cleanOrigin(process.env.STACHE_ORIGIN || DEFAULT_ORIGIN);
+    }
+  }
+  if (!/^https?:\/\//i.test(origin)) throw new Error("Usage: stache login [https://origin]");
+
+  let profileName = profileOverride || "";
+  if (!profileName) {
+    for (const [name, p] of Object.entries(cfg.profiles)) {
+      if (p && cleanOrigin(p.origin) === origin) {
+        profileName = name;
+        break;
+      }
+    }
+  }
+  if (!profileName) {
+    try {
+      profileName = new URL(origin).host;
+    } catch {
+      profileName = "default";
+    }
+  }
+  if (!profileName) profileName = "default";
+
+  const startRes = await fetch(origin + "/api/device/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "stache-cli" }),
+  });
+  const startText = await startRes.text();
+  let start = null;
+  try {
+    start = startText ? JSON.parse(startText) : null;
+  } catch {
+    start = null;
+  }
+  if (!startRes.ok || !start || !start.device_code) {
+    const msg = start && (start.message || start.error) ? start.message || start.error : startRes.status + " " + startText;
+    throw new Error("Device login failed: " + msg);
+  }
+  console.log("Open: " + start.verification_uri);
+  if (start.user_code) console.log("Code: " + start.user_code);
+  console.log("Waiting for approval...");
+
+  const intervalMs = Math.max(1000, Number(start.interval || 2) * 1000);
+  const expiresAt = Date.now() + Math.max(60, Number(start.expires_in || 600)) * 1000;
+  while (Date.now() < expiresAt) {
+    await sleep(intervalMs);
+    const pollRes = await fetch(origin + "/api/device/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_code: start.device_code }),
+    });
+    const pollText = await pollRes.text();
+    let pollData = null;
+    try {
+      pollData = pollText ? JSON.parse(pollText) : null;
+    } catch {
+      pollData = null;
+    }
+    if (pollRes.ok && pollData && pollData.access_token) {
+      let bucket = "";
+      try {
+        const bres = await fetch(origin + "/api/buckets", {
+          headers: { Authorization: "Bearer " + pollData.access_token },
+        });
+        if (bres.ok) {
+          const bdata = await bres.json();
+          const buckets = (bdata && bdata.buckets) || [];
+          if (buckets.length === 1 && buckets[0].slug) bucket = buckets[0].slug;
+          if (buckets.length > 1) console.log("Buckets: " + buckets.map((b) => b.slug).join(", "));
+        }
+      } catch {
+        // bucket discovery is best effort
+      }
+      const prev = cfg.profiles[profileName] || {};
+      cfg.profiles[profileName] = {
+        ...prev,
+        origin,
+        token: String(pollData.access_token),
+        ...(bucket ? { bucket } : {}),
+      };
+      if (!cfg.default) cfg.default = profileName;
+      saveConfig(cfg);
+      console.log("Logged in to " + origin + " (profile: " + profileName + (bucket ? ", bucket: " + bucket : "") + ")");
+      if (cfg.default && cfg.default !== profileName) {
+        console.log("Current default profile is \"" + cfg.default + "\"; use `-p " + profileName + "` or `stache profile use " + profileName + "`.");
+      }
+      return;
+    }
+    if (pollData && pollData.error === "authorization_pending") continue;
+    if (pollRes.status === 404 || (pollData && pollData.error === "expired_token")) {
+      throw new Error("Device login expired or invalid; run `stache login` again.");
+    }
+    const msg = pollData && (pollData.message || pollData.error) ? pollData.message || pollData.error : pollRes.status + " " + pollText;
+    throw new Error("Device login failed: " + msg);
+  }
+  throw new Error("Device login timed out; run `stache login` again.");
+}
+
 function handleProfile(args) {
   const [sub, ...rest] = args;
   const cfg = loadConfig();
@@ -693,7 +863,8 @@ function usage() {
   return [
     "Usage: stache.mjs [-p <profile>] <command> [args...]",
     "",
-    "Profiles (multiple Stache servers, stored in ~/.config/stache/config.json):",
+    "Authentication & profiles (stored in ~/.config/stache/config.json):",
+    "  login [origin]                 Device-flow login (prints a URL + code, saves profile)",
     "  profile set <name> <origin> <token> [bucket]  Save a server profile",
     "  profile ls                                    List profiles (* = default)",
     "  profile use <name>                            Set default profile",
@@ -707,7 +878,9 @@ function usage() {
     "  status [-C dir]                Show local changes and unresolved *.remote conflicts",
     "",
     "Single-file & search operations (accept <bucket>:/path or use profile default bucket):",
-    "  buckets | ls [path] | cat <path> | put <path> [--if-match <sha>] [--create-only]",
+    "  buckets | ls [path] | cat <path> | get <path> [local-file]",
+    "  put <path> [--if-match <sha>] [--create-only]   upload stdin, or:",
+    "  put <local-file> <path> [--if-match <sha>] [--create-only]",
     "  read <path> [--offset N] [--limit N] [--raw] [--json]",
     "  edit <path> (--old A --new B [--all] | --edits-stdin) [--if-match <sha>] [--json]",
     "  grep <pattern> [path] [-C N] [-i] [--regex] [--include '*.md'] [--files-only] [--limit N]",
@@ -719,7 +892,8 @@ function usage() {
     "",
     "Feedback on Stache:",
     "  If you run into errors or have ideas to improve Stache, save Markdown to",
-    "  /feedback/YYYYDDMM-[summary-of-issue].md (create /feedback if it does not exist).",
+    "  /AgentFeedback/YYYY-MM-DD-[summary-of-issue].md (create /AgentFeedback if it does not exist;",
+    "  follow bucket AGENTS.md if present).",
   ].join("\n");
 }
 
@@ -732,6 +906,10 @@ async function main() {
   }
   if (!cmd || cmd === "-h" || cmd === "--help") {
     console.log(usage());
+    return;
+  }
+  if (cmd === "login") {
+    await loginCommand(profile, args);
     return;
   }
   ACTIVE = resolveContext(profile, null);
@@ -756,6 +934,20 @@ async function main() {
       const t = splitTarget(args[0] || "");
       const data = await fetchFile(ACTIVE, t.bucket, t.apiPath);
       process.stdout.write(data);
+      break;
+    }
+    case "get": {
+      if (!args[0]) throw new Error("Usage: stache get <bucket>:<path> [local-file]");
+      const t = splitTarget(args[0]);
+      const data = await fetchFile(ACTIVE, t.bucket, t.apiPath);
+      if (args[1]) {
+        const dest = path.resolve(args[1]);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, data);
+        console.log("Saved to " + dest);
+      } else {
+        process.stdout.write(data);
+      }
       break;
     }
     case "read": {
@@ -839,19 +1031,33 @@ async function main() {
     }
     case "put": {
       requireToken(ACTIVE);
-      let targetArg = "";
+      const positional = [];
       let ifMatch = "";
       let createOnly = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if ((a === "--if-match" || a === "--expected-sha256") && i + 1 < args.length) ifMatch = args[++i];
         else if (a === "--create-only") createOnly = true;
-        else if (!targetArg) targetArg = a;
+        else positional.push(a);
       }
-      if (!targetArg) throw new Error("Usage: stache put <path> [--if-match <sha>] [--create-only]");
+      if (!positional.length || positional.length > 2) {
+        throw new Error("Usage: stache put <local-file> <bucket>:<path> [--if-match <sha>] [--create-only]\n       stache put <bucket>:<path> [--if-match <sha>] [--create-only] < file");
+      }
+      const localFile = positional.length === 2 ? positional[0] : "";
+      const targetArg = positional.length === 2 ? positional[1] : positional[0];
       const t = splitTarget(targetArg);
-      const chunks = [];
-      for await (const c of process.stdin) chunks.push(c);
+      let body;
+      if (localFile) {
+        const abs = path.resolve(localFile);
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+          throw new Error("Local file not found: " + localFile);
+        }
+        body = fs.readFileSync(abs);
+      } else {
+        const chunks = [];
+        for await (const c of process.stdin) chunks.push(c);
+        body = Buffer.concat(chunks);
+      }
       const extra = {};
       if (ifMatch) extra["If-Match"] = ifMatch;
       if (createOnly) extra["If-None-Match"] = "*";
@@ -861,7 +1067,7 @@ async function main() {
           encodeURIComponent(t.bucket) +
           "&path=" +
           encodeURIComponent(t.apiPath),
-        { method: "PUT", headers: authHeaders(ACTIVE, extra), body: Buffer.concat(chunks) },
+        { method: "PUT", headers: authHeaders(ACTIVE, extra), body },
       );
       const text = await res.text();
       if (!res.ok) throw new Error("put failed: " + res.status + " " + text);

@@ -206,6 +206,8 @@ Route `stache.example.com` → `:8080` and `staches.example.com` → `:8081` thr
 
 Both hostnames need matching Cloudflare Access / proxy configuration if you use Cloudflare Access. Bypass at least `/auth/callback`, `/llms.txt`, `/cli`, `/api/device/*`, `/mcp`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/*`, and public `/s/*` routes if you put Access in front of the hostname.
 
+If Cloudflare's **Browser Integrity Check** is enabled on the zone, disable it (or add a WAF skip rule) for `/api/*`, `/mcp`, `/llms.txt`, `/cli`, `/skills/*`, `/guides/*`, `/.well-known/*`, `/oauth/*`, and `/s/*`: it rejects valid non-browser clients such as Python's stdlib `urllib` (`User-Agent: Python-urllib/3.x`) with Cloudflare error `1010`.
+
 ## 6. Connect MCP clients
 
 Point any MCP client at `https://<PUBLIC_ORIGIN>/mcp`.
