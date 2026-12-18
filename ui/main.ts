@@ -193,6 +193,11 @@ function shareUrlWithToken(bucket: string, rel: string, isDir: boolean, share: S
   return base;
 }
 
+function absoluteShareUrl(raw: string): string {
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return `${location.origin}${raw.startsWith("/") ? "" : "/"}${raw}`;
+}
+
 function workspaceUrl(bucket: string, rel = "/"): string {
   const enc = encodeFsPath(rel);
   return `/${encodeURIComponent(bucket)}${enc ? "/" + enc : ""}`;
@@ -264,6 +269,7 @@ const ICON_FILE = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" s
 const ICON_CHEV = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`;
 const ICON_SIDEBAR = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>`;
 const ICON_MORE = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>`;
+const ICON_LOCK = `<svg viewBox="0 0 24 24" width="27" height="27" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/></svg>`;
 
 // ── Lazy Editor Loader ───────────────────────────────────────────────────
 
@@ -895,7 +901,7 @@ function shareModal(
           m.close();
           onChanged();
           if (createdShare?.url) {
-            copyText(`${location.origin}${createdShare.url}`, "Share link copied");
+            copyText(absoluteShareUrl(createdShare.url), "Share link copied");
           } else {
             toast("Sharing updated");
           }
@@ -1061,7 +1067,7 @@ async function openShareManager(
     });
   };
   const shareRow = (sh: Share, options: { inherited?: boolean } = {}) => {
-    const link = `${location.origin}${shareUrlWithToken(bucket.slug, sh.path, !sh.file, sh)}`;
+    const link = shareUrlWithToken(bucket.slug, sh.path, !sh.file, sh);
     const actions = el(
       "div",
       { class: "share-row-actions" },
@@ -1209,6 +1215,57 @@ async function mountMarkdownEditor(opts: {
   });
 }
 
+// ── Auth / Gate Screen ───────────────────────────────────────────────────
+
+function authCard(opts: {
+  title: string;
+  message: string;
+  next: string;
+  pathLabel?: string;
+  user?: User | null;
+  iconHtml?: string;
+}): HTMLElement {
+  const actions = el("div", { class: "auth-actions" });
+  if (!opts.user) {
+    actions.append(
+      el("a", { class: "btn primary", href: `/auth/login?next=${encodeURIComponent(opts.next)}` }, "Sign in to continue"),
+    );
+  } else {
+    actions.append(el("a", { class: "btn primary", href: "/" }, "Open workspace"));
+    actions.append(
+      el(
+        "button",
+        {
+          class: "btn",
+          type: "button",
+          onClick: async () => {
+            try {
+              await api("/auth/logout", { method: "POST" });
+            } catch {}
+            location.href = `/auth/login?next=${encodeURIComponent(opts.next)}`;
+          },
+        },
+        "Switch account",
+      ),
+    );
+  }
+  return el(
+    "div",
+    { class: "auth-page" },
+    el(
+      "div",
+      { class: "auth-card" },
+      el("div", { class: "auth-mark", html: opts.iconHtml || ICON_LOCK }),
+      el("div", { class: "auth-eyebrow" }, "stache"),
+      el("h1", {}, opts.title),
+      el("p", {}, opts.message),
+      actions,
+      opts.pathLabel ? el("div", { class: "auth-path mono" }, opts.pathLabel) : null,
+      el("div", { class: "auth-foot" }, "Private files, shared deliberately."),
+    ),
+  );
+}
+
 // ── Standalone Topbar (Tokens / Activate / Signed-out) ───────────────────
 
 function simpleTopbar(user: User | null): HTMLElement {
@@ -1244,26 +1301,15 @@ function simpleTopbar(user: User | null): HTMLElement {
 
 async function renderWorkspace(root: HTMLElement, user: User | null) {
   if (!user) {
-    const wrap = el(
-      "main",
-      { class: "wrap" },
-      el(
-        "div",
-        { class: "card" },
-        el(
-          "div",
-          { class: "empty" },
-          el("strong", {}, "Welcome to Stache"),
-          "Sign in to browse your spaces, edit docs, and share artifacts.",
-          el(
-            "div",
-            { style: "margin-top:16px" },
-            el("a", { class: "btn primary", href: `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}` }, "Sign in"),
-          ),
-        ),
-      ),
+    root.replaceChildren(
+      simpleTopbar(null),
+      authCard({
+        title: "Welcome to Stache",
+        message: "Your shared workspace for docs, files, and small apps. Sign in to browse spaces, edit docs, and share artifacts.",
+        next: location.pathname + location.search,
+        iconHtml: ICON_LOCK,
+      }),
     );
-    root.replaceChildren(simpleTopbar(null), wrap);
     return;
   }
 
@@ -2727,6 +2773,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
       desktopActions.append(doneBtn());
       mobileActions.append(doneBtn());
     } else {
+      const hasReadAccess = Boolean(accessInfo?.canRead || adminBucket);
       const canWrite = Boolean(accessInfo?.canWrite || adminBucket);
       const bucketSlug = accessInfo?.bucket || adminBucket?.slug || bucketSeg;
       const syntheticBucket: Bucket = adminBucket || {
@@ -2864,15 +2911,17 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
           void goTo(folderPath, "?view=files", true);
         }
       };
-      if (adminBucket) {
-        desktopActions.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
-        mobileMenuItems.push({ label: "Files", href: workspaceUrl(adminBucket.slug, folderRel), target: "_self" });
-      } else if (!accessInfo?.share?.file) {
-        desktopActions.append(el("button", { class: "btn sm", onClick: toggleFilesView }, isFilesView ? "View" : "Files"));
-        mobileMenuItems.push({ label: isFilesView ? "View" : "Files", onClick: toggleFilesView });
+      if (hasReadAccess) {
+        if (adminBucket) {
+          desktopActions.append(el("a", { class: "btn sm", href: workspaceUrl(adminBucket.slug, folderRel) }, "Files"));
+          mobileMenuItems.push({ label: "Files", href: workspaceUrl(adminBucket.slug, folderRel), target: "_self" });
+        } else if (!accessInfo?.share?.file) {
+          desktopActions.append(el("button", { class: "btn sm", onClick: toggleFilesView }, isFilesView ? "View" : "Files"));
+          mobileMenuItems.push({ label: isFilesView ? "View" : "Files", onClick: toggleFilesView });
+        }
+        desktopActions.append(el("a", { class: "btn sm", href: directSrc, target: "_blank", rel: "noopener" }, "Direct ↗"));
+        mobileMenuItems.push({ label: "Direct ↗", href: directSrc });
       }
-      desktopActions.append(el("a", { class: "btn sm", href: directSrc, target: "_blank", rel: "noopener" }, "Direct ↗"));
-      mobileMenuItems.push({ label: "Direct ↗", href: directSrc });
     }
 
     if (user) {
@@ -2908,7 +2957,30 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     if (crumbsOverflow) crumbs.scrollLeft = crumbs.scrollWidth;
   }
 
+  function renderAccessGate(): boolean {
+    const parsed = parseViewerPathname(currentPathname);
+    const bucket = parsed ? adminBucketFor(parsed.bucket) : null;
+    if (accessInfo?.canRead || bucket) return false;
+    const signedIn = Boolean(user);
+    const pathLabel = parsed
+      ? `/${parsed.bucket}${parsed.rel === "/" ? "" : parsed.rel}`
+      : currentPathname;
+    stage.replaceChildren(
+      authCard({
+        title: signedIn ? "You don't have access to this page" : "This page is private",
+        message: signedIn
+          ? "Your account is signed in, but it doesn't match this page's access rules. Ask a workspace admin for access, or switch accounts."
+          : "Sign in with an account that has access to view this page. If someone shared a link with you, use the exact link they sent.",
+        next: currentPathname + currentSearch,
+        pathLabel,
+        user,
+      }),
+    );
+    return true;
+  }
+
   function loadIframe(bust = false) {
+    if (renderAccessGate()) return;
     let next = currentPathname + currentSearch;
     if (bust) {
       next += (next.includes("?") ? "&" : "?") + "_t=" + Date.now();
@@ -3252,7 +3324,7 @@ async function renderBucketSettings(root: HTMLElement, user: User | null, slug: 
       }
       const tbody = el("tbody");
       for (const sh of list) {
-        const shareUrl = `${location.origin}${sh.url || `/s/${encodeURIComponent(bucket.slug)}${sh.path}`}`;
+        const shareUrl = absoluteShareUrl(sh.url || `/s/${encodeURIComponent(bucket.slug)}${sh.path}`);
         tbody.append(
           el(
             "tr",
@@ -3506,7 +3578,8 @@ async function renderSharesPage(root: HTMLElement, user: User | null) {
         admins: { emails: [], roles: [] },
         isAdmin: true,
       };
-      const link = `${location.origin}${sh.url || shareUrlWithToken(sh.bucket || "", sh.path, !sh.file, sh)}`;
+      const rawLink = sh.url || shareUrlWithToken(sh.bucket || "", sh.path, !sh.file, sh);
+      const link = absoluteShareUrl(rawLink);
       const rowActions = el(
         "div",
         { class: "row shares-row-actions", style: "gap:4px;flex-wrap:wrap;justify-content:flex-end" },

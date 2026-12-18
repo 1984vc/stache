@@ -484,16 +484,17 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allowed {
 		for _, cand := range shares {
-			if cand.Access.Public {
-				http.NotFound(w, r)
+			if cand.Access.Public && !s.shareTokenExempt(b, id) &&
+				!tokenMatchesShare(nextToken, cand) && !s.requestHasShareToken(r, cand) {
+				s.writeWebGate(
+					w, r, id, b, cleanSub, http.StatusNotFound,
+					"Private page",
+					"This page is private. Use the exact link you were given, or sign in with an account that has access.",
+				)
 				return
 			}
 		}
-		if id == nil {
-			http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(next), http.StatusFound)
-			return
-		}
-		s.writeAccessDenied(w, id)
+		s.writeWebAccessDenied(w, r, id, b, cleanSub)
 		return
 	}
 	if !s.cfg.SeparateContentHost() {

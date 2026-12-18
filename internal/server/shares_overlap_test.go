@@ -3,8 +3,58 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 )
+
+func TestViewerGatePagesForPrivateAndMissingTokenPaths(t *testing.T) {
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	srv.cfg.DevMode = true
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/team/folder/a.md", []byte("# A\n"), admin); rec.Code != 200 {
+		t.Fatalf("seed: %d", rec.Code)
+	}
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares",
+		[]byte(`{"bucket":"main","path":"/team/folder","public":true}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share: %d %s", recShare.Code, recShare.Body.String())
+	}
+
+	// Navigating above a public share as an anonymous user gets a friendly
+	// sign-in gate (401) on the content origin and /api/open, not a raw 404 or
+	// an OAuth redirect inside the viewer iframe.
+	for _, tc := range []struct {
+		host string
+		path string
+	}{
+		{"staches.example.com", "/s/main/team/"},
+		{"stache.example.com", "/api/open?next=" + url.QueryEscape("/s/main/team/")},
+	} {
+		rec := doReq(srv, "GET", tc.host, tc.path, nil, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s%s: expected 401 gate, got %d %s", tc.host, tc.path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Sign in to view this page") || !strings.Contains(body, "/auth/login?next=") || !strings.Contains(body, "Sign in to continue") {
+			t.Fatalf("GET %s%s: missing sign-in gate content: %s", tc.host, tc.path, body)
+		}
+	}
+
+	// Public shares without their token return a friendly 404 gate on the content origin.
+	rec := doReq(srv, "GET", "staches.example.com", "/s/main/team/folder/", nil, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("public without token: expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Private page") || !strings.Contains(rec.Body.String(), "Sign in to continue") {
+		t.Fatalf("public without token: missing pretty gate: %s", rec.Body.String())
+	}
+}
 
 func TestAdditiveOverlappingSharesAndExpand(t *testing.T) {
 	srv := newTestServer(t, func(r *http.Request) *Identity {

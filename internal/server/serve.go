@@ -122,25 +122,39 @@ var gateTmpl = template.Must(template.New("gate").Parse(`<!doctype html>
 <title>{{.Title}}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
-:root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--accent:#5553d9}
-@media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#121219;--text:#ececf1;--muted:#9a9aa8;--line:#26262f;--accent:#9b99ff}}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-body{display:flex;align-items:center;justify-content:center;padding:24px}
-.card{max-width:430px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:30px;text-align:center;box-shadow:0 12px 32px rgba(20,20,50,.07)}
-.lock{width:44px;height:44px;border-radius:12px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}
-h1{font-size:20px;margin:0 0 8px;letter-spacing:-.02em}
-p{color:var(--muted);font-size:14px;line-height:1.6;margin:0 0 20px}
-a.btn{display:inline-flex;align-items:center;justify-content:center;background:var(--accent);color:#fff;text-decoration:none;padding:9px 16px;border-radius:9px;font-size:14px;font-weight:550}
-.path{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere;margin-top:14px}
+:root{color-scheme:light dark;--bg:#f6f6fa;--panel:#fff;--text:#1b1b24;--muted:#6b6b7b;--line:#e7e7ef;--line2:#d9d9e6;--accent:#5553d9;--glow:rgba(85,83,217,.14);--shadow:rgba(25,25,70,.12)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0b10;--panel:#14141c;--text:#ececf2;--muted:#8f90a2;--line:#242432;--line2:#2f2f40;--accent:#7c7bf7;--glow:rgba(124,123,247,.2);--shadow:rgba(0,0,0,.5)}}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+body{min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:28px 18px;background:radial-gradient(900px 480px at 50% -8%,var(--glow),transparent 62%),radial-gradient(600px 380px at 100% 100%,var(--glow),transparent 70%),var(--bg)}
+.card{max-width:440px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:22px;padding:34px 32px 28px;text-align:center;box-shadow:0 24px 70px var(--shadow);position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;inset:0 0 auto;height:1px;background:linear-gradient(90deg,transparent,var(--accent),transparent);opacity:.65}
+.mark{width:56px;height:56px;border-radius:17px;background:linear-gradient(145deg,var(--accent),#8f6cf7);color:#fff;display:flex;align-items:center;justify-content:center;margin:0 auto 16px;box-shadow:0 10px 28px color-mix(in srgb,var(--accent) 35%,transparent)}
+.eyebrow{font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+h1{font-size:24px;line-height:1.2;letter-spacing:-.03em;margin:0 0 10px;font-weight:650}
+p{color:var(--muted);font-size:14.5px;line-height:1.65;margin:0 auto 22px;max-width:340px}
+.actions{display:flex;align-items:center;justify-content:center;gap:9px;flex-wrap:wrap}
+a.btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;text-decoration:none;padding:0 16px;border-radius:10px;font-size:14px;font-weight:560;border:1px solid var(--line2);color:var(--text);background:var(--panel)}
+a.btn:hover{border-color:var(--accent);color:var(--accent);text-decoration:none}
+a.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 8px 20px color-mix(in srgb,var(--accent) 28%,transparent)}
+a.btn.primary:hover{filter:brightness(1.07);color:#fff}
+.path{display:inline-block;max-width:100%;margin-top:20px;padding:8px 11px;border:1px solid var(--line);border-radius:10px;background:color-mix(in srgb,var(--bg) 65%,transparent);font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere;text-align:left}
+.foot{margin-top:16px;font-size:11.5px;color:var(--muted);opacity:.8}
+@media (max-width:480px){.card{padding:28px 20px 24px;border-radius:18px}h1{font-size:21px}.actions{flex-direction:column}.actions a.btn{width:100%}}
 </style>
 </head>
 <body>
 <div class="card">
-  <div class="lock"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+  <div class="mark"><svg viewBox="0 0 24 24" width="27" height="27" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/></svg></div>
+  <div class="eyebrow">stache</div>
   <h1>{{.Title}}</h1>
   <p>{{.Message}}</p>
-  {{if .LoginHref}}<a class="btn" href="{{.LoginHref}}">Sign in to continue</a>{{end}}
+  <div class="actions">
+    {{if .LoginHref}}<a class="btn primary" href="{{.LoginHref}}">Sign in to continue</a>{{end}}
+    {{if .HomeHref}}<a class="btn" href="{{.HomeHref}}">Go to stache</a>{{end}}
+  </div>
   <div class="path">{{.Exposed}}</div>
+  <div class="foot">Private files, shared deliberately.</div>
 </div>
 </body>
 </html>
@@ -221,7 +235,11 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 	if !allowed {
 		for _, cand := range shares {
 			if cand.Access.Public && !s.shareTokenExempt(b, id) && !s.requestHasShareToken(r, cand) {
-				http.NotFound(w, r)
+				s.writeWebGate(
+					w, r, id, b, cleanSub, http.StatusNotFound,
+					"Private page",
+					"This page is private. Use the exact link you were given, or sign in with an account that has access.",
+				)
 				return
 			}
 		}
@@ -544,17 +562,30 @@ func (s *Server) setDocHeaders(w http.ResponseWriter, sh *store.Share, contentTy
 }
 
 func (s *Server) writeWebAccessDenied(w http.ResponseWriter, r *http.Request, id *Identity, b *buckets.Bucket, rel string) {
-	status := http.StatusUnauthorized
-	title := "Sign in required"
-	message := "This page is restricted. Sign in with an account that has access to view it."
-	loginHref := ""
 	if id != nil {
-		status = http.StatusForbidden
-		title = "You don't have access"
-		message = "Your account is signed in, but it does not match this page's access rules."
-	} else if s.loginConfigured() {
+		s.writeWebGate(
+			w, r, id, b, rel, http.StatusForbidden,
+			"You don't have access to this page",
+			"Your account is signed in, but it doesn't match this page's access rules. Ask a workspace admin for access, or switch accounts.",
+		)
+		return
+	}
+	s.writeWebGate(
+		w, r, id, b, rel, http.StatusUnauthorized,
+		"Sign in to view this page",
+		"This page is private. Sign in with an account that has access to view it.",
+	)
+}
+
+func (s *Server) writeWebGate(w http.ResponseWriter, r *http.Request, id *Identity, b *buckets.Bucket, rel string, status int, title, message string) {
+	loginHref := ""
+	if id == nil && s.loginConfigured() {
 		next := r.URL.RequestURI()
 		loginHref = s.cfg.PublicOrigin + "/auth/login?next=" + url.QueryEscape(next)
+	}
+	homeHref := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/"
+	if homeHref == "/" {
+		homeHref = "/"
 	}
 	exposed := "/s/" + b.Slug + "/"
 	if rel != "" {
@@ -565,6 +596,7 @@ func (s *Server) writeWebAccessDenied(w http.ResponseWriter, r *http.Request, id
 		"Title":     title,
 		"Message":   message,
 		"LoginHref": loginHref,
+		"HomeHref":  homeHref,
 		"Exposed":   exposed,
 	})
 	s.setDocHeaders(w, nil, "text/html; charset=utf-8")
