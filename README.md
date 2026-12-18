@@ -273,7 +273,8 @@ return rows.rowCount;
       index.html                  hosted zero-build app at /s/team/crm/
       vc.sqlite                   ordinary SQLite file on disk
       .stache/
-        share.json                share metadata (title, entry, optional single file, access, state, CSP)
+        share.json                share metadata (first share in this directory)
+        shares/<slug>.json        additional overlapping/coexisting shares
         state.db                  per-share JSON state, comments, Yjs collab tables
   personal/                       separate bucket with its own admins & git history
 ```
@@ -283,7 +284,7 @@ return rows.rowCount;
 - **Clean URLs:** workspace paths live at `/<bucket>/<path>`; shared views live at `/s/<bucket>/<path>` (`?view=files` forces a directory listing, `?raw=1` returns raw bytes on the content origin; on split-origin deployments the shell origin redirects `?raw=1` through `/api/open`).
 - **Raw downloads:** `GET /api/fs/file?bucket=<bucket>&path=<path>` streams the exact file bytes for direct downloads (`HEAD`, `Range`, `ETag`; Bearer token or viewer/session cookie on the matching origin). Prefer raw HTTP downloads for large or binary files; MCP `read_file` returns text/JSON.
 - **Directory sync:** `GET /api/fs/tree?bucket=<bucket>&path=<dir>` returns a recursive file manifest (`files` with per-file sha256/size plus a `revision`); `POST /api/fs/sync` applies atomic `put`/`delete` batches guarded by `expected_revision` and returns the new manifest. The `/cli` helper wraps this as `clone`, `pull`, `push`, and `status` plus `login`, `put`, `get`, and `ls`, keeping local sync metadata in `.stache/sync.json`.
-- **Sharing:** a share covers a directory and its whole subtree, or a single file when `.stache/share.json` sets `"file": "report.md"` (siblings stay private). Shares cannot overlap/nest, and internal API slugs are auto-generated with a 12-char base36 suffix (admins can override). Public shares also receive an unguessable 12-char base36 token appended as `?share=<token>` (public viewer/API requests require it; valid visits set a share cookie so relative links and apps keep working). Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write.
+- **Sharing:** a share covers a directory and its whole subtree, or a single file when metadata sets `"file": "report.md"` (siblings stay private via that share). Shares are additive grants: multiple file shares can coexist in one folder and parent/child shares may overlap; access is the union of covering shares, and a single-file share can be expanded to its containing folder with `POST /api/shares/{slug}/expand` while keeping old links valid. Internal API slugs are auto-generated with a 12-char base36 suffix (admins can override). Public shares also receive an unguessable 12-char base36 token appended as `?share=<token>` (public viewer/API requests require it; valid visits set a share cookie so relative links and apps keep working). Access is Public or Restricted (signed-in members, email globs, roles) and either Read-only or Read & write. Signed-in bucket admins can see all shares across their spaces at `/shares`.
 - **SQLite safety:** queries are read-only, writes run inside an automatic transaction, and the SQLite authorizer blocks `ATTACH`/`DETACH`, `load_extension`, unsafe pragmas, embedded transaction statements, and `VACUUM INTO`.
 
 ---

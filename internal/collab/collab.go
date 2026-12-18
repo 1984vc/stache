@@ -146,7 +146,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, st *store.Stor
 }
 
 func (m *Manager) getOrLoadRoom(st *store.Store, sh *store.Share, relSub, fullRel string) (*room, error) {
-	key := st.Root() + ":" + sh.Slug + ":" + relSub
+	// Key rooms by file path, not share slug, so overlapping shares that grant
+	// write access to the same Markdown file share one Yjs document.
+	key := st.Root() + ":" + fullRel
 	m.mu.Lock()
 	if existing, ok := m.rooms[key]; ok {
 		m.mu.Unlock()

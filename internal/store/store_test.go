@@ -102,6 +102,8 @@ func TestFilesystemCRUDAndNoSiblingHTML(t *testing.T) {
 	}
 }
 
+func strPtr(s string) *string { return &s }
+
 func TestSharesAndMoveDeleteInvariants(t *testing.T) {
 	root := t.TempDir()
 	s, err := New(root)
@@ -145,12 +147,20 @@ func TestSharesAndMoveDeleteInvariants(t *testing.T) {
 		}
 	}
 
-	// Nested share (child or ancestor) must be rejected.
-	if _, _, err := s.ShareDirectory("team/q4/nested", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare for child, got %v", err)
+	// Additive grants: nested child and ancestor shares are allowed alongside it.
+	childSlug := "q4-nested"
+	if _, created, err := s.ShareDirectory("team/q4/nested", ShareInput{Slug: &childSlug}, "alice@example.com"); err != nil || !created {
+		t.Fatalf("nested child share: created=%v err=%v", created, err)
 	}
-	if _, _, err := s.ShareDirectory("team", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare for ancestor, got %v", err)
+	ancestorSlug := "team-root"
+	if _, created, err := s.ShareDirectory("team", ShareInput{Slug: &ancestorSlug}, "alice@example.com"); err != nil || !created {
+		t.Fatalf("ancestor share: created=%v err=%v", created, err)
+	}
+	if got := s.ShareForPath("team/q4/nested/deep/x.md"); got == nil || got.Slug != childSlug {
+		t.Fatalf("expected nearest nested share, got %+v", got)
+	}
+	if all := s.SharesForPath("team/q4/report.md"); len(all) < 2 {
+		t.Fatalf("expected inherited shares, got %+v", all)
 	}
 
 	// Copy skips .stache so destination is not shared.
@@ -161,36 +171,38 @@ func TestSharesAndMoveDeleteInvariants(t *testing.T) {
 		t.Fatalf("copied directory should not be shared, got %+v", got)
 	}
 
-	// Share other/place, then verify Move rejects moving team/q4 inside other/place.
+	// Share other/place, then move team/q4 inside it: overlapping shares are allowed.
 	otherSlug := "other-place"
 	if _, _, err := s.ShareDirectory("other/place", ShareInput{Slug: &otherSlug}, "alice@example.com"); err != nil {
 		t.Fatalf("ShareDirectory other/place: %v", err)
 	}
-	if err := s.Move("team/q4", "other/place/q4"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare when moving into another share, got %v", err)
-	}
-
-	// Moving team/q4 to team/q4-final carries the share and invokes evict hook.
-	if err := s.Move("team/q4", "team/q4-final"); err != nil {
-		t.Fatalf("Move: %v", err)
+	if err := s.Move("team/q4", "other/place/q4"); err != nil {
+		t.Fatalf("Move into another share: %v", err)
 	}
 	if len(evicted) != 1 || evicted[0] != filepath.Join(root, "team", "q4") {
 		t.Fatalf("expected evict hook for moved path, got %v", evicted)
 	}
 	moved := s.ResolveShare("q4-report")
-	if moved == nil || moved.Path != "team/q4-final" {
-		t.Fatalf("expected moved share at team/q4-final, got %+v", moved)
+	if moved == nil || moved.Path != "other/place/q4" {
+		t.Fatalf("expected moved share at other/place/q4, got %+v", moved)
+	}
+	movedChild := s.ResolveShare(childSlug)
+	if movedChild == nil || movedChild.Path != "other/place/q4/nested" {
+		t.Fatalf("expected nested share to move with folder, got %+v", movedChild)
 	}
 
-	// Non-recursive delete fails on non-empty dir; recursive succeeds and cleans share.
-	if err := s.Delete("team/q4-final", false); !errors.Is(err, ErrNotEmpty) {
+	// Non-recursive delete fails on non-empty dir; recursive succeeds and cleans shares.
+	if err := s.Delete("other/place/q4", false); !errors.Is(err, ErrNotEmpty) {
 		t.Fatalf("expected ErrNotEmpty, got %v", err)
 	}
-	if err := s.Delete("team/q4-final", true); err != nil {
+	if err := s.Delete("other/place/q4", true); err != nil {
 		t.Fatalf("Delete recursive: %v", err)
 	}
-	if s.ResolveShare("q4-report") != nil {
-		t.Fatalf("share should be gone after recursive delete")
+	if s.ResolveShare("q4-report") != nil || s.ResolveShare(childSlug) != nil {
+		t.Fatalf("nested shares should be gone after recursive delete")
+	}
+	if s.ResolveShare(otherSlug) == nil || s.ResolveShare(ancestorSlug) == nil {
+		t.Fatalf("unrelated shares should survive delete")
 	}
 	if len(evicted) != 2 {
 		t.Fatalf("expected second evict hook on delete, got %v", evicted)
@@ -400,16 +412,37 @@ func TestSingleFileShareIsolationMetadataAndMoves(t *testing.T) {
 		t.Fatalf("UpdateShare: %+v %v", updated, err)
 	}
 
-	// Another file share in the same directory and an overlapping directory share are rejected.
+	// Another file share in the same directory and overlapping directory shares are allowed.
 	otherSlug := "q4-sibling"
-	if _, _, err := s2.SharePath("team/q4/sibling.txt", ShareInput{Slug: &otherSlug}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare for sibling file in same dir, got %v", err)
+	siblingShare, createdSibling, err := s2.SharePath("team/q4/sibling.txt", ShareInput{Slug: &otherSlug}, "alice@example.com")
+	if err != nil || !createdSibling || siblingShare.Path != "team/q4/sibling.txt" || siblingShare.File != "sibling.txt" {
+		t.Fatalf("sibling file share: %+v created=%v err=%v", siblingShare, createdSibling, err)
 	}
-	if _, _, err := s2.ShareDirectory("team/q4", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare for containing directory, got %v", err)
+	if raw, err := os.ReadFile(filepath.Join(root, "team/q4/.stache/shares/q4-sibling.json")); err != nil || !strings.Contains(string(raw), `"file": "sibling.txt"`) {
+		t.Fatalf("expected sibling share under .stache/shares/: %s err=%v", string(raw), err)
 	}
-	if _, _, err := s2.SharePath("team", ShareInput{}, "alice@example.com"); !errors.Is(err, ErrNestedShare) {
-		t.Fatalf("expected ErrNestedShare for ancestor directory, got %v", err)
+	dirShare, createdDir, err := s2.ShareDirectory("team/q4", ShareInput{Slug: strPtr("q4-dir")}, "alice@example.com")
+	if err != nil || !createdDir || dirShare.Path != "team/q4" || dirShare.IsFile() {
+		t.Fatalf("containing directory share: %+v created=%v err=%v", dirShare, createdDir, err)
+	}
+	ancestorShare, createdAnc, err := s2.SharePath("team", ShareInput{Slug: strPtr("team-all")}, "alice@example.com")
+	if err != nil || !createdAnc || ancestorShare.Path != "team" || ancestorShare.IsFile() {
+		t.Fatalf("ancestor directory share: %+v created=%v err=%v", ancestorShare, createdAnc, err)
+	}
+	covering := s2.SharesForPath("team/q4/sibling.txt")
+	foundSibling, foundDir, foundAncestor := false, false, false
+	for _, sh := range covering {
+		switch sh.Slug {
+		case otherSlug:
+			foundSibling = true
+		case "q4-dir":
+			foundDir = true
+		case "team-all":
+			foundAncestor = true
+		}
+	}
+	if !foundSibling || !foundDir || !foundAncestor {
+		t.Fatalf("expected file + containing + ancestor shares to cover sibling, got %+v", covering)
 	}
 
 	// Renaming the shared file keeps the share attached to its new path.
@@ -420,8 +453,10 @@ func TestSingleFileShareIsolationMetadataAndMoves(t *testing.T) {
 	if moved == nil || moved.Path != "team/q4/renamed.md" || moved.File != "renamed.md" {
 		t.Fatalf("share after rename: %+v", moved)
 	}
-	if s2.ShareForPath("team/q4/report.md") != nil {
-		t.Fatalf("old path should no longer be shared")
+	for _, sh := range s2.SharesForPath("team/q4/report.md") {
+		if sh.Slug == slug {
+			t.Fatalf("old path should no longer carry the moved file share: %+v", sh)
+		}
 	}
 	raw, _ = s2.ReadFileAdmin("team/q4/.stache/share.json")
 	if !strings.Contains(string(raw), `"file": "renamed.md"`) || strings.Contains(string(raw), `"file": "report.md"`) {
@@ -514,6 +549,32 @@ func TestManualSingleFileShareJSONAndFileSelection(t *testing.T) {
 	}
 	if s.ShareForPath("tools/secret") != nil {
 		t.Fatalf("selected file share leaked unselected sibling")
+	}
+}
+
+func TestDeleteDirectoryCleansAncestorAnchoredFileShare(t *testing.T) {
+	root := t.TempDir()
+	s, err := New(root)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := s.WriteFile("docs/sub/a.md", []byte("# A\n"), ""); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	file := "sub/a.md"
+	slug := "docs-a"
+	sh, _, err := s.SharePath("docs", ShareInput{Slug: &slug, File: &file}, "alice@example.com")
+	if err != nil || sh.Path != "docs/sub/a.md" || !sh.IsFile() {
+		t.Fatalf("share via ancestor anchor: %+v err=%v", sh, err)
+	}
+	if err := s.Delete("docs/sub", true); err != nil {
+		t.Fatalf("delete directory: %v", err)
+	}
+	if s.ResolveShare(slug) != nil {
+		t.Fatalf("file share inside deleted directory should be gone")
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs/.stache/share.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ancestor share metadata should be removed, got %v", err)
 	}
 }
 

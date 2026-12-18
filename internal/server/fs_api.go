@@ -49,7 +49,7 @@ func (s *Server) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) stri
 	if b == nil {
 		return ""
 	}
-	sh := b.Store.ShareForPath(rel)
+	sh := s.urlShareForPath(b, rel)
 	if sh == nil {
 		return ""
 	}
@@ -144,14 +144,25 @@ func (s *Server) handleFSList(w http.ResponseWriter, r *http.Request) {
 	}
 	type entryOut struct {
 		store.Entry
-		Shared bool `json:"shared"`
+		Shared    bool `json:"shared"`
+		HasShares bool `json:"hasShares,omitempty"`
 	}
+	allShares := b.Store.Shares()
 	out := make([]entryOut, 0, len(entries))
 	for _, e := range entries {
+		rawEntryPath := strings.TrimPrefix(e.Path, "/")
+		hasShares := e.Share != ""
+		for _, candidate := range allShares {
+			if candidate.Path == rawEntryPath || strings.HasPrefix(candidate.Path, rawEntryPath+"/") {
+				hasShares = true
+				break
+			}
+		}
 		e.Path = apiPath(e.Path)
 		out = append(out, entryOut{
-			Entry:  e,
-			Shared: e.Share != "",
+			Entry:     e,
+			Shared:    e.Share != "",
+			HasShares: hasShares,
 		})
 	}
 	var sh *shareSummary

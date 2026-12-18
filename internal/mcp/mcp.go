@@ -344,6 +344,7 @@ var mutatingMCPTools = map[string]bool{
 	"share_directory":   true,
 	"share_file":        true,
 	"update_share":      true,
+	"expand_share":      true,
 	"unshare_directory": true,
 	"put_state":         true,
 	"patch_state":       true,
@@ -496,14 +497,22 @@ func (h *Handler) requirePathAccess(actor *Actor, slug, rawPath string, allowRoo
 	if !actorTokenPathAllows(actor, rel) {
 		return nil, "", false, fmt.Errorf("forbidden: path is outside the token's path scope")
 	}
-	sh := b.Store.ShareForPath(rel)
-	if sh == nil || !actorMatchesAccess(sh.Access, actor) {
-		return nil, "", false, fmt.Errorf("forbidden: no access to %s/%s", b.Slug, rel)
+	shares := b.Store.SharesForPath(rel)
+	matchedReadOnly := false
+	for _, sh := range shares {
+		if !actorMatchesAccess(sh.Access, actor) {
+			continue
+		}
+		if write && !sh.Access.Write {
+			matchedReadOnly = true
+			continue
+		}
+		return b, rel, false, nil
 	}
-	if write && !sh.Access.Write {
-		return nil, "", false, fmt.Errorf("forbidden: share %q is read-only", sh.Slug)
+	if matchedReadOnly {
+		return nil, "", false, fmt.Errorf("forbidden: share is read-only")
 	}
-	return b, rel, false, nil
+	return nil, "", false, fmt.Errorf("forbidden: no access to %s/%s", b.Slug, rel)
 }
 
 func (h *Handler) requireBucket(actor *Actor, slug string) (*buckets.Bucket, error) {
@@ -1511,7 +1520,7 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			if err != nil {
 				return fail(err)
 			}
-			slug := h.shareSlugFor(b, target)
+			slug := h.shareSlugFor(b, target, a.New)
 			a.Slug = &slug
 		} else if other, existing := h.buckets.FindShare(strings.TrimSpace(*a.Slug)); existing != nil && other != nil && other.Slug != b.Slug {
 			return fail(fmt.Errorf("share slug %q already exists in bucket %q", *a.Slug, other.Slug))
@@ -1588,6 +1597,21 @@ func (h *Handler) callTool(ctx context.Context, actor *Actor, name string, rawAr
 			})
 		}
 		return map[string]any{"bucket": b.Slug, "shares": out}, false
+
+	case "expand_share":
+		var a struct {
+			Slug string `json:"slug"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		b, sh, err := h.requireShare(actor, a.Slug)
+		if err != nil {
+			return fail(err)
+		}
+		expanded, err := b.Store.ExpandShare(sh.Slug, actor.Email)
+		if err != nil {
+			return fail(err)
+		}
+		return map[string]any{"share": expanded, "bucket": b.Slug, "path": apiPath(expanded.Path), "url": publicShareViewerURL(b.Slug, &expanded)}, false
 
 	case "unshare_directory":
 		var a struct {
@@ -1917,7 +1941,17 @@ func (h *Handler) shareURLForPath(b *buckets.Bucket, rel string, isDir bool) str
 	if b == nil {
 		return ""
 	}
-	sh := b.Store.ShareForPath(rel)
+	shares := b.Store.SharesForPath(rel)
+	var sh *store.Share
+	for _, cand := range shares {
+		if sh == nil {
+			sh = cand
+		}
+		if cand.Access.Public {
+			sh = cand
+			break
+		}
+	}
 	if sh == nil {
 		return ""
 	}
@@ -1980,9 +2014,11 @@ func publicShareViewerURL(bucketSlug string, sh *store.Share) string {
 	return href
 }
 
-func (h *Handler) shareSlugFor(b *buckets.Bucket, cleanPath string) string {
-	if existing := b.Store.ShareAtPath(cleanPath); existing != nil {
-		return existing.Slug
+func (h *Handler) shareSlugFor(b *buckets.Bucket, cleanPath string, forceNew bool) string {
+	if !forceNew {
+		if existing := b.Store.ShareAtPath(cleanPath); existing != nil {
+			return existing.Slug
+		}
 	}
 	for i := 0; i < 10; i++ {
 		candidate := store.AutoShareSlug(b.Slug, cleanPath)
@@ -2039,6 +2075,7 @@ var scopedBlockedMCPTools = map[string]bool{
 	"sqlite_diff":       true,
 	"share_directory":   true,
 	"update_share":      true,
+	"expand_share":      true,
 	"get_share":         true,
 	"list_shares":       true,
 	"unshare_directory": true,
@@ -2133,11 +2170,12 @@ func toolDefinitions() []toolDef {
 		{Name: "sqlite_exec", Description: "Run write SQL against a SQLite file inside an automatic transaction (do not include BEGIN/COMMIT/ROLLBACK). Accepts either sql (+ params) or statements[] for atomic multi-statement parameterized batches. Foreign keys are enforced by default; supports RETURNING rows.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sql": str("SQL statement(s) to execute"), "params": paramsT, "statements": map[string]any{"type": "array", "description": "Optional atomic list of {sql, params?} statements", "items": map[string]any{"type": "object", "properties": map[string]any{"sql": str("SQL statement"), "params": paramsT}, "required": []string{"sql"}}}, "create": boolT("Create the database file if missing"), "expected_sha256": str("Optional expected current file sha256 for CAS"), "foreign_keys": boolT("Enforce foreign keys (default true)")}, "path")},
 		{Name: "sqlite_diff", Description: "Compute a semantic SQLite schema and row diff between two git commits, or between a commit and the current working file. Bucket admins only.", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "from_sha": str("Older commit SHA (default: latest commit touching path / parent of to_sha)"), "to_sha": str("Newer commit SHA (omit to compare against the working file)"), "tables": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "max_changes": intT("Max stored row changes (default 200, max 2000)"), "include_schema": boolT("Include schema DDL changes (default true)")}, "path")},
 		{Name: "sqlite_schema", Description: "Inspect SQLite schema metadata in one call: PRAGMA user_version, tables (columns, PK, foreign keys, indexes, row counts), views, and triggers. Pass sha to inspect a historical commit (bucket admins only).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": filePathT, "sha": str("Optional git commit SHA for a historical snapshot (bucket admin)")}, "path")},
-		{Name: "share_directory", Description: "Share a directory or a single file inside a bucket (pass a file path or the file field to share one file while keeping siblings private). Returns a path-based viewer URL (resolve against the server origin).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
+		{Name: "share_directory", Description: "Share a directory or a single file inside a bucket (pass a file path or the file field to share one file while keeping siblings private). Shares are additive grants: overlapping parent/child shares and multiple file shares in one folder can coexist, and access is the union of matching shares. Returns a path-based viewer URL (resolve against the server origin).", InputSchema: objSchema(map[string]any{"bucket": bucketT, "path": pathT, "file": str("Optional file path relative to directory path; restricts the share to that file"), "slug": str("Optional admin override for the internal API slug; omit to auto-generate"), "new": boolT("Create an additional share even when this exact target already has one"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow anonymous public reads"), "entry": str("Entry file path"), "kind": str("auto|app|markdown|static|file|collection")}, "path")},
 		{Name: "update_share", Description: "Update an existing share's metadata or access. Pass new_slug only when an admin explicitly wants to rename the internal API slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "new_slug": str("Optional admin override to rename the internal API slug; omit unless explicitly asked"), "title": str("Title"), "description": str("Description"), "public": boolT("Allow public reads"), "entry": str("Entry file"), "kind": str("Kind")}, "slug")},
+		{Name: "expand_share", Description: "Expand a single-file share to its containing folder while keeping the same slug, token, and existing links valid.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "get_share", Description: "Inspect a share by slug.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "list_shares", Description: "List shares in a bucket.", InputSchema: objSchema(map[string]any{"bucket": bucketT})},
-		{Name: "unshare_directory", Description: "Remove a directory's share binding (files remain).", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
+		{Name: "unshare_directory", Description: "Remove one share by slug (files and other shares remain).", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "get_state", Description: "Read per-stache JSON state.", InputSchema: objSchema(map[string]any{"slug": str("Share slug")}, "slug")},
 		{Name: "put_state", Description: "Replace per-stache JSON state with optional if_match version.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "value": map[string]any{"description": "JSON value"}, "if_match": intT("Expected version")}, "slug", "value")},
 		{Name: "patch_state", Description: "RFC 7396 merge-patch per-stache JSON state.", InputSchema: objSchema(map[string]any{"slug": str("Share slug"), "patch": map[string]any{"description": "JSON merge patch"}, "if_match": intT("Expected version")}, "slug", "patch")},

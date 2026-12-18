@@ -13,6 +13,7 @@ import (
 
 type shareSummary struct {
 	Bucket        string            `json:"bucket"`
+	BucketTitle   string            `json:"bucketTitle,omitempty"`
 	Slug          string            `json:"slug"`
 	Token         string            `json:"token,omitempty"`
 	Path          string            `json:"path"`
@@ -89,8 +90,10 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 		tags = []string{}
 	}
 	bucketSlug := ""
+	bucketTitle := ""
 	if b != nil {
 		bucketSlug = b.Slug
+		bucketTitle = b.Title
 	}
 	token := ""
 	if sh.Access.Public {
@@ -98,6 +101,7 @@ func toShareSummary(b *buckets.Bucket, sh store.Share) shareSummary {
 	}
 	return shareSummary{
 		Bucket:        bucketSlug,
+		BucketTitle:   bucketTitle,
 		Slug:          sh.Slug,
 		Token:         token,
 		Path:          apiPath(sh.Path),
@@ -149,9 +153,11 @@ func publicShareURL(bucketSlug string, sh store.Share) string {
 	return href
 }
 
-func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {
-	if existing := b.Store.ShareAtPath(cleanPath); existing != nil {
-		return existing.Slug
+func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string, forceNew bool) string {
+	if !forceNew {
+		if existing := b.Store.ShareAtPath(cleanPath); existing != nil {
+			return existing.Slug
+		}
 	}
 	for i := 0; i < 10; i++ {
 		candidate := store.AutoShareSlug(b.Slug, cleanPath)
@@ -163,16 +169,42 @@ func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string) string {
 }
 
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
-	b, _, ok := s.requireBucketAdminManagement(w, r, bucketFromQuery(r))
-	if !ok {
+	bucketSlug := bucketFromQuery(r)
+	if bucketSlug != "" {
+		b, _, ok := s.requireBucketAdminManagement(w, r, bucketSlug)
+		if !ok {
+			return
+		}
+		shares := b.Store.Shares()
+		out := make([]shareSummary, 0, len(shares))
+		for _, sh := range shares {
+			out = append(out, toShareSummary(b, *sh))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "shares": out})
 		return
 	}
-	shares := b.Store.Shares()
-	out := make([]shareSummary, 0, len(shares))
-	for _, sh := range shares {
-		out = append(out, toShareSummary(b, *sh))
+	id := s.authenticate(r)
+	if id == nil {
+		s.writeUnauthorized(w, r, "Sign in to list shares.")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"bucket": b.Slug, "shares": out})
+	list := s.buckets.AdminBuckets(id.Email, id.Roles)
+	if id.Via == "admin-token" {
+		list = s.buckets.List()
+	}
+	out := make([]shareSummary, 0)
+	for _, b := range list {
+		if strings.TrimSpace(id.TokenBucket) != "" && !strings.EqualFold(b.Slug, id.TokenBucket) {
+			continue
+		}
+		if !s.isBucketAdmin(b, id) {
+			continue
+		}
+		for _, sh := range b.Store.Shares() {
+			out = append(out, toShareSummary(b, *sh))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"shares": out})
 }
 
 func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +231,7 @@ func (s *Server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, err)
 			return
 		}
-		slug := s.slugForShare(b, cleanPath)
+		slug := s.slugForShare(b, cleanPath, body.New)
 		body.Slug = &slug
 	} else if otherBucket, existing := s.resolveShare(strings.TrimSpace(*body.Slug)); existing != nil && otherBucket != nil && otherBucket.Slug != b.Slug {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "already_exists", "message": fmt.Sprintf("share slug %q already exists in bucket %q", *body.Slug, otherBucket.Slug)})
@@ -282,4 +314,23 @@ func (s *Server) handleShareDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"unshared": true, "share": toShareSummary(b, removed)})
+}
+
+func (s *Server) handleShareExpand(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	b, sh := s.resolveShare(slug)
+	if sh == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	_, id, ok := s.requireBucketAdminManagementMutation(w, r, b.Slug)
+	if !ok {
+		return
+	}
+	expanded, err := b.Store.ExpandShare(slug, id.Email)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"share": toShareSummary(b, expanded)})
 }

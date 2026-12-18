@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -266,10 +265,7 @@ func (s *Store) ApplySync(baseRel, expectedRevision string, changes []SyncChange
 	refreshShares := false
 	for _, rel := range delPaths {
 		abs := s.absPath(rel)
-		var fileShare *Share
-		if sh := s.ShareAtPath(rel); sh != nil && sh.IsFile() {
-			fileShare = sh
-		}
+		hasFileShares := len(s.fileSharesAt(rel)) > 0
 		s.evict(abs)
 		if err := os.Remove(abs); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -277,13 +273,11 @@ func (s *Store) ApplySync(baseRel, expectedRevision string, changes []SyncChange
 			}
 			return res, err
 		}
-		if fileShare != nil {
-			metaFile := filepath.Join(s.shareMetadataDir(fileShare.anchorPath()), shareFile)
-			if err := os.Remove(metaFile); err == nil || errors.Is(err, os.ErrNotExist) {
-				refreshShares = true
-			} else {
+		if hasFileShares {
+			if err := s.removeFileShareStorage(rel); err != nil {
 				return res, err
 			}
+			refreshShares = true
 		}
 		res.Deletes = append(res.Deletes, rel)
 		s.pruneEmptyParents(rel, baseRel)

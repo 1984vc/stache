@@ -356,6 +356,62 @@ func (s *Server) canWriteShare(b *buckets.Bucket, sh *store.Share, id *Identity)
 	return sh.Access.Write && accessAllows(sh.Access, id)
 }
 
+// canReadAnyShare evaluates additive grants from all shares covering a path
+// and returns the most specific share that grants access.
+func (s *Server) canReadAnyShare(r *http.Request, b *buckets.Bucket, shares []*store.Share, id *Identity) (*store.Share, bool) {
+	if s.isBucketAdmin(b, id) {
+		if len(shares) > 0 {
+			return shares[0], true
+		}
+		return nil, true
+	}
+	for _, sh := range shares {
+		if s.canReadShareRequest(r, b, sh, id) {
+			return sh, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) canWriteAnyShare(r *http.Request, b *buckets.Bucket, shares []*store.Share, id *Identity) (*store.Share, bool) {
+	if s.isBucketAdmin(b, id) {
+		if len(shares) > 0 {
+			return shares[0], true
+		}
+		return nil, true
+	}
+	for _, sh := range shares {
+		if s.canWriteShareRequest(r, b, sh, id) {
+			return sh, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) bestShareForPath(b *buckets.Bucket, rel string) *store.Share {
+	if b == nil {
+		return nil
+	}
+	return b.Store.ShareForPath(rel)
+}
+
+func (s *Server) urlShareForPath(b *buckets.Bucket, rel string) *store.Share {
+	if b == nil {
+		return nil
+	}
+	shares := b.Store.SharesForPath(rel)
+	var first *store.Share
+	for _, sh := range shares {
+		if first == nil {
+			first = sh
+		}
+		if sh.Access.Public {
+			return sh
+		}
+	}
+	return first
+}
+
 func (s *Server) resolveBucketForAPI(w http.ResponseWriter, bucketSlug string) (*buckets.Bucket, bool) {
 	bucketSlug = strings.TrimSpace(bucketSlug)
 	if bucketSlug == "" {
@@ -389,8 +445,7 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 			s.writeAccessDenied(w, id)
 			return nil, nil, "", false, false
 		}
-		sh := b.Store.ShareForPath(rel)
-		if s.isBucketAdmin(b, id) || (sh != nil && s.canReadShareRequest(r, b, sh, id)) {
+		if _, allowed := s.canReadAnyShare(r, b, b.Store.SharesForPath(rel), id); allowed {
 			return b, id, rel, false, true
 		}
 		s.writeAccessDenied(w, id)
@@ -417,8 +472,7 @@ func (s *Server) requirePathRead(w http.ResponseWriter, r *http.Request, bucketS
 		s.writeAccessDenied(w, id)
 		return nil, nil, "", false, false
 	}
-	sh := b.Store.ShareForPath(rel)
-	if sh != nil && s.canReadShareRequest(r, b, sh, id) {
+	if _, allowed := s.canReadAnyShare(r, b, b.Store.SharesForPath(rel), id); allowed {
 		return b, id, rel, false, true
 	}
 	s.writeAccessDenied(w, id)
@@ -446,8 +500,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 			s.writeAccessDenied(w, id)
 			return nil, nil, "", false, false
 		}
-		sh := b.Store.ShareForPath(rel)
-		if s.isBucketAdmin(b, id) || (sh != nil && s.canWriteShareRequest(r, b, sh, id)) {
+		if _, allowed := s.canWriteAnyShare(r, b, b.Store.SharesForPath(rel), id); allowed {
 			return b, id, rel, false, true
 		}
 		s.writeAccessDenied(w, id)
@@ -477,8 +530,7 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 		s.writeAccessDenied(w, id)
 		return nil, nil, "", false, false
 	}
-	sh := b.Store.ShareForPath(rel)
-	if sh != nil && s.canWriteShareRequest(r, b, sh, id) {
+	if _, allowed := s.canWriteAnyShare(r, b, b.Store.SharesForPath(rel), id); allowed {
 		if id != nil && !checkMutationAllowed(w, r, id, s.mutationOriginFor(r, id)) {
 			return nil, nil, "", false, false
 		}

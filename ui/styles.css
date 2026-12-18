@@ -709,6 +709,7 @@ a:hover { text-decoration: underline; }
 .badge:hover { text-decoration: none; border-color: var(--accent); color: var(--text); }
 .badge.pub { color: var(--ok); border-color: rgba(74, 222, 128, 0.35); background: rgba(74, 222, 128, 0.08); }
 .badge.priv { color: #fbbf24; border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.08); }
+.badge.share-inside { color: var(--accent); border-color: rgba(124, 123, 247, 0.35); background: rgba(124, 123, 247, 0.08); }
 
 .status-pill {
   font-size: 11.5px;
@@ -830,6 +831,29 @@ tr:last-child td { border-bottom: 0; }
   flex-direction: column;
 }
 .modal-card.modal-sm { max-width: 400px; }
+.modal-card.share-manager { max-width: 640px; }
+.share-manager-target { font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.share-manager-section { display: flex; flex-direction: column; gap: 8px; }
+.share-manager-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.share-manager-section-head .muted { font-size: 11.5px; }
+.share-row {
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.share-row-main { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.share-row-path { font-size: 12.5px; overflow-wrap: anywhere; }
+.share-row-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.share-row-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.shares-table-wrap { overflow-x: auto; }
+.shares-table { min-width: 620px; }
+.shares-table td { vertical-align: top; }
 
 .modal-head {
   flex: 0 0 auto;
@@ -1246,6 +1270,7 @@ tr:last-child td { border-bottom: 0; }
     gap: 6px;
   }
   .canvas-bar .share-badge { display: none; }
+  .share-row { align-items: stretch; }
   .topbar {
     height: auto;
     min-height: 52px;

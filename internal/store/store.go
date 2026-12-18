@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	metaDirName = ".stache"
-	shareFile   = "share.json"
-	stateDBName = "state.db"
+	metaDirName   = ".stache"
+	shareFile     = "share.json"
+	sharesDirName = "shares"
+	stateDBName   = "state.db"
 )
 
 var (
@@ -67,12 +68,13 @@ type CSP struct {
 }
 
 type Share struct {
-	SchemaVersion int         `json:"schemaVersion"`
-	Slug          string      `json:"slug"`
-	Token         string      `json:"token,omitempty"`
-	Path          string      `json:"-"`
-	Anchor        string      `json:"-"`
-	Anchored      bool        `json:"-"`
+	SchemaVersion int    `json:"schemaVersion"`
+	Slug          string `json:"slug"`
+	Token         string `json:"token,omitempty"`
+	Path          string `json:"-"`
+	Anchor        string `json:"-"`
+	Anchored      bool   `json:"-"`
+	storageRel    string
 	File          string      `json:"file,omitempty"`
 	Title         string      `json:"title"`
 	Description   string      `json:"description"`
@@ -139,6 +141,7 @@ func (sh *Share) anchorPath() string {
 type ShareInput struct {
 	Slug        *string      `json:"slug"`
 	File        *string      `json:"file"`
+	New         bool         `json:"new,omitempty"`
 	Exact       bool         `json:"exact"`
 	Title       *string      `json:"title"`
 	Description *string      `json:"description"`
@@ -178,7 +181,7 @@ type Store struct {
 	opMu      sync.Mutex
 	mu        sync.RWMutex
 	bySlug    map[string]*Share
-	byPath    map[string]*Share
+	byPath    map[string][]*Share
 	evictHook func(absPrefix string)
 }
 
@@ -208,7 +211,7 @@ func New(root string) (*Store, error) {
 	s := &Store{
 		root:   abs,
 		bySlug: map[string]*Share{},
-		byPath: map[string]*Share{},
+		byPath: map[string][]*Share{},
 	}
 	if err := s.RefreshShares(); err != nil {
 		return nil, err
@@ -635,24 +638,9 @@ func (s *Store) Move(from, to string) error {
 	if err != nil {
 		return err
 	}
-	var fileShare *Share
-	var destAnchor string
+	var fileShares []*Share
 	if !info.IsDir() {
-		if sh := s.ShareAtPath(from); sh != nil && sh.IsFile() {
-			fileShare = sh
-			destAnchor = parentPath(to)
-			if fileShare.anchorPath() != destAnchor {
-				for _, other := range s.Shares() {
-					if other.Slug != sh.Slug && other.anchorPath() == destAnchor {
-						return fmt.Errorf("%w: directory /%s already has a share %q", ErrNestedShare, destAnchor, other.Slug)
-					}
-				}
-			}
-		}
-	}
-	// Reject moves that would nest a share inside another share.
-	if err := s.checkMoveShares(from, to); err != nil {
-		return err
+		fileShares = s.fileSharesAt(from)
 	}
 	if err := s.ensureParentDir(to); err != nil {
 		return err
@@ -662,49 +650,33 @@ func (s *Store) Move(from, to string) error {
 		return err
 	}
 	if !info.IsDir() {
-		if fileShare == nil {
+		if len(fileShares) == 0 {
 			return nil
 		}
-		oldAnchor := fileShare.anchorPath()
-		updated := *fileShare
-		updated.Path = to
-		updated.Anchor = destAnchor
-		updated.Anchored = true
-		updated.File = relWithinPath(destAnchor, to)
-		updated.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		if oldAnchor != destAnchor {
-			if err := os.Remove(filepath.Join(s.shareMetadataDir(oldAnchor), shareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		oldAnchor := parentPath(from)
+		destAnchor := parentPath(to)
+		for _, sh := range fileShares {
+			updated := *sh
+			updated.Path = to
+			updated.Anchor = destAnchor
+			updated.Anchored = true
+			updated.File = relWithinPath(destAnchor, to)
+			updated.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			oldStorageRel := s.shareStorageRel(sh)
+			storageRel := oldStorageRel
+			if oldAnchor != destAnchor {
+				if err := s.removeShareStorage(oldAnchor, oldStorageRel); err != nil {
+					return err
+				}
+				storageRel = s.chooseShareStorageRel(destAnchor, updated.Slug)
+			}
+			if err := s.writeShareAt(&updated, storageRel); err != nil {
 				return err
 			}
-		}
-		if err := s.writeShareFile(&updated); err != nil {
-			return err
 		}
 		return s.RefreshShares()
 	}
 	return s.RefreshShares()
-}
-
-func (s *Store) checkMoveShares(from, to string) error {
-	shares := s.Shares()
-	var movedPaths []string
-	var otherPaths []*Share
-	for _, sh := range shares {
-		if sh.Path == from || strings.HasPrefix(sh.Path, from+"/") {
-			suffix := strings.TrimPrefix(sh.Path, from)
-			movedPaths = append(movedPaths, to+suffix)
-		} else {
-			otherPaths = append(otherPaths, sh)
-		}
-	}
-	for _, mp := range movedPaths {
-		for _, other := range otherPaths {
-			if overlaps(mp, other.Path) {
-				return fmt.Errorf("%w: moving would overlap %q at /%s", ErrNestedShare, other.Slug, other.Path)
-			}
-		}
-	}
-	return nil
 }
 
 func (s *Store) Copy(from, to string, recursive bool) error {
@@ -773,12 +745,6 @@ func (s *Store) Delete(rel string, recursive bool) error {
 	if err != nil {
 		return err
 	}
-	var fileShare *Share
-	if !info.IsDir() {
-		if sh := s.ShareAtPath(rel); sh != nil && sh.IsFile() {
-			fileShare = sh
-		}
-	}
 	if info.IsDir() {
 		entries, err := os.ReadDir(s.absPath(rel))
 		if err != nil {
@@ -797,16 +763,18 @@ func (s *Store) Delete(rel string, recursive bool) error {
 		if err := os.RemoveAll(s.absPath(rel)); err != nil {
 			return err
 		}
+		// Single-file shares anchored above the deleted directory may still
+		// reference files inside it; remove their metadata too.
+		if err := s.removeDescendantFileShareStorage(rel); err != nil {
+			return err
+		}
 	} else {
 		if err := os.Remove(s.absPath(rel)); err != nil {
 			return err
 		}
 	}
 	if !info.IsDir() {
-		if fileShare == nil {
-			return nil
-		}
-		if err := os.Remove(filepath.Join(s.shareMetadataDir(fileShare.anchorPath()), shareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.removeFileShareStorage(rel); err != nil {
 			return err
 		}
 		return s.RefreshShares()
@@ -911,7 +879,7 @@ func copyDir(from, to string) error {
 
 func (s *Store) RefreshShares() error {
 	stores := map[string]*Share{}
-	paths := map[string]*Share{}
+	paths := map[string][]*Share{}
 	err := filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -921,47 +889,71 @@ func (s *Store) RefreshShares() error {
 				return filepath.SkipDir
 			}
 			if d.Name() == metaDirName {
-				sharePath := filepath.Join(path, shareFile)
-				data, readErr := os.ReadFile(sharePath)
-				if readErr == nil {
+				rel, relErr := filepath.Rel(s.root, filepath.Dir(path))
+				if relErr != nil {
+					return filepath.SkipDir
+				}
+				rel = filepath.ToSlash(rel)
+				if rel == "." {
+					rel = ""
+				}
+				type candidate struct {
+					storageRel string
+					data       []byte
+				}
+				var candidates []candidate
+				if data, readErr := os.ReadFile(filepath.Join(path, shareFile)); readErr == nil {
+					candidates = append(candidates, candidate{storageRel: shareFile, data: data})
+				}
+				if entries, readErr := os.ReadDir(filepath.Join(path, sharesDirName)); readErr == nil {
+					for _, entry := range entries {
+						if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+							continue
+						}
+						data, fileErr := os.ReadFile(filepath.Join(path, sharesDirName, entry.Name()))
+						if fileErr != nil {
+							continue
+						}
+						candidates = append(candidates, candidate{
+							storageRel: sharesDirName + "/" + entry.Name(),
+							data:       data,
+						})
+					}
+				}
+				for _, cand := range candidates {
 					var share Share
-					if json.Unmarshal(data, &share) == nil && slugRe.MatchString(share.Slug) {
-						rel, relErr := filepath.Rel(s.root, filepath.Dir(path))
-						if relErr == nil {
-							rel = filepath.ToSlash(rel)
-							if rel == "." {
-								rel = ""
-							}
-							anchor := rel
-							target := anchor
-							valid := true
-							if strings.TrimSpace(share.File) != "" {
-								cleanFile, ferr := cleanPath(share.File, false, false)
-								if ferr != nil {
-									valid = false
-								} else {
-									share.File = cleanFile
-									target = joinRelPath(anchor, cleanFile)
-									info, statErr := os.Lstat(s.absPath(target))
-									if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-										valid = false
-									}
-								}
-							}
-							if valid {
-								share.Path = target
-								share.Anchor = anchor
-								share.Anchored = true
-								if _, duplicate := stores[share.Slug]; !duplicate {
-									if _, duplicatePath := paths[target]; !duplicatePath {
-										copyShare := share
-										stores[share.Slug] = &copyShare
-										paths[target] = &copyShare
-									}
-								}
+					if json.Unmarshal(cand.data, &share) != nil || !slugRe.MatchString(share.Slug) {
+						continue
+					}
+					anchor := rel
+					target := anchor
+					valid := true
+					if strings.TrimSpace(share.File) != "" {
+						cleanFile, ferr := cleanPath(share.File, false, false)
+						if ferr != nil {
+							valid = false
+						} else {
+							share.File = cleanFile
+							target = joinRelPath(anchor, cleanFile)
+							info, statErr := os.Lstat(s.absPath(target))
+							if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+								valid = false
 							}
 						}
 					}
+					if !valid {
+						continue
+					}
+					share.Path = target
+					share.Anchor = anchor
+					share.Anchored = true
+					share.storageRel = cand.storageRel
+					if _, duplicate := stores[share.Slug]; duplicate {
+						continue
+					}
+					copyShare := share
+					stores[share.Slug] = &copyShare
+					paths[target] = append(paths[target], &copyShare)
 				}
 				return filepath.SkipDir
 			}
@@ -997,29 +989,63 @@ func (s *Store) Shares() []*Share {
 	return out
 }
 
+// SharesAtPath returns every share anchored exactly at path.
+func (s *Store) SharesAtPath(path string) []*Share {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.byPath[path]
+	out := make([]*Share, 0, len(list))
+	for _, share := range list {
+		copyShare := *share
+		out = append(out, &copyShare)
+	}
+	return out
+}
+
+// ShareAtPath returns the first share anchored exactly at path. Multiple
+// shares may coexist at one path; use SharesAtPath for authorization.
 func (s *Store) ShareAtPath(path string) *Share {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if share, ok := s.byPath[path]; ok {
-		copyShare := *share
+	if list := s.byPath[path]; len(list) > 0 {
+		copyShare := *list[0]
 		return &copyShare
 	}
 	return nil
 }
 
-// ShareForPath returns the share binding on rel or its nearest shared
-// ancestor directory, or nil when the path is not shared.
-func (s *Store) ShareForPath(rel string) *Share {
+// SharesForPath returns all shares covering rel, most specific first:
+// shares exact at rel (single-file or directory), then directory shares on
+// ancestor paths. File shares never cover descendants.
+func (s *Store) SharesForPath(rel string) []*Share {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []*Share
 	cur := rel
 	for {
-		if sh := s.ShareAtPath(cur); sh != nil {
-			return sh
+		for _, share := range s.byPath[cur] {
+			if cur != rel && share.IsFile() {
+				continue
+			}
+			copyShare := *share
+			out = append(out, &copyShare)
 		}
 		if cur == "" {
-			return nil
+			break
 		}
 		cur = parentPath(cur)
 	}
+	return out
+}
+
+// ShareForPath returns the most specific share covering rel, or nil when the
+// path is not shared.
+func (s *Store) ShareForPath(rel string) *Share {
+	shares := s.SharesForPath(rel)
+	if len(shares) == 0 {
+		return nil
+	}
+	return shares[0]
 }
 
 func (s *Store) ResolveShare(pathOrSlug string) *Share {
@@ -1034,8 +1060,8 @@ func (s *Store) ResolveShare(pathOrSlug string) *Share {
 		return &copyShare
 	}
 	if path, err := CleanPath(value, true); err == nil {
-		if share, ok := s.byPath[path]; ok {
-			copyShare := *share
+		if list := s.byPath[path]; len(list) > 0 {
+			copyShare := *list[0]
 			s.mu.RUnlock()
 			return &copyShare
 		}
@@ -1052,8 +1078,29 @@ func (s *Store) shareMetadataDir(path string) string {
 	return filepath.Join(s.absPath(path), metaDirName)
 }
 
-func (s *Store) writeShareFile(share *Share) error {
-	dir := s.shareMetadataDir(share.anchorPath())
+func (s *Store) shareStorageRel(share *Share) string {
+	if share != nil && strings.TrimSpace(share.storageRel) != "" {
+		return share.storageRel
+	}
+	return shareFile
+}
+
+func (s *Store) shareStorageAbs(anchor, storageRel string) string {
+	return filepath.Join(s.shareMetadataDir(anchor), filepath.FromSlash(storageRel))
+}
+
+// chooseShareStorageRel prefers the legacy .stache/share.json location when it
+// is free, and otherwise places the share under .stache/shares/<slug>.json.
+func (s *Store) chooseShareStorageRel(anchor, slug string) string {
+	legacy := filepath.Join(s.shareMetadataDir(anchor), shareFile)
+	if _, err := os.Stat(legacy); errors.Is(err, os.ErrNotExist) {
+		return shareFile
+	}
+	return sharesDirName + "/" + slug + ".json"
+}
+
+func (s *Store) writeShareAt(share *Share, storageRel string) error {
+	dir := filepath.Dir(s.shareStorageAbs(share.anchorPath(), storageRel))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -1062,7 +1109,54 @@ func (s *Store) writeShareFile(share *Share) error {
 		return err
 	}
 	body = append(body, '\n')
-	return atomicWrite(filepath.Join(dir, shareFile), body, 0o644)
+	if err := atomicWrite(s.shareStorageAbs(share.anchorPath(), storageRel), body, 0o644); err != nil {
+		return err
+	}
+	share.storageRel = storageRel
+	return nil
+}
+
+func (s *Store) removeShareStorage(anchor, storageRel string) error {
+	if err := os.Remove(s.shareStorageAbs(anchor, storageRel)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) fileSharesAt(rel string) []*Share {
+	var out []*Share
+	for _, sh := range s.SharesAtPath(rel) {
+		if sh.IsFile() && sh.Path == rel {
+			out = append(out, sh)
+		}
+	}
+	return out
+}
+
+// removeFileShareStorage deletes metadata files for all single-file shares
+// targeting rel. Callers hold opMu when appropriate and call RefreshShares.
+func (s *Store) removeFileShareStorage(rel string) error {
+	for _, sh := range s.fileSharesAt(rel) {
+		if err := s.removeShareStorage(sh.anchorPath(), s.shareStorageRel(sh)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) removeDescendantFileShareStorage(rel string) error {
+	prefix := rel + "/"
+	for _, sh := range s.Shares() {
+		if !sh.IsFile() {
+			continue
+		}
+		if sh.Path == rel || strings.HasPrefix(sh.Path, prefix) {
+			if err := s.removeShareStorage(sh.anchorPath(), s.shareStorageRel(sh)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func slugify(value string) string {
@@ -1312,7 +1406,10 @@ func (s *Store) SharePath(path string, input ShareInput, actor string) (Share, b
 		return Share{}, false, ErrNotFound
 	}
 
-	existing := s.ShareAtPath(target)
+	var existing *Share
+	if !input.New {
+		existing = s.ShareAtPath(target)
+	}
 	var slug string
 	created := false
 	if existing != nil {
@@ -1359,18 +1456,6 @@ func (s *Store) SharePath(path string, input ShareInput, actor string) (Share, b
 				slug = autoShareSlugFromBase(base)
 			}
 		}
-		for _, other := range s.Shares() {
-			if overlaps(target, other.Path) {
-				return Share{}, false, fmt.Errorf("%w: overlaps %q at /%s", ErrNestedShare, other.Slug, other.Path)
-			}
-		}
-		if file != "" {
-			for _, other := range s.Shares() {
-				if other.IsFile() && other.anchorPath() == anchor {
-					return Share{}, false, fmt.Errorf("%w: directory /%s already has a single-file share %q", ErrNestedShare, anchor, other.Slug)
-				}
-			}
-		}
 	}
 	share := applyShareInput(existing, input, actor)
 	if share == nil {
@@ -1392,8 +1477,27 @@ func (s *Store) SharePath(path string, input ShareInput, actor string) (Share, b
 			share.Title = "Files"
 		}
 	}
-	if err := s.writeShareFile(share); err != nil {
+	storageRel := shareFile
+	if existing != nil {
+		storageRel = s.shareStorageRel(existing)
+		if strings.HasPrefix(storageRel, sharesDirName+"/") && share.Slug != existing.Slug {
+			storageRel = sharesDirName + "/" + share.Slug + ".json"
+		}
+	}
+	if created {
+		storageRel = s.chooseShareStorageRel(anchor, share.Slug)
+	}
+	oldStorageRel := ""
+	if existing != nil {
+		oldStorageRel = s.shareStorageRel(existing)
+	}
+	if err := s.writeShareAt(share, storageRel); err != nil {
 		return Share{}, false, err
+	}
+	if oldStorageRel != "" && oldStorageRel != storageRel {
+		if err := s.removeShareStorage(anchor, oldStorageRel); err != nil {
+			return Share{}, false, err
+		}
 	}
 	if err := s.RefreshShares(); err != nil {
 		return Share{}, false, err
@@ -1451,7 +1555,46 @@ func (s *Store) UpdateShare(pathOrSlug string, input ShareInput, actor string) (
 	share.File = existing.File
 	share.Slug = newSlug
 	share.SchemaVersion = 1
-	if err := s.writeShareFile(share); err != nil {
+	oldStorageRel := s.shareStorageRel(existing)
+	storageRel := oldStorageRel
+	if strings.HasPrefix(storageRel, sharesDirName+"/") && newSlug != existing.Slug {
+		storageRel = sharesDirName + "/" + newSlug + ".json"
+	}
+	if err := s.writeShareAt(share, storageRel); err != nil {
+		return Share{}, err
+	}
+	if oldStorageRel != storageRel {
+		if err := s.removeShareStorage(share.Anchor, oldStorageRel); err != nil {
+			return Share{}, err
+		}
+	}
+	if err := s.RefreshShares(); err != nil {
+		return Share{}, err
+	}
+	return *s.ResolveShare(share.Slug), nil
+}
+
+// ExpandShare converts a single-file share into a directory share on the
+// file's containing folder, keeping its slug, token, and access rules. Existing
+// links keep working and now grant access to the whole folder.
+func (s *Store) ExpandShare(pathOrSlug, actor string) (Share, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	existing := s.ResolveShare(pathOrSlug)
+	if existing == nil {
+		return Share{}, ErrNotFound
+	}
+	if !existing.IsFile() {
+		return Share{}, fmt.Errorf("%w: share is already a directory share", ErrBadRequest)
+	}
+	share := *existing
+	share.File = ""
+	share.Path = existing.anchorPath()
+	share.Anchor = existing.anchorPath()
+	share.Anchored = true
+	share.SchemaVersion = 1
+	share.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.writeShareAt(&share, s.shareStorageRel(existing)); err != nil {
 		return Share{}, err
 	}
 	if err := s.RefreshShares(); err != nil {
@@ -1467,7 +1610,7 @@ func (s *Store) Unshare(pathOrSlug string) (Share, error) {
 	if share == nil {
 		return Share{}, ErrNotFound
 	}
-	if err := os.Remove(filepath.Join(s.shareMetadataDir(share.anchorPath()), shareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.removeShareStorage(share.anchorPath(), s.shareStorageRel(share)); err != nil {
 		return Share{}, err
 	}
 	if err := s.RefreshShares(); err != nil {
@@ -1564,36 +1707,9 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 	if err != nil {
 		return err
 	}
-	var fileShare *Share
-	var destAnchor string
+	var fileShares []*Share
 	if !info.IsDir() {
-		if sh := src.ShareAtPath(from); sh != nil && sh.IsFile() {
-			fileShare = sh
-			destAnchor = parentPath(to)
-			for _, other := range s.Shares() {
-				if other.anchorPath() == destAnchor {
-					return fmt.Errorf("%w: directory /%s already has a share %q", ErrNestedShare, destAnchor, other.Slug)
-				}
-			}
-		}
-	}
-	// Reject moves that would nest a moved share inside a destination share
-	// (or overlap an existing destination share).
-	var movedPaths []string
-	for _, sh := range src.Shares() {
-		if sh.Path == from || strings.HasPrefix(sh.Path, from+"/") {
-			suffix := strings.TrimPrefix(sh.Path, from)
-			movedPaths = append(movedPaths, to+suffix)
-		}
-	}
-	if len(movedPaths) > 0 {
-		for _, other := range s.Shares() {
-			for _, mp := range movedPaths {
-				if overlaps(mp, other.Path) {
-					return fmt.Errorf("%w: moving would overlap %q at /%s", ErrNestedShare, other.Slug, other.Path)
-				}
-			}
-		}
+		fileShares = src.fileSharesAt(from)
 	}
 	if err := s.ensureParentDir(to); err != nil {
 		return err
@@ -1604,21 +1720,29 @@ func (s *Store) MoveFromStore(src *Store, from, to string) error {
 		return err
 	}
 	if !info.IsDir() {
-		if fileShare == nil {
-			return nil
+		if len(fileShares) == 0 {
+			if err := src.RefreshShares(); err != nil {
+				return err
+			}
+			return s.RefreshShares()
 		}
-		oldAnchor := fileShare.anchorPath()
-		if err := os.Remove(filepath.Join(src.shareMetadataDir(oldAnchor), shareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		updated := *fileShare
-		updated.Path = to
-		updated.Anchor = destAnchor
-		updated.Anchored = true
-		updated.File = relWithinPath(destAnchor, to)
-		updated.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := s.writeShareFile(&updated); err != nil {
-			return err
+		oldAnchor := parentPath(from)
+		destAnchor := parentPath(to)
+		for _, sh := range fileShares {
+			oldStorageRel := src.shareStorageRel(sh)
+			if err := src.removeShareStorage(oldAnchor, oldStorageRel); err != nil {
+				return err
+			}
+			updated := *sh
+			updated.Path = to
+			updated.Anchor = destAnchor
+			updated.Anchored = true
+			updated.File = relWithinPath(destAnchor, to)
+			updated.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			storageRel := s.chooseShareStorageRel(destAnchor, updated.Slug)
+			if err := s.writeShareAt(&updated, storageRel); err != nil {
+				return err
+			}
 		}
 		if err := src.RefreshShares(); err != nil {
 			return err

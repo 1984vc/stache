@@ -309,9 +309,9 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 
 ## Shares API
 
-`GET /api/shares?bucket=team` requires bucket admin and returns `{"bucket":"team","shares":[shareSummary...]}`.
+`GET /api/shares?bucket=team` requires bucket admin and returns `{"bucket":"team","shares":[shareSummary...]}`. `GET /api/shares` without a bucket returns all shares across buckets the caller administers (`bucket`, `bucketTitle`, etc. included in each summary).
 
-`POST /api/shares` creates a share if absent or updates the existing share on that path (status `201` created, `200` updated):
+`POST /api/shares` creates a share if absent or updates the existing share on that path (status `201` created, `200` updated). Pass `"new": true` to create an additional share on a path that already has one:
 
 ```json
 {
@@ -348,11 +348,11 @@ data: {"id":12,"bucket":"team","path":"/crm/vc.sqlite","kind":"sqlite_exec","sha
 - `kind`: `auto`, `app`, `markdown`, `static`, `file`, or `collection`.
 - `entryMode`: `auto` or `pinned` (with `entry`); `entry` is stored without a leading slash.
 - `public: bool` is shorthand for `access.public`. `access.write` controls read & write sharing.
-- Overlapping shares return `409 nested_share`. Sharing requires an existing file or directory (`404` otherwise); target (`path`/`file`) cannot be changed after creation.
+- Shares are additive grants and may overlap/nest (multiple file shares in one folder, parent/child shares, public child inside a restricted folder). Access is the union of all covering shares; no share subtracts access granted by another. Sharing requires an existing file or directory (`404` otherwise); target (`path`/`file`) cannot be changed after creation, except that `POST /api/shares/{slug}/expand` converts a single-file share into a folder share on its containing directory while preserving slug, token, and existing links.
 
-Response shape (`shareSummary`): `{bucket, slug, path, file, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/` for a folder or `/s/team/crm/report.md` for a single-file share. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
+Response shape (`shareSummary`): `{bucket, bucketTitle, slug, path, file, title, description, kind, entry, entryMode, tags, access, accessSummary, state, csp, url, createdAt, updatedAt}`. `url` is path-based, e.g. `/s/team/crm/` for a folder or `/s/team/crm/report.md` for a single-file share. Non-admin responses (e.g. `/api/access` for capped viewers) redact email globs/roles and simplify `accessSummary`.
 
-`GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; path immutable, admins may override `slug`), `DELETE /api/shares/{slug}` (removes share metadata only; returns `{"unshared":true,"share":{...}}`).
+`GET /api/shares/{slug}`, `PATCH /api/shares/{slug}` (partial `ShareInput`; path immutable, admins may override `slug`), `POST /api/shares/{slug}/expand` (single-file share -> containing folder, preserving token/links), `DELETE /api/shares/{slug}` (removes only that share's metadata; files and other shares remain; returns `{"unshared":true,"share":{...}}`). Share metadata uses `.stache/share.json` for the first share in a directory and `.stache/shares/<slug>.json` for additional shares.
 
 ## State API
 
@@ -490,7 +490,7 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 | `403` | `forbidden`, `csrf`, `state_disabled` | Not admin/allowed, cross-origin/CSRF failure, read-only token, or state disabled |
 | `404` | `not_found`, `bucket_not_found`, `invalid_grant` | Unknown bucket/path/share/route/device code |
 | `405` | `method_not_allowed` | Wrong HTTP method |
-| `409` | `conflict`, `already_exists`, `not_empty`, `nested_share` | CAS/create-only conflict, path/filename conflict, non-empty directory, overlapping shares |
+| `409` | `conflict`, `already_exists`, `not_empty` | CAS/create-only conflict, path/filename conflict, non-empty directory |
 | `412` | `conflict` | State `If-Match`/version mismatch |
 | `413` | `too_large` | Body/file/state exceeds limit |
 | `421` | `unknown host` | Request host does not match configured shell/content origin |

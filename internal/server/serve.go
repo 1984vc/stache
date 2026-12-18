@@ -205,27 +205,26 @@ func (s *Server) handleServeShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sh := b.Store.ShareForPath(cleanSub)
+	shares := b.Store.SharesForPath(cleanSub)
 	id := s.authenticate(r)
-	if sh != nil && sh.Access.Public && !s.shareTokenExempt(b, id) {
-		if !s.requestHasShareToken(r, sh) {
-			http.NotFound(w, r)
-			return
+	queryToken := r.URL.Query().Get("share")
+	for _, cand := range shares {
+		if cand.Access.Public && tokenMatchesShare(queryToken, cand) {
+			s.setShareTokenCookie(w, cand.TokenValue())
 		}
-	}
-	if sh != nil && tokenMatchesShare(r.URL.Query().Get("share"), sh) {
-		s.setShareTokenCookie(w, sh.TokenValue())
 	}
 	if id != nil && (!tokenScopeAllowsPath(id, b, cleanSub) || (id.Via == "view" && !viewScopeAllows(b, id, cleanSub))) {
 		s.writeWebAccessDenied(w, r, id, b, cleanSub)
 		return
 	}
-	if sh != nil {
-		if !s.canReadShareRequest(r, b, sh, id) {
-			s.writeWebAccessDenied(w, r, id, b, cleanSub)
-			return
+	sh, allowed := s.canReadAnyShare(r, b, shares, id)
+	if !allowed {
+		for _, cand := range shares {
+			if cand.Access.Public && !s.shareTokenExempt(b, id) && !s.requestHasShareToken(r, cand) {
+				http.NotFound(w, r)
+				return
+			}
 		}
-	} else if !s.isBucketAdmin(b, id) {
 		s.writeWebAccessDenied(w, r, id, b, cleanSub)
 		return
 	}

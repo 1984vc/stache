@@ -110,6 +110,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /{$}", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /settings/tokens", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /settings/buckets/{bucket}", ui.ServeShellHTML)
+	s.shellMux.HandleFunc("GET /shares", ui.ServeShellHTML)
 	s.shellMux.HandleFunc("GET /activate", ui.ServeShellHTML)
 	if s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /s/", s.handleShellShare)
@@ -176,6 +177,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /api/shares/{slug}", s.handleShareGet)
 	s.shellMux.HandleFunc("PATCH /api/shares/{slug}", s.handleSharePatch)
 	s.shellMux.HandleFunc("DELETE /api/shares/{slug}", s.handleShareDelete)
+	s.shellMux.HandleFunc("POST /api/shares/{slug}/expand", s.handleShareExpand)
 
 	// Per-stache state & comments API (shell host only)
 	s.shellMux.HandleFunc("GET /api/stashes/{slug}/state", s.handleStateGet)
@@ -372,15 +374,15 @@ func (s *Server) handlePathAccess(w http.ResponseWriter, r *http.Request) {
 	if id != nil && id.Via == "view" {
 		isAdmin = false
 	}
-	sh := b.Store.ShareForPath(rel)
-	canRead := s.isBucketAdmin(b, id) || (sh != nil && s.canReadShareRequest(r, b, sh, id))
-	canWrite := s.isBucketAdmin(b, id) || (sh != nil && s.canWriteShareRequest(r, b, sh, id))
+	shares := b.Store.SharesForPath(rel)
+	readShare, canRead := s.canReadAnyShare(r, b, shares, id)
+	_, canWrite := s.canWriteAnyShare(r, b, shares, id)
 	if id != nil && scopeIsReadOnly(id.Scope) {
 		canWrite = false
 	}
 	var shareOut *shareSummary
-	if canRead && sh != nil {
-		sum := toShareSummaryForViewer(b, *sh, isAdmin)
+	if canRead && readShare != nil {
+		sum := toShareSummaryForViewer(b, *readShare, isAdmin)
 		shareOut = &sum
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -445,31 +447,48 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	sh := b.Store.ShareForPath(cleanSub)
+	shares := b.Store.SharesForPath(cleanSub)
 	id := s.authenticate(r)
 	nextToken := ""
 	if u, err := url.Parse(next); err == nil {
 		nextToken = u.Query().Get("share")
 	}
-	if sh != nil && sh.Access.Public && !s.isBucketAdmin(b, id) {
-		if !tokenMatchesShare(nextToken, sh) && !s.requestHasShareToken(r, sh) {
-			http.NotFound(w, r)
-			return
+	for _, cand := range shares {
+		if cand.Access.Public && (tokenMatchesShare(nextToken, cand) || tokenMatchesShare(r.URL.Query().Get("share"), cand)) {
+			s.setShareTokenCookie(w, cand.TokenValue())
 		}
 	}
-	if sh != nil && tokenMatchesShare(nextToken, sh) {
-		s.setShareTokenCookie(w, sh.TokenValue())
-	}
+	var chosen *store.Share
 	allowed := false
-	if sh != nil {
-		allowed = s.canReadShare(b, sh, id)
+	if len(shares) > 0 {
+		chosen = shares[0]
+	}
+	if s.isBucketAdmin(b, id) {
+		allowed = true
 	} else {
-		allowed = s.isBucketAdmin(b, id)
+		for _, cand := range shares {
+			if !s.canReadShare(b, cand, id) {
+				continue
+			}
+			if cand.Access.Public && !s.shareTokenExempt(b, id) &&
+				!tokenMatchesShare(nextToken, cand) && !s.requestHasShareToken(r, cand) {
+				continue
+			}
+			chosen = cand
+			allowed = true
+			break
+		}
 	}
 	if id != nil && !tokenScopeAllowsPath(id, b, cleanSub) {
 		allowed = false
 	}
 	if !allowed {
+		for _, cand := range shares {
+			if cand.Access.Public {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if id == nil {
 			http.Redirect(w, r, "/auth/login?next="+url.QueryEscape(next), http.StatusFound)
 			return
@@ -491,9 +510,9 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 	}
 	grantSlug := "path"
 	grantPrefix := ""
-	if sh != nil {
-		grantSlug = sh.Slug
-		grantPrefix = sh.Path
+	if chosen != nil {
+		grantSlug = chosen.Slug
+		grantPrefix = chosen.Path
 	}
 	grant, err := s.auth.Store().SignViewGrant(grantSlug, b.Slug, grantPrefix, auth.Principal{
 		Email: id.Email,

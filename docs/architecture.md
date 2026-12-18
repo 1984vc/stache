@@ -17,7 +17,7 @@ There is no external database, queue, object store, or build service.
                        │  <bucket>/           independent bucket     │
                        │    .git/            auto-committed history  │
                        │    .stache/bucket.json                      │
-                       │    <dir>/.stache/   share.json + state.db   │
+                       │    <dir>/.stache/   share.json + shares/ + state.db │
                        └──────────────────────┬──────────────────────┘
                                               │
   Shared links ──────┐  Content origin (CONTENT_ORIGIN, optional)
@@ -73,7 +73,8 @@ The repository also contains an older TypeScript/Cloudflare Worker implementatio
       index.html                  hosted zero-build app
       vc.sqlite                   ordinary SQLite database file
       .stache/
-        share.json                share metadata/access/CSP for /crm
+        share.json                share metadata/access/CSP for /crm (first share)
+        shares/<slug>.json        additional overlapping/coexisting shares
         state.db                  JSON state, audit, comments, Yjs collab
 ```
 
@@ -124,7 +125,7 @@ A directory under `<data>` is a bucket only when `.stache/bucket.json` exists an
 }
 ```
 
-The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`) and is auto-generated with a 12-char base36 suffix (admins can override it); human-facing URLs are path-based (`/s/<bucket>/<path>/` for directories, `/s/<bucket>/<path>/<file>` for single-file shares). Public shares also carry an auto-generated 12-char base36 `token` (`?share=<token>`) that is required for non-admin viewer/API access and sets a share cookie on first valid visit so relative links and apps work. Setting `file` in `share.json` restricts the share to that file only; siblings are denied. Shares cannot overlap: a directory inside or containing another share cannot be shared (`409 nested_share`).
+The slug is used by state/comments/collab APIs (`/api/stashes/{slug}/...`) and is auto-generated with a 12-char base36 suffix (admins can override it); human-facing URLs are path-based (`/s/<bucket>/<path>/` for directories, `/s/<bucket>/<path>/<file>` for single-file shares). Public shares also carry an auto-generated 12-char base36 `token` (`?share=<token>`) that is required for non-admin viewer/API access and sets a share cookie on first valid visit so relative links and apps work. Setting `file` restricts that share to that file only; siblings are denied by that share. Shares are **additive grants**: directory shares and single-file shares can overlap and nest, and multiple file shares can live in one folder. Access is the union of all shares covering a path (no share subtracts access granted by another); the most specific granting share supplies viewer metadata. The first share in a directory uses `.stache/share.json`; additional shares use `.stache/shares/<slug>.json`. `POST /api/shares/{slug}/expand` turns a single-file share into its containing folder share while preserving its slug, token, and old links.
 
 Runtime databases (`.stache/app.db` and `.stache/state.db`) are ignored by git. Share metadata is tracked so a bucket clone retains share definitions.
 

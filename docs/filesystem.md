@@ -6,7 +6,7 @@ stache is a plain filesystem on disk with sharing and agent APIs layered on top.
 
 - **Buckets are independent roots.** A bucket lives at `<DATA_DIR>/<slug>/` and is only recognized when `<slug>/.stache/bucket.json` is present and valid. Bucket admins (email globs and/or roles) have full read/write/delete access inside their bucket.
 - **Paths are bucket-relative.** API paths look like `/crm/vc/vc.sqlite` and are prefixed with `?bucket=team` on HTTP or `"bucket": "team"` in JSON/MCP. `..`, empty segments, backslashes, NULs, symlinks, `.git`, `.env`, `.dev.vars`, and `.npmrc` are rejected.
-- **A share is a directory or single-file binding.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`; the share covers that directory and its entire subtree at `/s/team/crm/...`. To share one file only, set `"file": "report.md"` (relative to the directory containing `.stache/share.json`); only `/team/crm/report.md` is exposed and siblings stay private. Shares cannot overlap or nest (`409 nested_share`), and one directory holds one share.
+- **A share is a directory or single-file grant.** Sharing `/team/crm` records access rules in `/team/crm/.stache/share.json`; the share covers that directory and its entire subtree at `/s/team/crm/...`. To share one file only, set `"file": "report.md"` (relative to the directory containing `.stache/share.json`); only `/team/crm/report.md` is exposed by that share and siblings stay private. Shares are additive grants: multiple file shares can live in one directory, and parent/child shares can overlap. Access is the union of all shares covering a path, never a subtractive override. The first share in a directory uses `.stache/share.json`; extra shares use `.stache/shares/<slug>.json`.
 - **Access is uniform inside a share.** Share rules apply to every descendant (or the single shared file). Non-admins with `write: true` can create/edit/delete inside a directory share (except the shared root itself) or edit the single shared file, and run SQLite writes; read-only shares allow reads and SQLite queries only.
 - **Slugs are API keys; public URLs carry a random token.** Each share gets an auto-generated slug (with a 12-char base36 suffix; admins can override it) for state/comments/collab APIs (`/api/stashes/{slug}/...`). Human-facing viewer URLs are path-based: `/s/<bucket>/<path>/` for directories and `/s/<bucket>/<path-to-file>` for single-file shares, with `?share=<12-char-base36-token>` appended for public shares. Public viewer and API access requires that token (a valid visit sets a share cookie so relative links and HTML apps work); bucket admins can preview clean paths.
 
@@ -49,7 +49,7 @@ Manage buckets with the CLI (`stache bucket create|list`) or `GET|POST /api/buck
 
 ### Share metadata
 
-`<shared-dir>/.stache/share.json` (`"file"` omitted/empty for a directory share; set for a single-file share):
+`<shared-dir>/.stache/share.json` (and `<shared-dir>/.stache/shares/<slug>.json` for additional shares in the same directory; `"file"` omitted/empty for a directory share, set for a single-file share):
 
 ```json
 {
@@ -102,7 +102,7 @@ Access fields:
 
 If `public` and `members` are false and both `emails` and `roles` are empty, nobody can access the share (bucket admins still can).
 
-`file` is optional. When non-empty it names the single shared file relative to the metadata directory; `/s/<bucket>/<dir>/` and sibling files are then denied even to readers, and only `/s/<bucket>/<dir>/<file>` (plus `?raw=1` and raw FS APIs for that exact path) is authorized. Moving the file updates the binding; deleting it removes the share metadata.
+`file` is optional. When non-empty it names the single shared file relative to the metadata directory; that share only authorizes `/s/<bucket>/<dir>/<file>` (plus `?raw=1` and raw FS APIs for that exact path), not `/s/<bucket>/<dir>/` or siblings. Moving the file updates the binding; deleting it removes that share's metadata. Other shares covering the path are unaffected. `POST /api/shares/{slug}/expand` converts a file share to a directory share on its containing folder while keeping the slug, token, and existing links valid.
 
 `state.enabled` defaults to `true`; `state.write` is a separate access rule for `PUT`/`PATCH`/`DELETE /api/stashes/{slug}/state` (creator email by default). `csp.mode` is `artifact` (default), `relaxed`, `strict`, or `off`; `connect` and `images` extend the CSP sources.
 

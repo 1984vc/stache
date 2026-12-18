@@ -12,18 +12,22 @@ interface Entry {
   type: "dir" | "file";
   size?: number;
   share?: string;
+  hasShares?: boolean;
 }
 
 interface Share {
   slug: string;
   token?: string;
   bucket?: string;
+  bucketTitle?: string;
   path: string;
   file?: string;
   title: string;
   url: string;
   accessSummary: string;
   access: { public: boolean; members?: boolean; emails?: string[]; roles?: string[]; write?: boolean };
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 interface Bucket {
@@ -595,7 +599,7 @@ function shareModal(
   existing: Share | null,
   user: User | null,
   onChanged: () => void,
-  opts: { initialFile?: string } = {},
+  opts: { initialFile?: string; forceNew?: boolean } = {},
 ) {
   const errSlot = el("div");
   const existingFile = existing?.file || "";
@@ -781,8 +785,37 @@ function shareModal(
   fileInput.addEventListener("input", refreshTargetUI);
   refreshTargetUI();
 
-  const leftFoot = el("div");
+  const leftFoot = el("div", { class: "row", style: "gap:8px;flex-wrap:wrap" });
   if (existing) {
+    if (existing.file) {
+      leftFoot.append(
+        el(
+          "button",
+          {
+            class: "btn",
+            type: "button",
+            onClick: async () => {
+              const folder = shareFolderFor(existing) || "/";
+              const ok = await confirmModal(
+                "Expand to folder?",
+                `Old links for ${existing.path} will keep working, but will now grant access to the entire folder ${folder}.`,
+                "Expand to folder",
+              );
+              if (!ok) return;
+              try {
+                await api(`/api/shares/${encodeURIComponent(existing.slug)}/expand`, { method: "POST" });
+                m.close();
+                toast("Share expanded to folder");
+                onChanged();
+              } catch (err: any) {
+                errSlot.replaceChildren(el("div", { class: "error", style: "margin:0" }, err.message));
+              }
+            },
+          },
+          "Expand to folder",
+        ),
+      );
+    }
     leftFoot.append(
       el(
         "button",
@@ -792,7 +825,7 @@ function shareModal(
           onClick: async () => {
             const ok = await confirmModal(
               "Stop sharing?",
-              `Remove sharing from ${existing.path}? Non-admins will no longer be able to view it.`,
+              `Remove this share for ${existing.path}? Existing links to this share will stop working. Files and any other shares stay intact.`,
               "Remove share",
               true,
             );
@@ -800,6 +833,7 @@ function shareModal(
             try {
               await api(`/api/shares/${encodeURIComponent(existing.slug)}`, { method: "DELETE" });
               m.close();
+              toast("Share removed");
               onChanged();
             } catch (err: any) {
               errSlot.replaceChildren(el("div", { class: "error", style: "margin:0" }, err.message));
@@ -850,6 +884,7 @@ function shareModal(
             const body: Record<string, unknown> = { bucket: bucket.slug, path: dirPath, access };
             if (targetMode === "file") body.file = relFile;
             if (slugValue) body.slug = slugValue;
+            if (opts.forceNew) body.new = true;
             const res = await api<{ share: Share }>("/api/shares", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -909,23 +944,34 @@ async function listBucketShares(bucketSlug: string): Promise<Share[]> {
   }
 }
 
-function findExactShare(shares: Share[], dirPath: string): Share | null {
+function exactSharesFor(shares: Share[], dirPath: string): Share[] {
   const want = normalizeFsPath(dirPath);
-  return shares.find((s) => normalizeFsPath(s.path) === want) || null;
+  return shares.filter((s) => normalizeFsPath(s.path) === want);
+}
+
+function coveringSharesFor(shares: Share[], targetPath: string): Share[] {
+  const want = normalizeFsPath(targetPath);
+  return shares
+    .filter((s) => {
+      const sp = normalizeFsPath(s.path);
+      if (s.file) return want === sp;
+      return sp === "/" || want === sp || want.startsWith(sp + "/");
+    })
+    .sort((a, b) => normalizeFsPath(b.path).length - normalizeFsPath(a.path).length || a.slug.localeCompare(b.slug));
+}
+
+function findExactShare(shares: Share[], dirPath: string): Share | null {
+  return exactSharesFor(shares, dirPath)[0] || null;
 }
 
 function findContainingShare(shares: Share[], targetPath: string): Share | null {
-  const want = normalizeFsPath(targetPath);
-  let best: Share | null = null;
-  for (const s of shares) {
-    const sp = normalizeFsPath(s.path);
-    if (sp === "/" || want === sp || want.startsWith(sp + "/")) {
-      if (!best || sp.length > normalizeFsPath(best.path).length) {
-        best = s;
-      }
-    }
-  }
-  return best;
+  return coveringSharesFor(shares, targetPath)[0] || null;
+}
+
+function shareLinkFor(bucketSlug: string, targetPath: string, isDir: boolean, shares: Share[]): string {
+  const covering = coveringSharesFor(shares, targetPath);
+  const chosen = covering.find((s) => s.access?.public) || covering[0] || null;
+  return shareUrlWithToken(bucketSlug, targetPath, isDir, chosen);
 }
 
 function relWithinShare(sharePath: string, filePath: string): string {
@@ -937,6 +983,175 @@ function relWithinShare(sharePath: string, filePath: string): string {
 
 function shareFolderFor(share: Share): string {
   return share.file ? parentFsPath(share.path) : normalizeFsPath(share.path);
+}
+
+function shareBadges(sh: Share): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  out.push(el("span", { class: "badge" }, sh.file ? "File" : "Folder"));
+  out.push(el("span", { class: `badge ${sh.access?.public ? "pub" : ""}` }, sh.access?.public ? "Public" : sh.access?.members ? "Members" : "Restricted"));
+  if (sh.access?.write) out.push(el("span", { class: "badge" }, "Read & write"));
+  return out;
+}
+
+// Context-aware share manager for a folder or file: shows inherited shares,
+// shares on this path, and (for folders) shares nested inside it.
+async function openShareManager(
+  bucket: Bucket,
+  targetPath: string,
+  isDir: boolean,
+  user: User | null,
+  onChanged: () => void | Promise<void>,
+) {
+  const path = normalizeFsPath(targetPath);
+  const shares = await listBucketShares(bucket.slug);
+  const covering = coveringSharesFor(shares, path);
+  const exact = exactSharesFor(shares, path);
+  const inherited = covering.filter((sh) => normalizeFsPath(sh.path) !== path);
+  const nested = isDir
+    ? shares
+        .filter((sh) => {
+          const sp = normalizeFsPath(sh.path);
+          return path === "/" ? sp !== "/" : sp.startsWith(path + "/");
+        })
+        .sort((a, b) => a.path.localeCompare(b.path))
+    : [];
+
+  const body = el("div", { class: "modal-body share-manager-body" });
+  const reopen = async () => {
+    await Promise.resolve(onChanged());
+    m.close();
+    await openShareManager(bucket, path, isDir, user, onChanged);
+  };
+  const removeShare = async (sh: Share) => {
+    const ok = await confirmModal(
+      "Remove share?",
+      `Remove this share for ${sh.path}? Existing links to this share will stop working. Files and other shares stay intact.`,
+      "Remove share",
+      true,
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/shares/${encodeURIComponent(sh.slug)}`, { method: "DELETE" });
+      toast("Share removed");
+      await reopen();
+    } catch (err: any) {
+      toast(err.message);
+    }
+  };
+  const expandShare = async (sh: Share) => {
+    const folder = shareFolderFor(sh) || "/";
+    const ok = await confirmModal(
+      "Expand to folder?",
+      `Old links for ${sh.path} will keep working, but will now grant access to the entire folder ${folder}.`,
+      "Expand to folder",
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/shares/${encodeURIComponent(sh.slug)}/expand`, { method: "POST" });
+      toast(`Share now covers ${folder}`);
+      await reopen();
+    } catch (err: any) {
+      toast(err.message);
+    }
+  };
+  const editShare = (sh: Share) => {
+    m.close();
+    shareModal(bucket, shareFolderFor(sh), sh, user, async () => {
+      await reopen();
+    });
+  };
+  const shareRow = (sh: Share, options: { inherited?: boolean } = {}) => {
+    const link = `${location.origin}${shareUrlWithToken(bucket.slug, sh.path, !sh.file, sh)}`;
+    const actions = el(
+      "div",
+      { class: "share-row-actions" },
+      el("button", { class: "btn ghost sm", type: "button", onClick: () => copyText(link, "Share link copied") }, "Copy link"),
+      el("button", { class: "btn ghost sm", type: "button", onClick: () => editShare(sh) }, "Edit"),
+    );
+    if (sh.file && !options.inherited) {
+      actions.append(el("button", { class: "btn ghost sm", type: "button", onClick: () => void expandShare(sh) }, "Expand to folder"));
+    }
+    if (!options.inherited) {
+      actions.append(el("button", { class: "btn ghost sm danger", type: "button", onClick: () => void removeShare(sh) }, "Remove"));
+    }
+    return el(
+      "div",
+      { class: "share-row" },
+      el(
+        "div",
+        { class: "share-row-main" },
+        el("div", { class: "mono share-row-path" }, sh.path),
+        el("div", { class: "share-row-badges" }, ...shareBadges(sh)),
+      ),
+      actions,
+    );
+  };
+  const addSection = (title: string, hint: string, list: Share[], options: { inherited?: boolean } = {}) => {
+    if (list.length === 0) return;
+    body.append(
+      el(
+        "section",
+        { class: "share-manager-section" },
+        el("div", { class: "share-manager-section-head" }, el("strong", {}, title), el("span", { class: "muted" }, hint)),
+        ...list.map((sh) => shareRow(sh, options)),
+      ),
+    );
+  };
+
+  if (inherited.length > 0) {
+    addSection("Inherited from parent", "Edits affect everything covered by the parent share.", inherited, { inherited: true });
+  }
+  if (exact.length > 0) {
+    addSection(isDir ? "This folder" : "This file", "Shares attached directly here.", exact);
+  }
+  if (isDir && nested.length > 0) {
+    addSection("Shares inside this folder", "Direct and nested shares below this path.", nested);
+  }
+  if (inherited.length === 0 && exact.length === 0 && nested.length === 0) {
+    body.append(el("div", { class: "muted", style: "padding:8px 0" }, "Nothing here is shared yet."));
+  }
+
+  const addBtn = el(
+    "button",
+    {
+      class: "btn primary sm",
+      type: "button",
+      onClick: () => {
+        m.close();
+        const afterChange = async () => {
+          await Promise.resolve(onChanged());
+          void openShareManager(bucket, path, isDir, user, onChanged);
+        };
+        if (isDir) {
+          shareModal(bucket, path, null, user, afterChange, { forceNew: exact.length > 0 });
+        } else {
+          shareModal(bucket, parentFsPath(path), null, user, afterChange, {
+            initialFile: path.split("/").pop() || "",
+            forceNew: exact.length > 0,
+          });
+        }
+      },
+    },
+    isDir ? "Share this folder" : "Share this file",
+  );
+
+  const card = el(
+    "div",
+    { class: "modal-card share-manager" },
+    el(
+      "div",
+      { class: "modal-head" },
+      el("div", {}, el("h3", {}, "Sharing"), el("div", { class: "mono muted share-manager-target" }, path || "/")),
+    ),
+    body,
+    el(
+      "div",
+      { class: "modal-foot modal-foot-split" },
+      el("span", { class: "muted", style: "font-size:12px" }, covering.length ? `${covering.length} active covering share${covering.length === 1 ? "" : "s"}` : "Not shared"),
+      el("div", { class: "row" }, el("button", { class: "btn", type: "button", onClick: () => m.close() }, "Close"), addBtn),
+    ),
+  );
+  const m = mountModal(card);
 }
 
 // ── Mount TipTap Markdown Editor (collab if shared, local save otherwise) ─
@@ -1269,6 +1484,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       el(
         "div",
         { class: "sb-foot-links" },
+        el("a", { class: "btn sm", href: "/shares", style: "flex:1" }, "Shares"),
         el("a", { class: "btn sm", href: "/settings/tokens", style: "flex:1" }, "Tokens"),
         el(
           "button",
@@ -1427,7 +1643,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           chev,
           el("span", { class: "tree-icon", html: isDir ? ICON_FOLDER : ICON_FILE }),
           el("span", { class: "tree-name" }, entry.name),
-          entry.share ? el("span", { class: "tree-dot", title: "Shared" }) : null,
+          entry.share || entry.hasShares ? el("span", { class: "tree-dot", title: entry.hasShares ? "Shared (this item or inside)" : "Shared" }) : null,
         );
         treeWrap.append(item);
         if (isOpen) {
@@ -1563,24 +1779,31 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     }
     left.append(crumbs);
 
-    const browseDir = activeIsDir ? activePath : parentFsPath(activePath);
-    const containingShare = findContainingShare(sharesCache, activePath);
-    const exactActiveShare = findExactShare(sharesCache, activePath);
+    const coveringShares = coveringSharesFor(sharesCache, activePath);
+    const containingShare = coveringShares[0] || null;
+    const exactActiveShares = exactSharesFor(sharesCache, activePath);
+    const refreshSharesView = async () => {
+      sharesCache = await listBucketShares(bucket.slug);
+      await fetchDirEntries(bucket.slug, activeIsDir ? activePath : parentFsPath(activePath), true).catch(() => {});
+      renderTree();
+      renderHeader();
+      await renderCanvas();
+    };
+    const openSharing = () => {
+      void openShareManager(bucket, activePath, activeIsDir, user, refreshSharesView);
+    };
     if (containingShare) {
+      const countSuffix = coveringShares.length > 1 ? ` · ${coveringShares.length} shares` : "";
       left.append(
         el(
           "button",
           {
             class: `badge share-badge ${containingShare.access.public ? "pub" : "priv"}`,
             style: "cursor:pointer",
-            title: "Configure sharing",
-            onClick: () =>
-              shareModal(bucket, shareFolderFor(containingShare), containingShare, user, async () => {
-                sharesCache = await listBucketShares(bucket.slug);
-                renderHeader();
-              }),
+            title: "Manage sharing",
+            onClick: openSharing,
           },
-          `${containingShare.access.public ? "Public" : "Shared"}${containingShare.access.write ? " · write" : ""}`,
+          `${containingShare.access.public ? "Public" : "Shared"}${containingShare.access.write ? " · write" : ""}${countSuffix}`,
         ),
       );
     }
@@ -1589,7 +1812,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     const right = el("div", { class: "bar-right" });
     const desktopActions = el("div", { class: "bar-actions desktop-actions" });
     const mobileActions = el("div", { class: "bar-actions mobile-actions" });
-    const publicLink = shareUrlWithToken(bucket.slug, activePath === "/" ? "" : activePath, activeIsDir, containingShare);
+    const publicLink = shareLinkFor(bucket.slug, activePath, activeIsDir, sharesCache);
 
     if (activeIsDir) {
       const doNewFile = async () => {
@@ -1627,15 +1850,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         }
       };
       const doUpload = () => hiddenUploadInput.click();
-      const doShare = () =>
-        shareModal(bucket, normalizeFsPath(browseDir), exactActiveShare, user, async () => {
-          sharesCache = await listBucketShares(bucket.slug);
-          await fetchDirEntries(bucket.slug, parentFsPath(browseDir), true).catch(() => {});
-          renderTree();
-          renderHeader();
-          await renderCanvas();
-        });
-      const shareLabel = exactActiveShare ? "Share settings" : "Share";
+      const doShare = openSharing;
+      const shareLabel = exactActiveShares.length > 0 ? "Share settings" : "Share";
 
       desktopActions.append(
         el("button", { class: "btn sm", onClick: doNewFile }, "+ New file"),
@@ -1720,22 +1936,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         await openListen(bucket.slug, activePath, audio, audioContext);
       };
 
-      const exactFileShare = exactActiveShare?.file ? exactActiveShare : null;
-      const inheritedShare = containingShare && containingShare.path !== activePath ? containingShare : null;
-      const fileShareExisting = exactFileShare || inheritedShare;
-      const shareLabel = fileShareExisting ? "Share settings" : "Share";
-      const doShare = () =>
-        shareModal(
-          bucket,
-          fileShareExisting ? shareFolderFor(fileShareExisting) : browseDir,
-          fileShareExisting,
-          user,
-          async () => {
-            sharesCache = await listBucketShares(bucket.slug);
-            renderHeader();
-          },
-          fileShareExisting ? {} : { initialFile: activePath.split("/").pop() || "" },
-        );
+      const shareLabel = coveringShares.length > 0 ? "Share settings" : "Share";
+      const doShare = openSharing;
       const doCopy = () => copyText(publicLink);
       const doDelete = () => deleteEntry(bucket, activePath, false);
 
@@ -2003,13 +2205,24 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         const norm = normalizeFsPath(entry.path);
         const ext = isDir ? "" : extOf(entry.name);
         const linkHref = workspaceUrl(bucket.slug, norm);
-        const shareLink = `${location.origin}${viewerUrl(bucket.slug, norm, isDir)}`;
+        const shareLink = shareLinkFor(bucket.slug, norm, isDir, sharesCache);
 
         const rowMenuItems: ActionMenuItem[] = [];
         if (!isDir && isMarkdownPath(entry.name)) {
           rowMenuItems.push({ label: "Edit", onClick: () => void navigate(bucket.slug, norm, "edit") });
         }
         rowMenuItems.push(
+          {
+            label: "Sharing…",
+            onClick: () =>
+              void openShareManager(bucket, norm, isDir, user, async () => {
+                sharesCache = await listBucketShares(bucket.slug);
+                await fetchDirEntries(bucket.slug, activePath, true).catch(() => {});
+                renderTree();
+                renderHeader();
+                await renderCanvas();
+              }),
+          },
           { label: "Copy link", onClick: () => copyText(shareLink) },
           { label: "-" },
           { label: "Delete", danger: true, onClick: () => deleteEntry(bucket, norm, isDir) },
@@ -2046,7 +2259,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
                 },
               },
               el("span", { class: "f-name" }, isDir ? `${entry.name}/` : entry.name),
-              entry.share ? el("span", { class: "badge pub" }, "shared") : null,
+              entry.share
+                ? el("span", { class: "badge pub" }, "shared")
+                : entry.hasShares
+                  ? el("span", { class: "badge share-inside" }, "shares inside")
+                  : null,
             ),
             el("span", { class: "f-ext" }, ext ? ext.slice(0, 5) : ""),
             el("span", { class: "f-size" }, isDir ? "Folder" : formatSize(entry.size)),
@@ -3035,28 +3252,49 @@ async function renderBucketSettings(root: HTMLElement, user: User | null, slug: 
       }
       const tbody = el("tbody");
       for (const sh of list) {
-        const shareUrl = sh.url || `/s/${encodeURIComponent(bucket.slug)}${sh.path}`;
-        const accessLabel = sh.access?.public ? "Public" : sh.access?.members ? "Members" : "Restricted";
-        const writeLabel = sh.access?.write ? "Read & write" : "Read-only";
+        const shareUrl = `${location.origin}${sh.url || `/s/${encodeURIComponent(bucket.slug)}${sh.path}`}`;
         tbody.append(
           el(
             "tr",
             {},
-            el("td", { class: "mono" }, el("a", { href: shareUrl, target: "_blank", rel: "noopener" }, sh.path)),
-            el("td", {}, el("span", { class: `badge ${sh.access?.public ? "pub" : ""}` }, accessLabel), " ", el("span", { class: "badge" }, writeLabel)),
+            el(
+              "td",
+              {},
+              el("a", { class: "mono", href: workspaceUrl(bucket.slug, sh.path) }, sh.path),
+              el("div", { class: "row", style: "gap:4px;flex-wrap:wrap;margin-top:5px" }, ...shareBadges(sh)),
+            ),
+            el("td", {}, el("div", {}, sh.accessSummary || ""), el("div", { class: "muted mono", style: "font-size:11.5px" }, sh.slug)),
             el(
               "td",
               { style: "text-align:right" },
               el(
-                "button",
-                {
-                  class: "btn danger sm",
-                  onClick: async () => {
-                    await api(`/api/shares/${encodeURIComponent(sh.slug)}`, { method: "DELETE" });
-                    void loadShares();
+                "div",
+                { class: "row", style: "gap:4px;justify-content:flex-end;flex-wrap:wrap" },
+                el("button", { class: "btn ghost sm", type: "button", onClick: () => copyText(shareUrl, "Share link copied") }, "Copy link"),
+                el(
+                  "button",
+                  {
+                    class: "btn ghost sm danger",
+                    type: "button",
+                    onClick: async () => {
+                      const ok = await confirmModal(
+                        "Remove share?",
+                        `Remove this share for ${sh.path}? Existing links to this share will stop working. Files and other shares stay intact.`,
+                        "Remove share",
+                        true,
+                      );
+                      if (!ok) return;
+                      try {
+                        await api(`/api/shares/${encodeURIComponent(sh.slug)}`, { method: "DELETE" });
+                        toast("Share removed");
+                        void loadShares();
+                      } catch (err: any) {
+                        toast(err.message);
+                      }
+                    },
                   },
-                },
-                "Unshare",
+                  "Remove",
+                ),
               ),
             ),
           ),
@@ -3200,6 +3438,213 @@ async function renderBucketSettings(root: HTMLElement, user: User | null, slug: 
   }
 }
 
+// ── All Shares Page (/shares) ────────────────────────────────────────────
+
+async function renderSharesPage(root: HTMLElement, user: User | null) {
+  const wrap = el("main", { class: "wrap" });
+  root.replaceChildren(simpleTopbar(user), wrap);
+  if (!user) {
+    wrap.append(el("div", { class: "card" }, el("div", { class: "empty" }, "Sign in to view shares.")));
+    return;
+  }
+  wrap.append(
+    el(
+      "div",
+      { class: "row", style: "justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px" },
+      el("div", {}, el("h2", { style: "margin:0" }, "Shares"), el("div", { class: "muted", style: "font-size:12.5px;margin-top:4px" }, "Every share across the spaces you administer.")),
+      el("a", { class: "btn sm", href: "/" }, "← Back to workspace"),
+    ),
+  );
+
+  let allShares: Share[] = [];
+  let buckets: Bucket[] = [];
+  let query = "";
+  let bucketFilter = "";
+  let scopeFilter = "all";
+  const listCard = el("div", { class: "card", style: "padding:16px" });
+  const summaryLine = el("div", { class: "muted", style: "font-size:12.5px;margin-bottom:10px" });
+
+  const search = el("input", { class: "input", placeholder: "Filter by path, slug, or access…", style: "flex:1;min-width:200px" }) as HTMLInputElement;
+  const bucketSelect = el("select", { class: "input", style: "width:auto;min-width:140px" }) as HTMLSelectElement;
+  const scopeSelect = el(
+    "select",
+    { class: "input", style: "width:auto;min-width:120px" },
+    el("option", { value: "all" }, "All scopes"),
+    el("option", { value: "folder" }, "Folders"),
+    el("option", { value: "file" }, "Single files"),
+    el("option", { value: "public" }, "Public"),
+    el("option", { value: "restricted" }, "Restricted"),
+  ) as HTMLSelectElement;
+  const controls = el("div", { class: "row", style: "gap:8px;flex-wrap:wrap;margin-bottom:12px" }, search, bucketSelect, scopeSelect);
+  listCard.append(controls, summaryLine, el("div"));
+  const tableSlot = listCard.lastChild as HTMLElement;
+  wrap.append(listCard);
+
+  const renderList = () => {
+    const q = query.trim().toLowerCase();
+    const filtered = allShares.filter((sh) => {
+      if (bucketFilter && sh.bucket !== bucketFilter) return false;
+      if (scopeFilter === "file" && !sh.file) return false;
+      if (scopeFilter === "folder" && sh.file) return false;
+      if (scopeFilter === "public" && !sh.access?.public) return false;
+      if (scopeFilter === "restricted" && sh.access?.public) return false;
+      if (!q) return true;
+      return `${sh.bucketTitle || ""} ${sh.bucket || ""} ${sh.path} ${sh.slug} ${sh.accessSummary || ""}`.toLowerCase().includes(q);
+    });
+    summaryLine.textContent = `${filtered.length} of ${allShares.length} share${allShares.length === 1 ? "" : "s"} shown`;
+    if (filtered.length === 0) {
+      tableSlot.replaceChildren(el("div", { class: "empty" }, allShares.length === 0 ? "No active shares in your spaces." : "No shares match this filter."));
+      return;
+    }
+    const tbody = el("tbody");
+    for (const sh of filtered) {
+      const b = buckets.find((x) => x.slug === sh.bucket);
+      const bucketStub: Bucket = b || {
+        slug: sh.bucket || "",
+        title: sh.bucketTitle || sh.bucket || "",
+        description: "",
+        admins: { emails: [], roles: [] },
+        isAdmin: true,
+      };
+      const link = `${location.origin}${sh.url || shareUrlWithToken(sh.bucket || "", sh.path, !sh.file, sh)}`;
+      const rowActions = el(
+        "div",
+        { class: "row shares-row-actions", style: "gap:4px;flex-wrap:wrap;justify-content:flex-end" },
+        el("button", { class: "btn ghost sm", type: "button", onClick: () => copyText(link, "Share link copied") }, "Copy link"),
+        sh.file
+          ? el(
+              "button",
+              {
+                class: "btn ghost sm",
+                type: "button",
+                onClick: async () => {
+                  const folder = shareFolderFor(sh) || "/";
+                  const ok = await confirmModal(
+                    "Expand to folder?",
+                    `Old links for ${sh.path} will keep working, but will now grant access to the entire folder ${folder}.`,
+                    "Expand to folder",
+                  );
+                  if (!ok) return;
+                  try {
+                    await api(`/api/shares/${encodeURIComponent(sh.slug)}/expand`, { method: "POST" });
+                    toast("Share expanded to folder");
+                    void load();
+                  } catch (err: any) {
+                    toast(err.message);
+                  }
+                },
+              },
+              "Expand",
+            )
+          : null,
+        el(
+          "button",
+          {
+            class: "btn ghost sm",
+            type: "button",
+            onClick: () =>
+              shareModal(bucketStub, shareFolderFor(sh), sh, user, () => {
+                void load();
+              }),
+          },
+          "Edit",
+        ),
+        el(
+          "button",
+          {
+            class: "btn ghost sm danger",
+            type: "button",
+            onClick: async () => {
+              const ok = await confirmModal(
+                "Remove share?",
+                `Remove this share for ${sh.path}? Existing links to this share will stop working. Files and other shares stay intact.`,
+                "Remove share",
+                true,
+              );
+              if (!ok) return;
+              try {
+                await api(`/api/shares/${encodeURIComponent(sh.slug)}`, { method: "DELETE" });
+                toast("Share removed");
+                void load();
+              } catch (err: any) {
+                toast(err.message);
+              }
+            },
+          },
+          "Remove",
+        ),
+      );
+      tbody.append(
+        el(
+          "tr",
+          {},
+          el("td", {}, el("div", {}, sh.bucketTitle || sh.bucket || ""), el("div", { class: "muted mono", style: "font-size:11.5px" }, sh.bucket || "")),
+          el(
+            "td",
+            {},
+            el(
+              "a",
+              { class: "mono", href: workspaceUrl(sh.bucket || "", sh.path), style: "overflow-wrap:anywhere" },
+              sh.path || "/",
+            ),
+            el(
+              "div",
+              { class: "row", style: "gap:4px;flex-wrap:wrap;margin-top:5px" },
+              ...shareBadges(sh),
+              sh.title ? el("span", { class: "muted", style: "font-size:12px" }, sh.title) : null,
+            ),
+          ),
+          el("td", {}, el("div", {}, sh.accessSummary || ""), el("div", { class: "muted", style: "font-size:11.5px" }, sh.slug)),
+          el("td", { style: "text-align:right;vertical-align:top" }, rowActions),
+        ),
+      );
+    }
+    tableSlot.replaceChildren(
+      el(
+        "div",
+        { class: "shares-table-wrap" },
+        el(
+          "table",
+          { class: "tbl shares-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "Space"), el("th", {}, "Share"), el("th", {}, "Access"), el("th", {}))),
+          tbody,
+        ),
+      ),
+    );
+  };
+
+  const load = async () => {
+    try {
+      const [sharesRes, bucketsRes] = await Promise.all([
+        api<{ shares: Share[] }>("/api/shares"),
+        api<{ buckets: Bucket[] }>("/api/buckets"),
+      ]);
+      allShares = (sharesRes.shares || []).sort((a, b) => (a.bucket || "").localeCompare(b.bucket || "") || a.path.localeCompare(b.path));
+      buckets = bucketsRes.buckets || [];
+      const current = bucketFilter;
+      bucketSelect.replaceChildren(el("option", { value: "" }, "All spaces"), ...buckets.map((b) => el("option", { value: b.slug }, b.title || b.slug)));
+      bucketFilter = buckets.some((b) => b.slug === current) ? current : "";
+      bucketSelect.value = bucketFilter;
+      renderList();
+    } catch (err: any) {
+      tableSlot.replaceChildren(el("div", { class: "error", style: "margin:0" }, err.message));
+    }
+  };
+  search.addEventListener("input", () => {
+    query = search.value;
+    renderList();
+  });
+  bucketSelect.addEventListener("change", () => {
+    bucketFilter = bucketSelect.value;
+    renderList();
+  });
+  scopeSelect.addEventListener("change", () => {
+    scopeFilter = scopeSelect.value;
+    renderList();
+  });
+  await load();
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────
 
 async function boot() {
@@ -3218,6 +3663,8 @@ async function boot() {
   } else if (p.startsWith("/settings/buckets/")) {
     const slug = decodeURIComponent(p.slice("/settings/buckets/".length).split("/")[0] || "");
     await renderBucketSettings(root, user, slug);
+  } else if (p.startsWith("/shares")) {
+    await renderSharesPage(root, user);
   } else if (p.startsWith("/activate")) {
     await renderActivate(root, user);
   } else if (p.startsWith("/s/")) {
