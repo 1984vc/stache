@@ -22,29 +22,65 @@ function configPath() {
   return path.join(base, "stache", "config.json");
 }
 
+function cleanOrigin(raw) {
+  return String(raw || "").trim().replace(/\/+$/, "");
+}
+
 function loadConfig() {
   const p = configPath();
-  if (!fs.existsSync(p)) return { default: "", profiles: {} };
+  if (!fs.existsSync(p)) return { default: "", profiles: {}, tokens: {} };
   const raw = JSON.parse(fs.readFileSync(p, "utf8"));
-  return {
-    default: String((raw && raw.default) || ""),
-    profiles: raw && raw.profiles && typeof raw.profiles === "object" ? raw.profiles : {},
-  };
+  const cfg = { default: String((raw && raw.default) || ""), profiles: {}, tokens: {} };
+  if (raw && raw.tokens && typeof raw.tokens === "object") {
+    for (const [origin, token] of Object.entries(raw.tokens)) {
+      const clean = cleanOrigin(origin);
+      if (clean && typeof token === "string" && token.trim()) cfg.tokens[clean] = token.trim();
+    }
+  }
+  if (raw && raw.origin && raw.token) {
+    const clean = cleanOrigin(raw.origin);
+    if (clean && typeof raw.token === "string" && raw.token.trim() && !cfg.tokens[clean]) {
+      cfg.tokens[clean] = raw.token.trim();
+    }
+  }
+  if (raw && raw.profiles && typeof raw.profiles === "object") {
+    for (const [name, profile] of Object.entries(raw.profiles)) {
+      if (!profile || typeof profile !== "object") continue;
+      const copy = { ...profile };
+      const origin = cleanOrigin(copy.origin || "");
+      if (origin) copy.origin = origin;
+      if (typeof copy.token === "string" && copy.token.trim() && origin) {
+        cfg.tokens[origin] = copy.token.trim();
+      }
+      delete copy.token;
+      cfg.profiles[name] = copy;
+    }
+  }
+  return cfg;
 }
 
 function saveConfig(cfg) {
   const p = configPath();
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(p, JSON.stringify({ default: cfg.default || "", profiles: cfg.profiles || {} }, null, 2) + "\n", {
+  const profiles = {};
+  for (const [name, profile] of Object.entries(cfg.profiles || {})) {
+    if (!profile || typeof profile !== "object") continue;
+    const copy = { ...profile };
+    delete copy.token;
+    profiles[name] = copy;
+  }
+  const tokens = {};
+  for (const [origin, token] of Object.entries(cfg.tokens || {})) {
+    const clean = cleanOrigin(origin);
+    if (clean && typeof token === "string" && token.trim()) tokens[clean] = token.trim();
+  }
+  fs.writeFileSync(p, JSON.stringify({ default: cfg.default || "", profiles, tokens }, null, 2) + "\n", {
     mode: 0o600,
   });
 }
 
-function cleanOrigin(raw) {
-  return String(raw || "").trim().replace(/\/+$/, "");
-}
-
 function legacyTokenPath() {
+  if (process.env.STACHE_TOKEN_FILE) return path.resolve(process.env.STACHE_TOKEN_FILE);
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
   return path.join(base, "stache", "token");
 }
@@ -129,13 +165,10 @@ function resolveContext(profileOverride, stateHint) {
     origin = cleanOrigin(prof && prof.origin) || DEFAULT_ORIGIN;
   }
 
-  // Never send a profile token to a different server. Legacy ~/.config/stache/token
-  // is only meaningful for the CLI's own default origin.
-  const profileToken = prof && cleanOrigin(prof.origin || origin) === origin ? prof.token : "";
-  const token =
-    process.env.STACHE_TOKEN ||
-    profileToken ||
-    (origin === DEFAULT_ORIGIN ? readLegacyToken() : "");
+  // Tokens are keyed to the site origin. Never use a token whose recorded
+  // origin differs from the request origin, and never guess the owner of the
+  // legacy unkeyed ~/.config/stache/token file.
+  const token = process.env.STACHE_TOKEN || cfg.tokens[origin] || "";
   const bucketSource = prof && cleanOrigin(prof.origin || origin) === origin ? prof : null;
   const bucket = process.env.STACHE_BUCKET || (bucketSource && bucketSource.bucket) || "";
   return { origin, token, bucket, profile: profName };
@@ -143,13 +176,21 @@ function resolveContext(profileOverride, stateHint) {
 
 function requireToken(ctx = ACTIVE) {
   if (!ctx.token) {
-    throw new Error(
+    let msg =
       "No token configured for " +
+      ctx.origin +
+      ". Run `stache login " +
+      ctx.origin +
+      "`, set STACHE_TOKEN, or run `stache profile set <name> <origin> <token> [bucket]`.";
+    if (fs.existsSync(legacyTokenPath())) {
+      msg +=
+        " Found an unkeyed legacy token at " +
+        legacyTokenPath() +
+        ", which is not tied to any server; import it explicitly with `stache profile import <name> " +
         ctx.origin +
-        ". Run `stache login " +
-        ctx.origin +
-        "`, set STACHE_TOKEN, or run `stache profile set <name> <origin> <token> [bucket]`.",
-    );
+        "`.";
+    }
+    throw new Error(msg);
   }
 }
 
@@ -729,13 +770,14 @@ async function loginCommand(profileOverride, args) {
       } catch {
         // bucket discovery is best effort
       }
-      const prev = cfg.profiles[profileName] || {};
+      const prev = { ...(cfg.profiles[profileName] || {}) };
+      delete prev.token;
       cfg.profiles[profileName] = {
         ...prev,
         origin,
-        token: String(pollData.access_token),
         ...(bucket ? { bucket } : {}),
       };
+      cfg.tokens[origin] = String(pollData.access_token);
       if (!cfg.default) cfg.default = profileName;
       saveConfig(cfg);
       console.log("Logged in to " + origin + " (profile: " + profileName + (bucket ? ", bucket: " + bucket : "") + ")");
@@ -763,10 +805,28 @@ function handleProfile(args) {
       if (!name || !origin || !token) {
         throw new Error("Usage: stache profile set <name> <origin> <token> [default-bucket]");
       }
-      cfg.profiles[name] = { origin: cleanOrigin(origin), token, ...(bucket ? { bucket } : {}) };
+      const clean = cleanOrigin(origin);
+      cfg.profiles[name] = { origin: clean, ...(bucket ? { bucket } : {}) };
+      cfg.tokens[clean] = token;
       if (!cfg.default) cfg.default = name;
       saveConfig(cfg);
-      console.log("Saved profile " + name + " (" + cleanOrigin(origin) + ")" + (cfg.default === name ? " [default]" : ""));
+      console.log("Saved profile " + name + " (" + clean + ")" + (cfg.default === name ? " [default]" : ""));
+      break;
+    }
+    case "import":
+    case "import-legacy": {
+      const [name, origin, bucket] = rest;
+      if (!name || !origin) {
+        throw new Error("Usage: stache profile import <name> <origin> [default-bucket]");
+      }
+      const token = readLegacyToken();
+      if (!token) throw new Error("No legacy token found at " + legacyTokenPath());
+      const clean = cleanOrigin(origin);
+      cfg.profiles[name] = { origin: clean, ...(bucket ? { bucket } : {}) };
+      cfg.tokens[clean] = token;
+      if (!cfg.default) cfg.default = name;
+      saveConfig(cfg);
+      console.log("Imported legacy token for " + clean + " as profile " + name + (cfg.default === name ? " [default]" : ""));
       break;
     }
     case "ls":
@@ -779,9 +839,11 @@ function handleProfile(args) {
       }
       for (const name of names) {
         const p = cfg.profiles[name];
+        const origin = cleanOrigin(p.origin || "");
         const mark = cfg.default === name ? "* " : "  ";
-        const tok = p.token ? p.token.slice(0, 10) + "..." : "(none)";
-        console.log(mark + name + "\t" + p.origin + (p.bucket ? "\tbucket=" + p.bucket : "") + "\ttoken=" + tok);
+        const rawToken = cfg.tokens[origin] || "";
+        const tok = rawToken ? rawToken.slice(0, 10) + "..." : "(none)";
+        console.log(mark + name + "\t" + origin + (p.bucket ? "\tbucket=" + p.bucket : "") + "\ttoken=" + tok);
       }
       break;
     }
@@ -797,7 +859,10 @@ function handleProfile(args) {
     case "remove": {
       const name = rest[0];
       if (!name || !cfg.profiles[name]) throw new Error("Unknown profile: " + (name || "(missing)"));
+      const origin = cleanOrigin(cfg.profiles[name].origin || "");
       delete cfg.profiles[name];
+      const stillUsed = Object.values(cfg.profiles).some((p) => cleanOrigin((p && p.origin) || "") === origin);
+      if (origin && !stillUsed) delete cfg.tokens[origin];
       if (cfg.default === name) cfg.default = Object.keys(cfg.profiles).sort()[0] || "";
       saveConfig(cfg);
       console.log("Removed profile " + name);
@@ -807,23 +872,24 @@ function handleProfile(args) {
       const servers = {};
       for (const name of Object.keys(cfg.profiles).sort()) {
         const p = cfg.profiles[name];
-        const entry = { type: "http", url: cleanOrigin(p.origin) + "/mcp" };
-        if (p.token) entry.headers = { Authorization: "Bearer " + p.token };
+        const origin = cleanOrigin(p.origin);
+        const entry = { type: "http", url: origin + "/mcp" };
+        const token = cfg.tokens[origin] || "";
+        if (token) entry.headers = { Authorization: "Bearer " + token };
         servers["stache-" + name] = entry;
       }
-      const legacy = readLegacyToken();
-      if (Object.keys(servers).length === 0 && legacy) {
-        servers["stache-default"] = {
-          type: "http",
-          url: DEFAULT_ORIGIN + "/mcp",
-          headers: { Authorization: "Bearer " + legacy },
-        };
+      if (Object.keys(servers).length === 0 && fs.existsSync(legacyTokenPath())) {
+        console.error(
+          "Note: found unkeyed legacy token at " +
+            legacyTokenPath() +
+            "; it is not used automatically. Import it with `stache profile import <name> <origin>`.",
+        );
       }
       console.log(JSON.stringify({ mcpServers: servers }, null, 2));
       break;
     }
     default:
-      throw new Error("Usage: stache profile <set|ls|use|rm|mcp> ...");
+      throw new Error("Usage: stache profile <set|import|ls|use|rm|mcp> ...");
   }
 }
 
@@ -871,9 +937,10 @@ function usage() {
   return [
     "Usage: stache.mjs [-p <profile>] <command> [args...]",
     "",
-    "Authentication & profiles (stored in ~/.config/stache/config.json):",
+    "Authentication & profiles (stored in ~/.config/stache/config.json; tokens are keyed by site origin):",
     "  login [origin]                 Device-flow login (prints a URL + code, saves profile)",
     "  profile set <name> <origin> <token> [bucket]  Save a server profile",
+    "  profile import <name> <origin> [bucket]       Import unkeyed ~/.config/stache/token for a specific site",
     "  profile ls                                    List profiles (* = default)",
     "  profile use <name>                            Set default profile",
     "  profile rm <name>                             Remove a profile",
@@ -896,7 +963,7 @@ function usage() {
     "  mkdir <path> | mv <from> <to> | cp [-r] <from> <to> | rm [-r] <path> | search <query>",
     "  shares | share <path> [--public] [--file <file>] [--slug <slug>] | unshare <slug>",
     "",
-    "Env overrides: STACHE_PROFILE, STACHE_ORIGIN, STACHE_TOKEN, STACHE_BUCKET, STACHE_CONFIG",
+    "Env overrides: STACHE_PROFILE, STACHE_ORIGIN, STACHE_TOKEN, STACHE_BUCKET, STACHE_CONFIG, STACHE_TOKEN_FILE",
     "",
     "Feedback on Stache:",
     "  If you run into errors or have ideas to improve Stache, save Markdown to",
