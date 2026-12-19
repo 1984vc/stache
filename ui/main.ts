@@ -3185,6 +3185,17 @@ async function renderTokens(root: HTMLElement, user: User | null) {
 async function renderActivate(root: HTMLElement, user: User | null) {
   const wrap = el("main", { class: "wrap" });
   root.replaceChildren(simpleTopbar(user), wrap);
+  if (!user) {
+    wrap.append(
+      authCard({
+        title: "Sign in to activate CLI device",
+        message: "Approving a device code requires a signed-in Stache account. You will return to this page with the code prefilled.",
+        next: location.pathname + location.search,
+        iconHtml: ICON_LOCK,
+      }),
+    );
+    return;
+  }
   const codeParam = new URLSearchParams(location.search).get("code") || "";
   const input = el("input", { class: "input mono", value: codeParam, placeholder: "XXXX-XXXX" }) as HTMLInputElement;
   const slot = el("div");

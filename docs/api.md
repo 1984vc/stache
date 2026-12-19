@@ -24,6 +24,8 @@ Credential families:
 
 ### Device flow
 
+Device login requires a human approval click. Agents should immediately show the user `verification_uri` (already containing `?code=`) and `user_code`, then poll while the user signs in if needed and clicks Approve. `400 authorization_pending` means keep waiting; `expired_token` / `invalid_grant` means start a new flow.
+
 ```bash
 # 1. Start
 curl -s -X POST https://stache.example.com/api/device/start \
@@ -45,7 +47,7 @@ curl -s -X POST https://stache.example.com/api/device/poll \
 
 Codes expire after 10 minutes and are consumed once. Device-issued tokens are `full` scope with a 90-day TTL.
 
-**401 recovery:** `401 unauthorized` API responses identify this server by name and origin and include a `message` with the exact device-login and MCP OAuth recovery paths plus a `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource"` header. `/llms.txt` starts with the same server identity (`This Stache server is <name> (<origin>)`) and documents the same flow. `GET /cli` automates login with `stache login [origin]` (tokens are stored per origin and never sent to a different Stache server; an unkeyed legacy `~/.config/stache/token` is never used automatically and must be imported explicitly for a site with `stache profile import <name> <origin>`).
+**401 recovery:** `401 unauthorized` API responses identify this server by name and origin and include a `message` stating that authentication requires human approval, the device-login and MCP OAuth recovery paths, and a `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource"` header. `/llms.txt` starts with the same server identity (`This Stache server is <name> (<origin>)`) and documents the same flow, including the immediate handoff of `verification_uri` + `user_code` to the user, polling/expiry behavior, a worked upload example, and the `/cli` alternative. The shell HTML links `/llms.txt` via `<link rel="alternate">` and a `<noscript>` note. `GET /cli` automates login with `stache login [origin]` (tokens are stored per origin and never sent to a different Stache server; an unkeyed legacy `~/.config/stache/token` is never used automatically and must be imported explicitly for a site with `stache profile import <name> <origin>`).
 
 ## Route table
 

@@ -41,13 +41,16 @@ const indexHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+<meta name="description" content="Stache — self-hosted files, docs, and small apps.">
 <title>stache</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate" type="text/plain" title="Stache agent guide" href="/llms.txt">
 <link rel="stylesheet" href="/assets/app.css?v=${cssHash}">
 <script>window.__STACHE_EDITOR__={js:"/assets/editor.js?v=${edJsHash}",css:"/assets/editor.css?v=${edCssHash}"};</script>
 </head>
 <body>
 <div id="app"></div>
+<noscript><p>Stache requires JavaScript for the app. Agents: read <a href="/llms.txt">/llms.txt</a>.</p></noscript>
 <script type="module" src="/assets/app.js?v=${jsHash}"></script>
 </body>
 </html>

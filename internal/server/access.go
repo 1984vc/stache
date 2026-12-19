@@ -542,8 +542,8 @@ func (s *Server) requirePathWrite(w http.ResponseWriter, r *http.Request, bucket
 
 func (s *Server) unauthorizedHint() string {
 	return fmt.Sprintf(
-		"Missing, invalid, or expired bearer token for %s (%s). Start device login via POST %s/api/device/start (see %s/llms.txt) or connect via MCP OAuth at %s/mcp.",
-		s.cfg.InstanceName, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin,
+		"Missing, invalid, or expired bearer token for %s (%s). Authentication requires human approval: POST %s/api/device/start, immediately show the user the returned verification_uri and user_code, and wait for them to approve. Poll POST %s/api/device/poll every interval seconds. If no human can approve, stop and report instead of searching for other credentials. See %s/llms.txt or connect via MCP OAuth at %s/mcp.",
+		s.cfg.InstanceName, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin,
 	)
 }
 

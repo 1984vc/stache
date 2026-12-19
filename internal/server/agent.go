@@ -32,6 +32,31 @@ func (s *Server) handleAppsSkill(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	origin := s.cfg.PublicOrigin
+	authSection := fmt.Sprintf(`Stache API and MCP calls require a Stache bearer token ('stache_...') or an OAuth 2.1 token.
+Device login requires a human approval click: you cannot approve your own code. If no human can approve, stop and report that approval is needed — do not reuse browser sessions, search for other credentials, or write directly into server data directories.
+
+1. Start device login:
+   curl -sS -X POST %s/api/device/start -H 'content-type: application/json' -d '{"name":"my-agent"}'
+   -> {"device_code","user_code","verification_uri","expires_in","interval"}.
+2. Immediately show the user verification_uri (it already contains ?code=) and user_code, and wait for them to approve. Tell them the link opens the Stache activate page where they sign in if needed, see the prefilled code, and click Approve. Do not poll silently without telling the user.
+3. Poll POST %s/api/device/poll with {"device_code":"..."} every interval seconds (default 3).
+   - HTTP 400 {"error":"authorization_pending"} means keep waiting.
+   - HTTP 400 {"error":"expired_token"} or 404 {"error":"invalid_grant"} means the code is expired or invalid: start a new flow and ask the user again. Codes expire after 10 minutes.
+   - After approval it returns {"access_token":"stache_...","token_type":"Bearer"}.
+4. Send 'Authorization: Bearer <access_token>' on API/MCP requests. If an API call returns 401 unauthorized, the token is missing, invalid, or expired: start device login again or connect via MCP OAuth at %s/mcp.
+
+Agent-friendly CLI alternative (prints the URL and code, waits for approval, and saves the token keyed by site origin in ~/.config/stache/config.json):
+   curl -sS %s/cli -o stache.mjs
+   node stache.mjs login %s
+
+Worked upload example after device approval:
+   curl -sS -X POST %s/api/device/start -H 'content-type: application/json' -d '{"name":"my-agent"}'
+   # show verification_uri to the user and wait for approval
+   curl -sS -X POST %s/api/device/poll -H 'content-type: application/json' -d '{"device_code":"..."}'
+   curl -sS -X PUT '%s/api/fs/file?bucket=mdp&path=/playbook/README.md' -H "Authorization: Bearer $TOKEN" -H 'content-type: text/markdown' --data-binary @README.md
+   # view: %s/s/mdp/playbook/README.md`,
+		origin, origin, origin, origin, origin, origin, origin, origin, origin)
 	guide := fmt.Sprintf(`# Stache Agent Guide
 
 This Stache server is %s (%s).
@@ -42,12 +67,7 @@ Interactive Apps Skill: %s/skills/stache-apps/SKILL.md (alias: /guides/apps; MCP
 
 ## Authentication
 
-Stache API and MCP calls require a Stache bearer token ('stache_...') or an OAuth 2.1 token.
-1. Start device login: POST %s/api/device/start with {"name":"<agent-name>"} -> {"device_code","user_code","verification_uri","expires_in","interval"}.
-2. Ask the user to open verification_uri in a browser while signed in and approve the code.
-3. Poll POST %s/api/device/poll with {"device_code":"..."}. While pending it returns HTTP 400 {"error":"authorization_pending"}; after approval it returns {"access_token":"stache_...","token_type":"Bearer"}.
-4. Send 'Authorization: Bearer <access_token>' on API/MCP requests (or use GET /cli with 'stache login').
-If an API call returns 401 unauthorized, the token is missing, invalid, or expired: start device login again or connect via MCP OAuth at %s/mcp.
+%s
 
 ## Building Interactive HTML + SQLite Apps
 
@@ -139,7 +159,7 @@ SQLite databases are ordinary files (for example '/crm/contacts.sqlite') inside 
 ## Feedback on Stache
 
 If you run into errors or have suggestions to improve Stache, save your feedback as Markdown to '/AgentFeedback/YYYY-MM-DD-[summary-of-issue].md' (create '/AgentFeedback' if it does not exist; if the bucket has an AGENTS.md, follow its convention).
-`, s.cfg.InstanceName, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.ContentOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
+`, s.cfg.InstanceName, s.cfg.PublicOrigin, s.cfg.PublicOrigin, s.cfg.ContentOrigin, s.cfg.PublicOrigin, s.cfg.PublicOrigin, authSection, s.cfg.PublicOrigin, s.cfg.PublicOrigin)
 	_, _ = w.Write([]byte(guide))
 }
 

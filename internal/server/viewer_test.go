@@ -439,7 +439,20 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/skills/stache-apps/SKILL.md") || !strings.Contains(rec.Body.String(), "stache://guides/apps") {
 		t.Fatalf("/llms.txt missing apps skill references: %d %s", rec.Code, rec.Body.String())
 	}
-	for _, want := range []string{"This Stache server is stache.example.com (https://stache.example.com).", "## Authentication", "/api/device/start", "/api/device/poll"} {
+	for _, want := range []string{
+		"This Stache server is stache.example.com (https://stache.example.com).",
+		"## Authentication",
+		"Device login requires a human approval click",
+		"Immediately show the user verification_uri",
+		"authorization_pending",
+		"expired_token",
+		"invalid_grant",
+		"Codes expire after 10 minutes",
+		"curl -sS https://stache.example.com/cli -o stache.mjs",
+		"node stache.mjs login https://stache.example.com",
+		"Worked upload example after device approval",
+		"curl -sS -X PUT 'https://stache.example.com/api/fs/file?bucket=mdp&path=/playbook/README.md'",
+	} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("/llms.txt missing auth guidance %q: %s", want, rec.Body.String())
 		}
@@ -452,10 +465,19 @@ func TestAppsSkillHTTPEndpoints(t *testing.T) {
 			t.Fatalf("/llms.txt missing directory sync guidance %q: %s", want, rec.Body.String())
 		}
 	}
+	rec = doReq(srv, "GET", "stache.example.com", "/", nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `rel="alternate"`) || !strings.Contains(rec.Body.String(), `href="/llms.txt"`) || !strings.Contains(rec.Body.String(), "<noscript>") {
+		t.Fatalf("shell HTML missing agent discovery link/noscript: %d %s", rec.Code, rec.Body.String())
+	}
 	// Anonymous API 401s include actionable recovery guidance and OAuth metadata.
 	rec = doReq(srv, "GET", "stache.example.com", "/api/buckets", nil, nil)
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "/api/device/start") || !strings.Contains(rec.Body.String(), "/mcp") || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "oauth-protected-resource") {
 		t.Fatalf("401 missing recovery hint: %d %q %s", rec.Code, rec.Header().Get("WWW-Authenticate"), rec.Body.String())
+	}
+	for _, want := range []string{"Authentication requires human approval", "immediately show the user", "If no human can approve, stop and report"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("401 missing human-approval guidance %q: %s", want, rec.Body.String())
+		}
 	}
 	rec = doReq(srv, "GET", "stache.example.com", "/cli", nil, nil)
 	if rec.Code != 200 {
