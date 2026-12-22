@@ -101,7 +101,31 @@ func (h *Handler) AuthenticateBearer(r *http.Request) *Principal {
 	if !strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		return nil
 	}
-	raw := strings.TrimSpace(authz[7:])
+	return h.verifyRawToken(r, strings.TrimSpace(authz[7:]))
+}
+
+// AuthenticateBasicToken accepts Authorization: Basic with a Stache bearer
+// token as the password (or as the username when password is empty), for Git
+// Smart HTTP clients (git clone / git push over HTTPS).
+func (h *Handler) AuthenticateBasicToken(r *http.Request) *Principal {
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return nil
+	}
+	raw := strings.TrimSpace(pass)
+	if raw == "" {
+		raw = strings.TrimSpace(user)
+	}
+	if raw == "" {
+		return nil
+	}
+	return h.verifyRawToken(r, raw)
+}
+
+func (h *Handler) verifyRawToken(r *http.Request, raw string) *Principal {
+	if raw == "" {
+		return nil
+	}
 	if h.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(raw), []byte(h.cfg.AdminToken)) == 1 {
 		return &Principal{
 			Email: "admin@local",

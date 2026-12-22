@@ -118,6 +118,11 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/history/show?bucket=&sha=&path=` | bucket admin | Show file at commit |
 | `GET` | `/api/history/diff?bucket=&path=&from_sha=&to_sha=` | bucket admin | Unified text diff between commits or working file |
 | `POST` | `/api/history/restore` | bucket admin + CSRF | Restore file from commit |
+| `GET` | `/api/git/info` | bucket admin or share read | Enclosing Git folder status, branches, clone URL |
+| `POST` | `/api/git/init` | bucket admin or share write + CSRF | Initialize a subfolder as a standalone Git repo |
+| `GET` | `/api/git/list` | bucket admin or share read | List directory entries on a Git branch (`ref`) |
+| `GET` | `/api/git/file` | bucket admin or share read | Read raw file bytes on a Git branch (`ref`) |
+| `GET`/`POST` | `/git/{bucket}[/{path}].git/*` | HTTP Basic (token as password) or Bearer | Git Smart HTTP clone/fetch/push |
 | `GET` | `/api/ai/status` | instance admin | AI/TTS enablement (`enabled`, `model`, `tts`, `ttsModel`, `ttsVoice`) |
 | `POST` | `/api/ai/chat` | instance admin + CSRF | SSE OpenRouter proxy with local editor tools |
 | `POST` | `/api/ai/tts` | instance admin + CSRF | Streaming OpenRouter TTS (`{input}` → `audio/mpeg`), shell origin only |

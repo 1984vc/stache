@@ -39,6 +39,26 @@ interface Bucket {
   isAdmin: boolean;
 }
 
+interface GitBranchInfo {
+  name: string;
+  sha: string;
+  current: boolean;
+  updatedAt?: string;
+}
+
+interface GitRepoInfo {
+  enabled: boolean;
+  isRepo: boolean;
+  bucket?: string;
+  path?: string;
+  repoPath?: string;
+  cloneUrl?: string;
+  headBranch?: string;
+  headSha?: string;
+  dirty?: boolean;
+  branches?: GitBranchInfo[];
+}
+
 interface EditorHandle {
   destroy(): void;
   flush(): Promise<void>;
@@ -1381,6 +1401,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   let activeCodeDirty = false;
   let activeCodeSave: (() => Promise<void>) | null = null;
   let sharesCache: Share[] = [];
+  let activeGitInfo: GitRepoInfo | null = null;
+  let activeBranch: string | null = null;
   const treeCache = new Map<string, Entry[]>();
   const expandedDirs = new Set<string>(["/"]);
   let searchQuery = "";
@@ -1808,6 +1830,145 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     }
   }
 
+  function isViewingOtherBranch(): boolean {
+    return Boolean(activeGitInfo?.isRepo && activeBranch && activeBranch !== activeGitInfo.headBranch);
+  }
+
+  async function refreshGitInfo(bucketSlug: string, path: string) {
+    const prevRepo = activeGitInfo?.repoPath || null;
+    try {
+      const info = await api<GitRepoInfo>(
+        `/api/git/info?bucket=${encodeURIComponent(bucketSlug)}&path=${encodeURIComponent(path)}`,
+      );
+      activeGitInfo = info;
+      if (!info.isRepo || info.repoPath !== prevRepo) {
+        activeBranch = null;
+      } else if (activeBranch && !(info.branches || []).some((b) => b.name === activeBranch)) {
+        activeBranch = null;
+      }
+    } catch {
+      activeGitInfo = null;
+      activeBranch = null;
+    }
+  }
+
+  function openGitCloneModal(info: GitRepoInfo) {
+    const cloneUrl = info.cloneUrl || "";
+    const cloneCmd = `git clone ${cloneUrl}`;
+    const backdrop = el("div", { class: "modal-backdrop" });
+    const close = () => backdrop.remove();
+    const modal = el(
+      "div",
+      { class: "modal", style: "max-width:520px" },
+      el("h3", {}, "Clone Git repository"),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:13px" }, `HTTPS clone URL for ${info.repoPath || "/"}:`),
+      el(
+        "div",
+        { class: "row", style: "gap:8px;margin-bottom:12px" },
+        el(
+          "code",
+          {
+            class: "mono",
+            style: "flex:1;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;font-size:12.5px;overflow-x:auto;white-space:nowrap",
+          },
+          cloneCmd,
+        ),
+        el("button", { class: "btn primary sm", onClick: () => copyText(cloneCmd) }, "Copy"),
+      ),
+      el(
+        "p",
+        { class: "muted", style: "margin:0 0 16px;font-size:12.5px;line-height:1.5" },
+        "When prompted for credentials, enter any username (e.g. ",
+        el("code", { class: "mono" }, "x-token"),
+        ") and a Stache personal token as the password. ",
+        el("a", { href: "/settings/tokens", style: "color:var(--accent)" }, "Manage tokens →"),
+      ),
+      el("div", { class: "modal-foot" }, el("button", { class: "btn sm", onClick: close }, "Close")),
+    );
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) close();
+    });
+    backdrop.append(modal);
+    document.body.append(backdrop);
+  }
+
+  function renderGitRepoBar(bucket: Bucket): HTMLElement | null {
+    if (!activeGitInfo?.isRepo) return null;
+    const info = activeGitInfo;
+    const currentRef = activeBranch || info.headBranch || "main";
+    const branches = info.branches || [];
+    const onOtherBranch = isViewingOtherBranch();
+
+    const select = el("select", {
+      class: "git-branch-select mono",
+      "aria-label": "Git branch",
+      title: "Switch branch to browse",
+    }) as HTMLSelectElement;
+
+    if (branches.length === 0 && info.headBranch) {
+      select.append(el("option", { value: info.headBranch }, `${info.headBranch} (empty)`));
+    } else {
+      for (const b of branches) {
+        const opt = el(
+          "option",
+          { value: b.name },
+          b.name === info.headBranch ? `${b.name} (default)` : b.name,
+        ) as HTMLOptionElement;
+        if (b.name === currentRef) opt.selected = true;
+        select.append(opt);
+      }
+    }
+    select.addEventListener("change", () => {
+      const chosen = select.value;
+      activeBranch = chosen === info.headBranch ? null : chosen;
+      // If we're on a file that might not exist on the newly chosen branch, jump to repo root on switch.
+      if (!activeIsDir && info.repoPath) {
+        void navigate(bucket.slug, info.repoPath, "preview", true, true);
+      } else {
+        renderHeader();
+        void renderCanvas();
+      }
+    });
+
+    const bar = el(
+      "div",
+      { class: `git-repo-bar${onOtherBranch ? " is-branch-view" : ""}` },
+      el(
+        "div",
+        { class: "git-repo-left" },
+        el("span", { class: "badge git-badge" }, "git"),
+        select,
+        onOtherBranch
+          ? el("span", { class: "muted", style: "font-size:12px" }, "Read-only branch view")
+          : null,
+      ),
+      el(
+        "div",
+        { class: "git-repo-right" },
+        onOtherBranch
+          ? el(
+              "button",
+              {
+                class: "btn sm",
+                onClick: () => {
+                  activeBranch = null;
+                  if (info.repoPath) {
+                    void navigate(bucket.slug, info.repoPath, "preview", true, true);
+                  } else {
+                    renderHeader();
+                    void renderCanvas();
+                  }
+                },
+              },
+              `Back to ${info.headBranch || "main"}`,
+            )
+          : null,
+        el("button", { class: "btn sm", onClick: () => openGitCloneModal(info) }, "Clone"),
+      ),
+    );
+    return bar;
+  }
+
   function renderHeader() {
     barEl.replaceChildren();
     statusPill = null;
@@ -1939,14 +2100,57 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       const doUpload = () => hiddenUploadInput.click();
       const doShare = openSharing;
       const shareLabel = exactActiveShares.length > 0 ? "Share settings" : "Share";
+      const onOtherBranch = isViewingOtherBranch();
+      const canInitGit = Boolean(activeGitInfo?.enabled && !activeGitInfo.isRepo && activePath !== "/");
+      const doInitGit = async () => {
+        try {
+          await api("/api/git/init", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bucket: bucket.slug, path: activePath }),
+          });
+          await refreshGitInfo(bucket.slug, activePath);
+          toast("Git repository initialized");
+          renderHeader();
+          await renderCanvas();
+        } catch (err: any) {
+          showError(err.message);
+        }
+      };
 
+      if (!onOtherBranch) {
+        desktopActions.append(
+          el("button", { class: "btn sm", onClick: doNewFile }, "+ New file"),
+          el("button", { class: "btn sm", onClick: doNewFolder }, "+ Folder"),
+          el("button", { class: "btn sm primary", onClick: doUpload }, "Upload"),
+        );
+      }
       desktopActions.append(
-        el("button", { class: "btn sm", onClick: doNewFile }, "+ New file"),
-        el("button", { class: "btn sm", onClick: doNewFolder }, "+ Folder"),
-        el("button", { class: "btn sm primary", onClick: doUpload }, "Upload"),
         el("button", { class: "btn sm", onClick: doShare }, shareLabel),
         el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
       );
+      if (canInitGit || activeGitInfo?.isRepo) {
+        const desktopDirMore = el("button", {
+          class: "btn ghost icon-only",
+          title: "More actions",
+          "aria-label": "More actions",
+          "aria-haspopup": "menu",
+          "aria-expanded": "false",
+          html: ICON_MORE,
+        });
+        desktopDirMore.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const items: ActionMenuItem[] = [];
+          if (activeGitInfo?.isRepo) {
+            items.push({ label: "Clone Git repo…", onClick: () => openGitCloneModal(activeGitInfo!) });
+          } else if (canInitGit) {
+            items.push({ label: "Initialize Git repo", onClick: doInitGit });
+          }
+          openActionMenu(desktopDirMore, items);
+        });
+        desktopActions.append(desktopDirMore);
+      }
 
       const moreBtn = el("button", {
         class: "btn ghost icon-only",
@@ -1959,13 +2163,22 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       moreBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        openActionMenu(moreBtn, [
-          { label: "New file", onClick: doNewFile },
-          { label: "New folder", onClick: doNewFolder },
-          { label: "Upload", onClick: doUpload },
-          { label: "-" },
-          { label: "Copy link", onClick: () => copyText(publicLink) },
-        ]);
+        const items: ActionMenuItem[] = [];
+        if (!onOtherBranch) {
+          items.push(
+            { label: "New file", onClick: doNewFile },
+            { label: "New folder", onClick: doNewFolder },
+            { label: "Upload", onClick: doUpload },
+            { label: "-" },
+          );
+        }
+        if (activeGitInfo?.isRepo) {
+          items.push({ label: "Clone Git repo…", onClick: () => openGitCloneModal(activeGitInfo!) });
+        } else if (canInitGit) {
+          items.push({ label: "Initialize Git repo", onClick: doInitGit });
+        }
+        items.push({ label: "Copy link", onClick: () => copyText(publicLink) });
+        openActionMenu(moreBtn, items);
       });
       mobileActions.append(el("button", { class: "btn sm", onClick: doShare }, shareLabel), moreBtn);
     } else {
@@ -2212,7 +2425,21 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     const bucket = activeBucket;
 
     if (activeIsDir) {
-      const entries = await fetchDirEntries(bucket.slug, activePath, true);
+      const onOtherBranch = isViewingOtherBranch();
+      let entries: Entry[] = [];
+      if (onOtherBranch && activeBranch) {
+        try {
+          const res = await api<{ entries: Entry[] }>(
+            `/api/git/list?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(activePath)}&ref=${encodeURIComponent(activeBranch)}`,
+          );
+          entries = res.entries || [];
+        } catch (err: any) {
+          showError(err.message);
+          return;
+        }
+      } else {
+        entries = await fetchDirEntries(bucket.slug, activePath, true);
+      }
       renderTree();
 
       const inner = el("div", { class: "canvas-inner" });
@@ -2225,9 +2452,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           el("div", {}, el("h1", {}, title), el("div", { class: "sub" }, `${activePath} · ${countText}`)),
         ),
       );
+      const gitBar = renderGitRepoBar(bucket);
+      if (gitBar) inner.append(gitBar);
 
-      // Highlight interactive HTML artifact if index.html exists
-      const indexHtml = entries.find((e) => e.type === "file" && e.name.toLowerCase() === "index.html");
+      // Highlight interactive HTML artifact if index.html exists (on default working tree)
+      const indexHtml = !onOtherBranch ? entries.find((e) => e.type === "file" && e.name.toLowerCase() === "index.html") : undefined;
       if (indexHtml) {
         inner.append(
           el(
@@ -2295,25 +2524,27 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         const shareLink = shareLinkFor(bucket.slug, norm, isDir, sharesCache);
 
         const rowMenuItems: ActionMenuItem[] = [];
-        if (!isDir && isMarkdownPath(entry.name)) {
-          rowMenuItems.push({ label: "Edit", onClick: () => void navigate(bucket.slug, norm, "edit") });
+        if (!onOtherBranch) {
+          if (!isDir && isMarkdownPath(entry.name)) {
+            rowMenuItems.push({ label: "Edit", onClick: () => void navigate(bucket.slug, norm, "edit") });
+          }
+          rowMenuItems.push(
+            {
+              label: "Sharing…",
+              onClick: () =>
+                void openShareManager(bucket, norm, isDir, user, async () => {
+                  sharesCache = await listBucketShares(bucket.slug);
+                  await fetchDirEntries(bucket.slug, activePath, true).catch(() => {});
+                  renderTree();
+                  renderHeader();
+                  await renderCanvas();
+                }),
+            },
+            { label: "Copy link", onClick: () => copyText(shareLink) },
+            { label: "-" },
+            { label: "Delete", danger: true, onClick: () => deleteEntry(bucket, norm, isDir) },
+          );
         }
-        rowMenuItems.push(
-          {
-            label: "Sharing…",
-            onClick: () =>
-              void openShareManager(bucket, norm, isDir, user, async () => {
-                sharesCache = await listBucketShares(bucket.slug);
-                await fetchDirEntries(bucket.slug, activePath, true).catch(() => {});
-                renderTree();
-                renderHeader();
-                await renderCanvas();
-              }),
-          },
-          { label: "Copy link", onClick: () => copyText(shareLink) },
-          { label: "-" },
-          { label: "Delete", danger: true, onClick: () => deleteEntry(bucket, norm, isDir) },
-        );
         const rowMenuBtn = el("button", {
           class: "btn ghost icon-only",
           title: "More actions",
@@ -2327,7 +2558,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
           e.stopPropagation();
           openActionMenu(rowMenuBtn, rowMenuItems);
         });
-        const rowActions = el("div", { class: "f-actions" }, rowMenuBtn);
+        const rowActions = onOtherBranch ? el("span") : el("div", { class: "f-actions" }, rowMenuBtn);
 
         list.append(
           el(
@@ -2342,7 +2573,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
                 onClick: (e: Event) => {
                   e.preventDefault();
                   if (isDir) expandedDirs.add(norm);
-                  void navigate(bucket.slug, norm);
+                  void navigate(bucket.slug, norm, undefined, true, isDir);
                 },
               },
               el("span", { class: "f-name" }, isDir ? `${entry.name}/` : entry.name),
@@ -2372,6 +2603,35 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
       inner.append(list);
       bodyEl.replaceChildren(el("div", { class: "canvas-scroll" }, inner), dropOverlay);
+      return;
+    }
+
+    // File view on another Git branch (read-only)
+    if (isViewingOtherBranch() && activeBranch) {
+      const inner = el("div", { class: "canvas-inner" });
+      const gitBar = renderGitRepoBar(bucket);
+      if (gitBar) inner.append(gitBar);
+      try {
+        const text = await apiText(
+          `/api/git/file?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(activePath)}&ref=${encodeURIComponent(activeBranch)}`,
+        );
+        inner.append(
+          el(
+            "div",
+            { class: "card", style: "overflow:hidden" },
+            el(
+              "div",
+              { class: "code-bar" },
+              el("span", { class: "mono" }, `${activePath} @ ${activeBranch}`),
+              el("button", { class: "btn sm", onClick: () => copyText(text) }, "Copy"),
+            ),
+            el("pre", { class: "mono git-file-pre" }, text),
+          ),
+        );
+        bodyEl.replaceChildren(el("div", { class: "canvas-scroll" }, inner));
+      } catch (err: any) {
+        showError(err.message);
+      }
       return;
     }
 
@@ -2486,8 +2746,9 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   async function navigate(
     bucketSlug: string,
     targetPath: string,
-    mode?: "preview" | "edit" | "raw",
+    mode?: "preview" | "edit" | "raw" | "history",
     push = true,
+    forceIsDir?: boolean,
   ) {
     ttsHandle?.close();
     ttsHandle = null;
@@ -2501,8 +2762,8 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     activePath = normalizeFsPath(targetPath);
 
     // Determine dir vs file
-    let isDir = activePath === "/";
-    if (!isDir) {
+    let isDir = forceIsDir !== undefined ? forceIsDir : activePath === "/";
+    if (forceIsDir === undefined && !isDir) {
       try {
         const st = await api<{ type: string }>(
           `/api/fs/stat?bucket=${encodeURIComponent(bucket.slug)}&path=${encodeURIComponent(activePath)}`,
@@ -2523,6 +2784,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     if (bucketChanged) {
       sharesCache = await listBucketShares(bucket.slug);
     }
+    await refreshGitInfo(bucket.slug, activePath);
     await expandAncestors(bucket.slug, activeIsDir ? activePath : parentFsPath(activePath));
     renderSpacesList();
     renderHeader();

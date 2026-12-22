@@ -1330,6 +1330,57 @@ tr:last-child td { border-bottom: 0; }
   50% { opacity: 0.35; }
 }
 
+/* ── Git repo bar ────────────────────────────────────────────────────── */
+
+.git-repo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.git-repo-bar.is-branch-view {
+  border-color: rgba(124, 123, 247, 0.45);
+  background: var(--accent-soft);
+}
+.git-repo-left,
+.git-repo-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.git-badge {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 10.5px;
+}
+.git-branch-select {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  max-width: 240px;
+  cursor: pointer;
+}
+.git-file-pre {
+  margin: 0;
+  padding: 14px 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow: auto;
+  white-space: pre;
+  color: var(--text);
+}
+
 /* ── Toast ───────────────────────────────────────────────────────────── */
 
 .toast {

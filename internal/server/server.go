@@ -105,6 +105,13 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /api/history/diff", s.handleHistoryDiff)
 	s.shellMux.HandleFunc("POST /api/history/restore", s.handleHistoryRestore)
 
+	// Git folders API + Git Smart HTTP (shell host only)
+	s.shellMux.HandleFunc("GET /api/git/info", s.handleGitInfo)
+	s.shellMux.HandleFunc("POST /api/git/init", s.handleGitInit)
+	s.shellMux.HandleFunc("GET /api/git/list", s.handleGitList)
+	s.shellMux.HandleFunc("GET /api/git/file", s.handleGitFile)
+	s.shellMux.HandleFunc("/git/", s.handleGitHTTP)
+
 	// Embedded TypeScript UI (shell host only)
 	s.shellMux.Handle("GET /assets/", ui.AssetsHandler())
 	s.shellMux.HandleFunc("GET /{$}", ui.ServeShellHTML)
