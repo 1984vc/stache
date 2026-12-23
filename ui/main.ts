@@ -1862,7 +1862,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
   function openGitCloneModal(info: GitRepoInfo) {
     const cloneUrl = info.cloneUrl || "";
-    const cloneCmd = `git clone ${cloneUrl}`;
+    const cloneCmd = `git -c credential.helper= clone ${cloneUrl}`;
     const repoPath = normalizeFsPath(info.repoPath || "/");
     const pubShare = coveringSharesFor(sharesCache, repoPath).find((s) => s.access?.public && s.token && !s.file) || null;
     let publicCloneCmd = "";
@@ -1899,6 +1899,11 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         el("code", { class: "mono" }, "x-token"),
         ") and a Stache personal token as the password. ",
         el("a", { href: "/settings/tokens", style: "color:var(--accent)" }, "Manage tokens →"),
+      ),
+      el(
+        "p",
+        { class: "muted", style: "margin:0 0 14px;font-size:12.5px;line-height:1.5" },
+        "Pushing to the default branch updates this folder live; other branches (and the public share clone) are read-only.",
       ),
       publicCloneCmd
         ? el(

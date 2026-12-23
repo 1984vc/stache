@@ -112,7 +112,7 @@ func (s *Server) handleShareGitHTTP(w http.ResponseWriter, r *http.Request, code
 	unlock := fslock.RLock(b.Path)
 	defer unlock()
 	if err := gitrepo.ServeHTTPBackend(w, r, repoDir, gitSubPath, ""); err != nil {
-		http.Error(w, "git backend unavailable", http.StatusServiceUnavailable)
+		writeGitBackendError(w, err)
 		return
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cgi"
 	"os"
@@ -14,33 +15,81 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
 var (
-	ErrDisabled   = errors.New("git binary is unavailable")
-	ErrNotRepo    = errors.New("not a git repository")
-	ErrBadRef     = errors.New("invalid git branch or ref")
-	ErrNotFound   = errors.New("path not found in git tree")
-	ErrTooLarge   = errors.New("file exceeds maximum size")
-	ErrNotRegular = errors.New("not a regular file")
+	ErrDisabled        = errors.New("git binary is unavailable")
+	ErrNotRepo         = errors.New("not a git repository")
+	ErrBadRef          = errors.New("invalid git branch or ref")
+	ErrNotFound        = errors.New("path not found in git tree")
+	ErrTooLarge        = errors.New("file exceeds maximum size")
+	ErrNotRegular      = errors.New("not a regular file")
+	ErrRequestTooLarge = errors.New("git request body exceeds maximum size")
 )
 
-const defaultRepoGitIgnore = `# Stache runtime files
-.stache/state.db
-.stache/state.db-*
-**/.stache/state.db
-**/.stache/state.db-*
-**/.stache-tmp-*
-.stache-tmp-*
-*.sqlite-journal
-*.sqlite-wal
-*.sqlite-shm
-*.db-journal
-*.db-wal
-*.db-shm
-`
+// MaxHTTPBodyBytes caps spooled Smart HTTP request bodies (pushes and fetches).
+const MaxHTTPBodyBytes int64 = 256 << 20 // 256 MiB
+
+const runtimeExcludeHeader = "# stache runtime files"
+
+var runtimeExcludePatterns = []string{
+	".stache/state.db",
+	".stache/state.db-*",
+	"**/.stache/state.db",
+	"**/.stache/state.db-*",
+	"**/.stache-tmp-*",
+	".stache-tmp-*",
+	"*.sqlite-journal",
+	"*.sqlite-wal",
+	"*.sqlite-shm",
+	"*.db-journal",
+	"*.db-wal",
+	"*.db-shm",
+}
+
+// runtimeExcludePathspecs mirrors runtimeExcludePatterns for git add/status so
+// runtime files stay excluded even if a tracked .gitignore negates them.
+var runtimeExcludePathspecs = []string{
+	":(exclude,glob).stache/state.db",
+	":(exclude,glob).stache/state.db-*",
+	":(exclude,glob)**/.stache/state.db",
+	":(exclude,glob)**/.stache/state.db-*",
+	":(exclude,glob)**/.stache-tmp-*",
+	":(exclude,glob).stache-tmp-*",
+	":(exclude,glob)*.sqlite-journal",
+	":(exclude,glob)*.sqlite-wal",
+	":(exclude,glob)*.sqlite-shm",
+	":(exclude,glob)*.db-journal",
+	":(exclude,glob)*.db-wal",
+	":(exclude,glob)*.db-shm",
+}
+
+func gitStatusPorcelain(ctx context.Context, repoDir string) (string, error) {
+	args := append([]string{"status", "--porcelain", "--", "."}, runtimeExcludePathspecs...)
+	return runGit(ctx, repoDir, nil, args...)
+}
+
+func gitAddAllExceptRuntime(ctx context.Context, repoDir string) error {
+	args := append([]string{"add", "-A", "--", "."}, runtimeExcludePathspecs...)
+	_, err := runGit(ctx, repoDir, nil, args...)
+	return err
+}
+
+// InitOptions controls optional repository initialization behavior.
+type InitOptions struct {
+	// InitialCommit nil commits pre-existing files when HEAD is unborn,
+	// true always creates an initial commit (even empty), and false leaves
+	// HEAD unborn even when files exist.
+	InitialCommit *bool
+}
+
+// InitResult reports what Init created.
+type InitResult struct {
+	InitialCommitCreated bool
+}
 
 type BranchInfo struct {
 	Name      string `json:"name"`
@@ -145,48 +194,111 @@ func ValidateBranchName(name string) error {
 
 // Init initializes a Git repository inside bucketRoot/rel (rel must be a subfolder)
 // and configures it for HTTPS smart push with updateInstead.
-func Init(ctx context.Context, bucketRoot, rel, defaultBranch string) error {
+func Init(ctx context.Context, bucketRoot, rel, defaultBranch string, opts *InitOptions) (InitResult, error) {
+	var result InitResult
 	clean, err := store.CleanPath(rel, false)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if defaultBranch == "" {
 		defaultBranch = "main"
 	}
 	if err := ValidateBranchName(defaultBranch); err != nil {
-		return err
+		return result, err
 	}
 	dir := filepath.Join(bucketRoot, filepath.FromSlash(clean))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return result, err
 	}
 	if !IsRepoDir(dir) {
 		if _, err := runGit(ctx, dir, nil, "init", "-q", "-b", defaultBranch); err != nil {
 			// Fallback for older git without -b
 			if _, err2 := runGit(ctx, dir, nil, "init", "-q"); err2 != nil {
-				return fmt.Errorf("git init: %w", err)
+				return result, fmt.Errorf("git init: %w", err)
 			}
 			_, _ = runGit(ctx, dir, nil, "symbolic-ref", "HEAD", "refs/heads/"+defaultBranch)
 		}
 	}
 	if err := EnsureHTTPConfig(ctx, dir); err != nil {
-		return err
+		return result, err
 	}
-	ignorePath := filepath.Join(dir, ".gitignore")
-	if _, err := os.Stat(ignorePath); errors.Is(err, os.ErrNotExist) {
-		_ = os.WriteFile(ignorePath, []byte(defaultRepoGitIgnore), 0o644)
-	}
-	// If HEAD is unborn and there are files in the folder, create an initial commit
-	// so clones immediately get a valid default branch.
+	// If HEAD is unborn, optionally create an initial commit. Default behavior
+	// commits pre-existing files; empty folders stay unborn.
 	if _, err := runGit(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD"); err != nil {
-		status, err := runGit(ctx, dir, nil, "status", "--porcelain")
-		if err == nil && strings.TrimSpace(status) != "" {
-			if _, err := runGit(ctx, dir, nil, "add", "-A"); err == nil {
-				_, _ = runGit(ctx, dir, nil, "commit", "-q", "-m", "Initial commit")
+		wantCommit := true
+		forceEmpty := false
+		if opts != nil && opts.InitialCommit != nil {
+			wantCommit = *opts.InitialCommit
+			forceEmpty = *opts.InitialCommit
+		}
+		if wantCommit {
+			status, err := gitStatusPorcelain(ctx, dir)
+			if err == nil && strings.TrimSpace(status) != "" {
+				if err := gitAddAllExceptRuntime(ctx, dir); err == nil {
+					if _, err := runGit(ctx, dir, nil, "commit", "-q", "-m", "Initial commit"); err == nil {
+						result.InitialCommitCreated = true
+					}
+				}
+			} else if err == nil && forceEmpty {
+				if _, err := runGit(ctx, dir, nil, "commit", "-q", "--allow-empty", "-m", "Initial commit"); err == nil {
+					result.InitialCommitCreated = true
+				}
 			}
 		}
 	}
-	return nil
+	return result, nil
+}
+
+// EnsureRuntimeExcludes writes Stache runtime ignore patterns into the
+// repo-local .git/info/exclude file idempotently so a pushed .gitignore cannot
+// accidentally track runtime SQLite/temp files.
+func EnsureRuntimeExcludes(ctx context.Context, repoDir string) error {
+	if !IsRepoDir(repoDir) {
+		return ErrNotRepo
+	}
+	out, err := runGit(ctx, repoDir, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return err
+	}
+	gitDir := strings.TrimSpace(out)
+	if gitDir == "" {
+		return ErrNotRepo
+	}
+	excludePath := filepath.Join(gitDir, "info", "exclude")
+	existing, err := os.ReadFile(excludePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	have := map[string]bool{}
+	for _, line := range strings.Split(string(existing), "\n") {
+		have[strings.TrimSpace(line)] = true
+	}
+	var missing []string
+	for _, p := range runtimeExcludePatterns {
+		if !have[p] {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	if len(existing) > 0 {
+		b.Write(existing)
+		if !strings.HasSuffix(string(existing), "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	if !have[runtimeExcludeHeader] {
+		b.WriteString(runtimeExcludeHeader + "\n")
+	}
+	for _, p := range missing {
+		b.WriteString(p + "\n")
+	}
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(excludePath, []byte(b.String()), 0o644)
 }
 
 // EnsureHTTPConfig configures a Git repo so HTTPS smart push updates the
@@ -207,7 +319,7 @@ func EnsureHTTPConfig(ctx context.Context, repoDir string) error {
 			return fmt.Errorf("git config %s: %w", kv[0], err)
 		}
 	}
-	return nil
+	return EnsureRuntimeExcludes(ctx, repoDir)
 }
 
 // CommitDirty stages and commits any uncommitted changes in repoDir.
@@ -216,14 +328,17 @@ func CommitDirty(ctx context.Context, repoDir, authorName, authorEmail, message 
 	if !IsRepoDir(repoDir) {
 		return false, ErrNotRepo
 	}
-	out, err := runGit(ctx, repoDir, nil, "status", "--porcelain")
+	if err := EnsureRuntimeExcludes(ctx, repoDir); err != nil {
+		return false, err
+	}
+	out, err := gitStatusPorcelain(ctx, repoDir)
 	if err != nil {
 		return false, err
 	}
 	if strings.TrimSpace(out) == "" {
 		return false, nil
 	}
-	if _, err := runGit(ctx, repoDir, nil, "add", "-A"); err != nil {
+	if err := gitAddAllExceptRuntime(ctx, repoDir); err != nil {
 		return false, err
 	}
 	if strings.TrimSpace(message) == "" {
@@ -262,13 +377,13 @@ func Info(ctx context.Context, repoDir string) (RepoInfo, error) {
 	if sha, err := runGit(ctx, repoDir, nil, "rev-parse", "--short", "HEAD"); err == nil {
 		info.HeadSHA = strings.TrimSpace(sha)
 	}
-	if st, err := runGit(ctx, repoDir, nil, "status", "--porcelain"); err == nil {
+	if st, err := gitStatusPorcelain(ctx, repoDir); err == nil {
 		info.Dirty = strings.TrimSpace(st) != ""
 	}
 	out, err := runGit(ctx, repoDir, nil,
 		"for-each-ref",
 		"--sort=-committerdate",
-		"--format=%(refname:short)\t%(objectname:short)\t%(committerdate:iso-strict)",
+		"--format=%(refname:short)\t%(objectname:short)\t%(committerdate:unix)",
 		"refs/heads",
 	)
 	if err == nil {
@@ -286,7 +401,9 @@ func Info(ctx context.Context, repoDir string) (RepoInfo, error) {
 				Current: parts[0] == info.HeadBranch,
 			}
 			if len(parts) == 3 {
-				bi.UpdatedAt = parts[2]
+				if sec, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64); err == nil {
+					bi.UpdatedAt = time.Unix(sec, 0).UTC().Format(time.RFC3339)
+				}
 			}
 			info.Branches = append(info.Branches, bi)
 		}
@@ -489,6 +606,18 @@ func ServeHTTPBackend(w http.ResponseWriter, r *http.Request, repoDir, gitSubPat
 		env = append(env, "HTTP_GIT_PROTOCOL="+proto)
 	}
 
+	if r.Method == http.MethodPost && r.ContentLength > MaxHTTPBodyBytes {
+		return ErrRequestTooLarge
+	}
+	if r.Method == http.MethodPost && (len(r.TransferEncoding) > 0 || r.ContentLength < 0) {
+		spooled, cleanup, err := spoolRequestBody(r, MaxHTTPBodyBytes)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		r = spooled
+	}
+
 	h := &cgi.Handler{
 		Path: bin,
 		Args: []string{"http-backend"},
@@ -497,6 +626,46 @@ func ServeHTTPBackend(w http.ResponseWriter, r *http.Request, repoDir, gitSubPat
 	}
 	h.ServeHTTP(w, r)
 	return nil
+}
+
+func spoolRequestBody(r *http.Request, limit int64) (*http.Request, func(), error) {
+	f, err := os.CreateTemp("", "stache-git-body-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = f.Chmod(0o600)
+	name := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
+	var src io.Reader = r.Body
+	if src == nil {
+		src = strings.NewReader("")
+	}
+	n, err := io.Copy(f, io.LimitReader(src, limit+1))
+	if err != nil {
+		cleanup()
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || n > limit {
+			return nil, nil, ErrRequestTooLarge
+		}
+		return nil, nil, err
+	}
+	if n > limit {
+		cleanup()
+		return nil, nil, ErrRequestTooLarge
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	r2 := r.Clone(r.Context())
+	r2.Body = f
+	r2.ContentLength = n
+	r2.TransferEncoding = nil
+	r2.Header.Del("Transfer-Encoding")
+	return r2, cleanup, nil
 }
 
 func runGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {

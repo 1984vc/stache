@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/1984vc/1984-stache/internal/auth"
@@ -248,6 +250,11 @@ func TestGitFolderClonePushAndBranchBrowse(t *testing.T) {
 	if !infoData.IsRepo || infoData.HeadBranch != "main" || len(infoData.Branches) != 2 {
 		t.Fatalf("unexpected git info: %+v", infoData)
 	}
+	for _, br := range infoData.Branches {
+		if br.UpdatedAt != "" && !strings.HasSuffix(br.UpdatedAt, "Z") {
+			t.Fatalf("branch %s updatedAt not UTC RFC3339 with Z: %q", br.Name, br.UpdatedAt)
+		}
+	}
 
 	// /api/git/list on feat/ik shows kinematics/.
 	listReq, _ := http.NewRequest("GET", ts.URL+"/api/git/list?bucket=sim&path=/robot/code&ref=feat/ik", nil)
@@ -303,5 +310,264 @@ func TestGitFolderClonePushAndBranchBrowse(t *testing.T) {
 	}
 	if notesInfo.IsRepo {
 		t.Fatalf("expected /robot/notes to not be a git repo")
+	}
+}
+
+func TestGitLargePushHTTP2(t *testing.T) {
+	if !gitrepo.Available() {
+		t.Skip("git binary unavailable")
+	}
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		if user, pass, ok := r.BasicAuth(); ok && user == "x-token" && pass == "test-token" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+
+	var sawH2Push atomic.Bool
+	var sawStreamingPush atomic.Bool
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+			if r.ProtoMajor == 2 {
+				sawH2Push.Store(true)
+			}
+			if len(r.TransferEncoding) > 0 || r.ContentLength < 0 {
+				sawStreamingPush.Store(true)
+			}
+		}
+		srv.ShellHandler().ServeHTTP(w, r)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/proj/README.md", []byte("# Big Push\n"), admin); rec.Code != 200 {
+		t.Fatalf("seed readme: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/proj"}`), admin); rec.Code != 200 {
+		t.Fatalf("git init: %d %s", rec.Code, rec.Body.String())
+	}
+
+	work := t.TempDir()
+	cloneDir := filepath.Join(work, "proj")
+	cloneURL := strings.Replace(ts.URL, "https://", "https://x-token:test-token@", 1) + "/git/main/proj.git"
+	runGitCmd(t, work, "-c", "http.sslVerify=false", "-c", "http.version=HTTP/2", "clone", cloneURL, cloneDir)
+
+	// 6 MiB of random bytes is incompressible so the push request body is multi-megabyte.
+	const blobSize = 6 << 20
+	blob := make([]byte, blobSize)
+	if _, err := rand.Read(blob); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneDir, "blob.bin"), blob, 0o644); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	runGitCmd(t, cloneDir, "add", "blob.bin")
+	runGitCmd(t, cloneDir, "commit", "-m", "add large incompressible blob")
+	runGitCmd(t, cloneDir, "-c", "http.sslVerify=false", "-c", "http.version=HTTP/2", "push", "origin", "main")
+
+	if !sawH2Push.Load() {
+		t.Fatalf("expected git push to use HTTP/2")
+	}
+	if !sawStreamingPush.Load() {
+		t.Fatalf("expected git push over HTTP/2 to stream an unknown-length/chunked request body")
+	}
+	got, err := srv.buckets.Get("main").Store.ReadFile("proj/blob.bin")
+	if err != nil {
+		t.Fatalf("read pushed blob: %v", err)
+	}
+	if !bytes.Equal(got, blob) {
+		t.Fatalf("pushed blob mismatch: got %d bytes want %d", len(got), len(blob))
+	}
+}
+
+func TestPublicShareLargeAnonymousGitCloneHTTP2(t *testing.T) {
+	if !gitrepo.Available() {
+		t.Skip("git binary unavailable")
+	}
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ShellHandler().ServeHTTP(w, r)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	admin := map[string]string{"X-Test-User": "admin"}
+	const blobSize = 6 << 20
+	blob := make([]byte, blobSize)
+	if _, err := rand.Read(blob); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/blob.bin", blob, admin); rec.Code != 200 {
+		t.Fatalf("seed blob: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/pub/README.md", []byte("# Public Big\n"), admin); rec.Code != 200 {
+		t.Fatalf("seed readme: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/pub"}`), admin); rec.Code != 200 {
+		t.Fatalf("git init: %d %s", rec.Code, rec.Body.String())
+	}
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares", []byte(`{"bucket":"main","path":"/pub","public":true}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share pub: %d %s", recShare.Code, recShare.Body.String())
+	}
+	code := shareTokenFromResponse(t, recShare.Body.String())
+
+	work := t.TempDir()
+	cloneDir := filepath.Join(work, "pub")
+	runGitCmd(t, work, "-c", "http.sslVerify=false", "-c", "http.version=HTTP/2", "-c", "credential.helper=",
+		"clone", ts.URL+"/share/"+code+".git", cloneDir)
+	got, err := os.ReadFile(filepath.Join(cloneDir, "blob.bin"))
+	if err != nil || !bytes.Equal(got, blob) {
+		t.Fatalf("anonymous large clone blob mismatch: %v (got %d want %d)", err, len(got), len(blob))
+	}
+
+	// Anonymous push via the share link remains forbidden.
+	if rec := doReq(srv, "GET", "stache.example.com", "/share/"+code+".git/info/refs?service=git-receive-pack", nil, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("anonymous share push expected 403, got %d", rec.Code)
+	}
+}
+
+func TestPublicShareAnonymousCloneOfEmptyGitFolder(t *testing.T) {
+	if !gitrepo.Available() {
+		t.Skip("git binary unavailable")
+	}
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ShellHandler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/empty"}`), admin); rec.Code != 200 {
+		t.Fatalf("git init empty: %d %s", rec.Code, rec.Body.String())
+	}
+	recShare := doReq(srv, "POST", "stache.example.com", "/api/shares", []byte(`{"bucket":"main","path":"/empty","public":true}`), admin)
+	if recShare.Code != 201 {
+		t.Fatalf("share empty: %d %s", recShare.Code, recShare.Body.String())
+	}
+	code := shareTokenFromResponse(t, recShare.Body.String())
+	work := t.TempDir()
+	cloneDir := filepath.Join(work, "empty")
+	runGitCmd(t, work, "-c", "credential.helper=", "clone", ts.URL+"/share/"+code+".git", cloneDir)
+	if _, err := os.Stat(filepath.Join(cloneDir, ".git")); err != nil {
+		t.Fatalf("expected empty clone to succeed: %v", err)
+	}
+	out := runGitCmd(t, cloneDir, "ls-files")
+	if strings.TrimSpace(out) != "" {
+		t.Fatalf("expected no tracked files in empty clone, got %q", out)
+	}
+}
+
+func TestGitInitUnbornInitialCommitAndRuntimeExcludes(t *testing.T) {
+	if !gitrepo.Available() {
+		t.Skip("git binary unavailable")
+	}
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	admin := map[string]string{"X-Test-User": "admin"}
+
+	type initResp struct {
+		InitialCommitCreated bool   `json:"initialCommitCreated"`
+		HeadBranch           string `json:"headBranch"`
+		HeadSHA              string `json:"headSha"`
+	}
+	decode := func(body []byte) initResp {
+		var r initResp
+		if err := json.Unmarshal(body, &r); err != nil {
+			t.Fatalf("decode init response: %v\n%s", err, body)
+		}
+		return r
+	}
+
+	// Empty folder stays unborn and does not write a tracked .gitignore.
+	rec := doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/empty"}`), admin)
+	if rec.Code != 200 {
+		t.Fatalf("init empty: %d %s", rec.Code, rec.Body.String())
+	}
+	er := decode(rec.Body.Bytes())
+	if er.InitialCommitCreated || er.HeadSHA != "" || er.HeadBranch != "main" {
+		t.Fatalf("expected unborn empty repo, got %+v", er)
+	}
+	repoDir := filepath.Join(srv.buckets.Get("main").Path, "empty")
+	if _, err := os.Stat(filepath.Join(repoDir, ".gitignore")); !os.IsNotExist(err) {
+		t.Fatalf("init should not create tracked .gitignore, stat err=%v", err)
+	}
+	// Runtime excludes live in .git/info/exclude, so a tracked .gitignore cannot re-enable runtime files.
+	if err := os.WriteFile(filepath.Join(repoDir, ".stache-tmp-test.txt"), []byte("temp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".stache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".stache", "state.db"), []byte("db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("!.stache-tmp-*\n!.stache/state.db\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if added, err := gitrepo.CommitDirty(t.Context(), repoDir, "Admin", "admin@1984.vc", "should not track runtime"); err != nil {
+		t.Fatalf("CommitDirty: %v", err)
+	} else {
+		// Only the user-authored .gitignore is a real change; runtime files stay excluded.
+		if !added {
+			t.Fatal("expected .gitignore change to be committed")
+		}
+	}
+	out := runGitCmd(t, repoDir, "ls-files")
+	if strings.Contains(out, ".stache-tmp-test.txt") || strings.Contains(out, ".stache/state.db") {
+		t.Fatalf("runtime files should be excluded via .git/info/exclude, tracked files:\n%s", out)
+	}
+
+	// initialCommit:false leaves pre-existing files uncommitted/unborn.
+	rec = doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/nocommit/a.txt", []byte("a"), admin)
+	if rec.Code != 200 {
+		t.Fatalf("seed nocommit: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/nocommit","initialCommit":false}`), admin)
+	if rec.Code != 200 {
+		t.Fatalf("init nocommit: %d %s", rec.Code, rec.Body.String())
+	}
+	if r := decode(rec.Body.Bytes()); r.InitialCommitCreated || r.HeadSHA != "" {
+		t.Fatalf("initialCommit=false should stay unborn, got %+v", r)
+	}
+
+	// initialCommit:true forces an empty initial commit.
+	rec = doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/forced","initialCommit":true}`), admin)
+	if rec.Code != 200 {
+		t.Fatalf("init forced: %d %s", rec.Code, rec.Body.String())
+	}
+	if r := decode(rec.Body.Bytes()); !r.InitialCommitCreated || r.HeadSHA == "" {
+		t.Fatalf("initialCommit=true should create commit, got %+v", r)
+	}
+
+	// Before runtime excludes (or if excludes were removed), push config re-creates them.
+	excludePath := filepath.Join(repoDir, ".git", "info", "exclude")
+	if err := os.Remove(excludePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitrepo.EnsureHTTPConfig(t.Context(), repoDir); err != nil {
+		t.Fatalf("EnsureHTTPConfig: %v", err)
+	}
+	if data, err := os.ReadFile(excludePath); err != nil || !strings.Contains(string(data), ".stache/state.db") {
+		t.Fatalf("EnsureHTTPConfig did not restore runtime excludes: %v %q", err, string(data))
 	}
 }

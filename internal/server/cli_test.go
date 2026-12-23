@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -182,5 +183,60 @@ func TestCLITokensKeyedBySiteAndLegacyImport(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"token"`) {
 		t.Fatalf("saved config still contains unkeyed token field: %s", raw)
+	}
+}
+
+func TestCLIGitCloneUsesOneShotAskpass(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	const tok = "stache-cli-test-token"
+	srv := newTestServer(t, func(r *http.Request) *Identity {
+		if r.Header.Get("X-Test-User") == "admin" {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		if u, p, ok := r.BasicAuth(); ok && u == "x-token" && p == tok {
+			return &Identity{Email: "admin@1984.vc", Name: "Admin", Via: "bearer"}
+		}
+		return nil
+	})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ShellHandler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	admin := map[string]string{"X-Test-User": "admin"}
+	if rec := doReq(srv, "PUT", "stache.example.com", "/api/fs/file?bucket=main&path=/repo/README.md", []byte("# CLI Git Clone\n"), admin); rec.Code != 200 {
+		t.Fatalf("seed readme: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(srv, "POST", "stache.example.com", "/api/git/init", []byte(`{"bucket":"main","path":"/repo"}`), admin); rec.Code != 200 {
+		t.Fatalf("git init: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec := doReq(srv, "GET", "stache.example.com", "/cli", nil, nil)
+	if rec.Code != 200 {
+		t.Fatalf("GET /cli: %d", rec.Code)
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "stache.mjs")
+	if err := os.WriteFile(script, rec.Body.Bytes(), 0o755); err != nil {
+		t.Fatalf("write cli: %v", err)
+	}
+	if out, errOut, err := runCLI(t, script, dir, []string{"profile", "set", "local", ts.URL, tok, "main"}, nil); err != nil {
+		t.Fatalf("profile set: %v out=%s err=%s", err, out, errOut)
+	}
+	cloneDir := filepath.Join(dir, "clone")
+	out, errOut, err := runCLI(t, script, dir, []string{"git", "clone", "main:/repo", cloneDir}, nil)
+	if err != nil {
+		t.Fatalf("stache git clone: %v out=%s err=%s", err, out, errOut)
+	}
+	if strings.Contains(out+errOut, tok) {
+		t.Fatalf("token leaked in git clone output: %s %s", out, errOut)
+	}
+	got, err := os.ReadFile(filepath.Join(cloneDir, "README.md"))
+	if err != nil || string(got) != "# CLI Git Clone\n" {
+		t.Fatalf("cloned README mismatch: %q err=%v", string(got), err)
 	}
 }

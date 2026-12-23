@@ -455,6 +455,24 @@ POST /api/history/restore
 
 History endpoints require bucket admin (`POST` requires CSRF for cookie/view sessions). SHAs must be 7–40 lowercase hex chars. Restore commits current state first as `auto: pre-restore snapshot`.
 
+## Git folders
+
+Any subfolder (including the bucket root via `/git/{bucket}.git`) can be initialized as a standalone Git repository:
+
+```http
+POST /api/git/init
+{"bucket":"team","path":"/project/code","defaultBranch":"main","initialCommit":true}
+→ {"ok":true,"isRepo":true,"repoPath":"/project/code","cloneUrl":"https://stache.example.com/git/team/project/code.git",
+   "headBranch":"main","headSha":"...","dirty":false,"branches":[...],"initialCommitCreated":true}
+```
+
+- `initialCommit` is optional: omitted commits pre-existing files when `HEAD` is unborn and leaves empty folders unborn (clones still succeed with an empty-repo warning); `true` always creates an initial commit (even an empty one); `false` never creates one. `initialCommitCreated` reports whether this call created a commit.
+- Runtime files (`.stache/state.db*`, `.stache-tmp-*`, SQLite/DB journal, WAL, and SHM files) are ignored through repo-local `.git/info/exclude`, not a tracked `.gitignore`, so a pushed `.gitignore` cannot cause them to be tracked.
+- **Authenticated transport:** `GET`/`POST /git/{bucket}[/{path}].git/*` uses Git Smart HTTP with HTTP Basic Auth (any username, personal token as password) or Bearer auth. Read-only and path-scoped tokens are enforced. Chunked or unknown-length POST bodies (large pushes/clones over HTTP/1.1 or HTTP/2) are spooled and replayed with a `Content-Length` (capped at 256 MiB).
+- **Credential-safe clone:** use `node stache.mjs git clone team:/project/code ./code` (the `/cli` helper supplies the token via a one-shot `GIT_ASKPASS` and `-c credential.helper=`), or the equivalent `GIT_ASKPASS=... git -c credential.helper= clone https://stache.example.com/git/team/project/code.git`. Do not embed tokens in URLs.
+- **Full flow:** init -> clone -> edit, commit -> `git push origin main`. Pushing to the default branch updates the on-disk working tree live so the viewer, search, and MCP see the files; pushing or cloning other branches is browse-only via `/api/git/info`, `/api/git/list?bucket=&path=&ref=`, and `/api/git/file?bucket=&path=&ref=`. Branch `updatedAt` timestamps are UTC RFC3339 (`Z`).
+- **Public shares:** `GET`/`POST /share/{code}[/{subpath}].git/*` serves anonymous read-only Smart HTTP clone/fetch for public shared Git folders with zero credentials. Pushes via share links return `403`; public clones are read-only snapshots and never update the folder.
+
 ## Remote MCP (`/mcp`)
 
 `POST /mcp` is a stateless Streamable HTTP JSON-RPC 2.0 endpoint. It accepts only `Authorization: Bearer …` (personal token, OAuth access token, or static admin token) — browser session cookies are never accepted.
@@ -525,4 +543,4 @@ Read-only scopes deny all mutating tools (`create_bucket`, `update_bucket`, `mkd
 - HTML/SVG content receives the share CSP (`artifact`, `relaxed`, `strict`, or `off`) with `frame-ancestors` limited to the shell origin when origins are split; other files get `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Range and conditional requests are supported via `http.ServeContent`; `ETag` for `/api/fs/file` writes is the file SHA-256.
 - `GET /robots.txt` disallows crawling (`User-agent: * / Disallow: /`).
-- `GET /cli` serves a zero-dependency Node script supporting device-flow `login [origin]`, named multi-server profiles (`profile set|import|ls|use|rm|mcp`; tokens are keyed by origin in `~/.config/stache/config.json`, and legacy `~/.config/stache/token` must be imported explicitly for a site), single-file helpers (`buckets`, `ls`, `cat`, `get`, `put [local] <target>`, `read`, `edit`, `grep`, `glob`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, `unshare`), and directory sync (`clone`, `pull`, `push`, `status`).
+- `GET /cli` serves a zero-dependency Node script supporting device-flow `login [origin]`, named multi-server profiles (`profile set|import|ls|use|rm|mcp`; tokens are keyed by origin in `~/.config/stache/config.json`, and legacy `~/.config/stache/token` must be imported explicitly for a site), single-file helpers (`buckets`, `ls`, `cat`, `get`, `put [local] <target>`, `read`, `edit`, `grep`, `glob`, `mkdir`, `mv`, `cp`, `rm`, `search`, `shares`, `share`, `unshare`), and directory sync (`clone`, `pull`, `push`, `status`), plus `git clone <bucket>:/<path> [dir]` for credential-safe Git Smart HTTP clones.

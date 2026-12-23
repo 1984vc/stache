@@ -11,6 +11,7 @@ import (
 	"github.com/1984vc/1984-stache/internal/buckets"
 	"github.com/1984vc/1984-stache/internal/collab"
 	"github.com/1984vc/1984-stache/internal/config"
+	"github.com/1984vc/1984-stache/internal/gitrepo"
 	"github.com/1984vc/1984-stache/internal/mcp"
 	"github.com/1984vc/1984-stache/internal/state"
 	"github.com/1984vc/1984-stache/internal/store"
@@ -238,15 +239,19 @@ func limitRequestBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var limit int64 = 8 << 20
-	switch {
-	case r.URL.Path == "/api/fs/file" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
-		limit = maxUploadBytes + 1
-	case r.URL.Path == "/api/fs/sync" && r.Method == http.MethodPost:
-		limit = maxSyncBytes + 1
-	case r.URL.Path == "/mcp":
-		limit = 64 << 20
-	case r.URL.Path == "/api/fs/js":
-		limit = 16 << 20
+	if isGitSmartHTTPPath(r.URL.Path) {
+		limit = gitrepo.MaxHTTPBodyBytes + 1
+	} else {
+		switch {
+		case r.URL.Path == "/api/fs/file" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
+			limit = maxUploadBytes + 1
+		case r.URL.Path == "/api/fs/sync" && r.Method == http.MethodPost:
+			limit = maxSyncBytes + 1
+		case r.URL.Path == "/mcp":
+			limit = 64 << 20
+		case r.URL.Path == "/api/fs/js":
+			limit = 16 << 20
+		}
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 }

@@ -107,6 +107,26 @@ func (s *Server) gitCloneURL(bucketSlug, repoRel string) string {
 	return base + ".git"
 }
 
+func isGitSmartHTTPPath(urlPath string) bool {
+	if strings.HasPrefix(urlPath, "/git/") {
+		_, _, _, ok := parseGitHTTPPath(urlPath)
+		return ok
+	}
+	if strings.HasPrefix(urlPath, "/share/") {
+		_, _, _, ok := parseShareGitHTTPPath(urlPath)
+		return ok
+	}
+	return false
+}
+
+func writeGitBackendError(w http.ResponseWriter, err error) {
+	if errors.Is(err, gitrepo.ErrRequestTooLarge) || errors.Is(err, gitrepo.ErrTooLarge) {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "git backend unavailable", http.StatusServiceUnavailable)
+}
+
 func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -204,7 +224,7 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = gitrepo.CommitDirty(r.Context(), repoDir, id.Name, id.Email, "stache: web/api edits")
 		}
 		if err := gitrepo.ServeHTTPBackend(w, r, repoDir, gitSubPath, remoteUser); err != nil {
-			http.Error(w, "git backend unavailable", http.StatusServiceUnavailable)
+			writeGitBackendError(w, err)
 			return
 		}
 		if gitSubPath == "/git-receive-pack" {
@@ -216,7 +236,7 @@ func (s *Server) handleGitHTTP(w http.ResponseWriter, r *http.Request) {
 	unlock := fslock.RLock(b.Path)
 	defer unlock()
 	if err := gitrepo.ServeHTTPBackend(w, r, repoDir, gitSubPath, remoteUser); err != nil {
-		http.Error(w, "git backend unavailable", http.StatusServiceUnavailable)
+		writeGitBackendError(w, err)
 		return
 	}
 }
@@ -279,6 +299,7 @@ func (s *Server) handleGitInit(w http.ResponseWriter, r *http.Request) {
 		Bucket        string `json:"bucket"`
 		Path          string `json:"path"`
 		DefaultBranch string `json:"defaultBranch"`
+		InitialCommit *bool  `json:"initialCommit"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json", "message": "Invalid JSON body."})
@@ -293,7 +314,7 @@ func (s *Server) handleGitInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	unlock := fslock.Lock(b.Path)
-	err := gitrepo.Init(r.Context(), b.Path, rel, body.DefaultBranch)
+	initResult, err := gitrepo.Init(r.Context(), b.Path, rel, body.DefaultBranch, &gitrepo.InitOptions{InitialCommit: body.InitialCommit})
 	unlock()
 	if err != nil {
 		if errors.Is(err, gitrepo.ErrBadRef) {
@@ -307,16 +328,17 @@ func (s *Server) handleGitInit(w http.ResponseWriter, r *http.Request) {
 	info, _ := gitrepo.Info(r.Context(), repoDir)
 	s.publishWatch(b.Slug, rel, "git_init", "", actorFromIdentity(id))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"enabled":    true,
-		"isRepo":     true,
-		"bucket":     b.Slug,
-		"repoPath":   apiPath(rel),
-		"cloneUrl":   s.gitCloneURL(b.Slug, rel),
-		"headBranch": info.HeadBranch,
-		"headSha":    info.HeadSHA,
-		"dirty":      info.Dirty,
-		"branches":   info.Branches,
+		"ok":                   true,
+		"enabled":              true,
+		"isRepo":               true,
+		"bucket":               b.Slug,
+		"repoPath":             apiPath(rel),
+		"cloneUrl":             s.gitCloneURL(b.Slug, rel),
+		"headBranch":           info.HeadBranch,
+		"headSha":              info.HeadSHA,
+		"dirty":                info.Dirty,
+		"branches":             info.Branches,
+		"initialCommitCreated": initResult.InitialCommitCreated,
 	})
 }
 

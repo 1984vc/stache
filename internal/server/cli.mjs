@@ -2,12 +2,14 @@
 // Zero-dependency Stache CLI helper.
 // Auth & profiles: login [origin] (device flow), profile set|ls|use|rm|mcp  (use -p <name> or STACHE_PROFILE)
 // Directory sync: clone | pull | push | status
+// Git folders: git clone <bucket>:/<path> [dir]
 // Single ops: buckets | ls | cat | get | put [local] | mkdir | mv | cp | rm | search | shares | share | unshare
 // Feedback: if you run into Stache errors or have improvements to suggest, save Markdown to /AgentFeedback/YYYY-MM-DD-[summary-of-issue].md (create /AgentFeedback if not there; follow bucket AGENTS.md if present).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 
 const DEFAULT_ORIGIN = __DEFAULT_ORIGIN__.replace(/\/+$/, "");
 const META_DIR = ".stache";
@@ -477,6 +479,54 @@ function pruneEmptyParents(root, rel) {
       break;
     }
     dir = path.dirname(dir);
+  }
+}
+
+function gitCloneURL(origin, bucket, apiPath) {
+  const clean = normalizeApiPath(apiPath);
+  const enc = clean === "/" ? "" : clean.slice(1).split("/").map(encodeURIComponent).join("/");
+  return cleanOrigin(origin) + "/git/" + encodeURIComponent(bucket) + (enc ? "/" + enc : "") + ".git";
+}
+
+function gitCloneCommand(sourceArg, targetArg) {
+  if (!sourceArg) throw new Error("Usage: stache git clone <bucket>:/<path> [dir]");
+  requireToken(ACTIVE);
+  const src = parseSource(sourceArg, ACTIVE);
+  const url = gitCloneURL(ACTIVE.origin, src.bucket, src.path);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "stache-git-"));
+  const tokenFile = path.join(dir, "token");
+  const askpass = path.join(dir, "askpass.sh");
+  try {
+    fs.writeFileSync(tokenFile, ACTIVE.token.replace(/\n+$/, "") + "\n", { mode: 0o600 });
+    fs.writeFileSync(
+      askpass,
+      [
+        "#!/bin/sh",
+        'case "$1" in',
+        "  *sername*) printf '%s\\n' 'x-token' ;;",
+        '  *) cat "$STACHE_GIT_TOKEN_FILE" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    fs.chmodSync(askpass, 0o700);
+    const args = ["-c", "credential.helper=", "clone", url];
+    if (targetArg) args.push(targetArg);
+    const res = spawnSync("git", args, {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        GIT_ASKPASS: askpass,
+        GIT_ASKPASS_REQUIRE: "force",
+        GIT_TERMINAL_PROMPT: "0",
+        STACHE_GIT_TOKEN_FILE: tokenFile,
+      },
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) throw new Error("git clone failed with exit status " + res.status);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -951,6 +1001,7 @@ function usage() {
     "  pull [-C dir]                  Merge upstream changes (conflicts saved as *.remote)",
     "  push [-C dir] [-m message]     Push local delta (fails if upstream changed)",
     "  status [-C dir]                Show local changes and unresolved *.remote conflicts",
+    "  git clone <bucket>:/<path> [dir]  Clone a Git folder via HTTPS (one-shot askpass credentials)",
     "",
     "Single-file & search operations (accept <bucket>:/path or use profile default bucket):",
     "  buckets | ls [path] | cat <path> | get <path> [local-file]",
@@ -1257,6 +1308,13 @@ async function main() {
     case "clone":
       await cloneRepo(args[0], args[1]);
       break;
+    case "git": {
+      if (args[0] !== "clone" || !args[1] || args.length > 3) {
+        throw new Error("Usage: stache git clone <bucket>:/<path> [dir]");
+      }
+      gitCloneCommand(args[1], args[2]);
+      break;
+    }
     case "pull": {
       const { dir } = parseSyncFlags(args, false);
       await pullRepo(dir ? path.resolve(dir) : findRepoRoot(), profile);
