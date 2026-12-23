@@ -123,6 +123,8 @@ Codes expire after 10 minutes and are consumed once. Device-issued tokens are `f
 | `GET` | `/api/git/list` | bucket admin or share read | List directory entries on a Git branch (`ref`) |
 | `GET` | `/api/git/file` | bucket admin or share read | Read raw file bytes on a Git branch (`ref`) |
 | `GET`/`POST` | `/git/{bucket}[/{path}].git/*` | HTTP Basic (token as password) or Bearer | Git Smart HTTP clone/fetch/push |
+| `GET` | `/share/{code}[/{path}]` | Public capability code | Public share viewer rooted at the shared folder/file (no `?share=` param) |
+| `GET`/`POST` | `/share/{code}[/{path}].git/*` | Public capability code (read-only) | Anonymous read-only Git Smart HTTP clone/fetch for shared Git folders |
 | `GET` | `/api/ai/status` | instance admin | AI/TTS enablement (`enabled`, `model`, `tts`, `ttsModel`, `ttsVoice`) |
 | `POST` | `/api/ai/chat` | instance admin + CSRF | SSE OpenRouter proxy with local editor tools |
 | `POST` | `/api/ai/tts` | instance admin + CSRF | Streaming OpenRouter TTS (`{input}` → `audio/mpeg`), shell origin only |

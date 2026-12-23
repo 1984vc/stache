@@ -206,12 +206,21 @@ function viewerUrl(bucket: string, rel: string, isDir = false): string {
   return `/s/${encodeURIComponent(bucket)}${enc ? "/" + enc : ""}${isDir ? "/" : ""}`;
 }
 
-function shareUrlWithToken(bucket: string, rel: string, isDir: boolean, share: Share | null | undefined): string {
-  const base = `${location.origin}${viewerUrl(bucket, rel === "/" ? "" : rel, isDir)}`;
-  if (share?.access?.public && share.token) {
-    return `${base}?share=${encodeURIComponent(share.token)}`;
+function shareCapabilityUrl(share: Share, targetPath: string, isDir: boolean): string {
+  const code = encodeURIComponent(share.token || "");
+  if (share.file) {
+    return `${location.origin}/share/${code}`;
   }
-  return base;
+  const relIn = relWithinShare(share.path, targetPath);
+  const enc = encodeFsPath(relIn);
+  return `${location.origin}/share/${code}${enc ? "/" + enc : ""}${isDir ? "/" : ""}`;
+}
+
+function shareUrlWithToken(bucket: string, rel: string, isDir: boolean, share: Share | null | undefined): string {
+  if (share?.access?.public && share.token) {
+    return shareCapabilityUrl(share, rel, isDir);
+  }
+  return `${location.origin}${viewerUrl(bucket, rel === "/" ? "" : rel, isDir)}`;
 }
 
 function absoluteShareUrl(raw: string): string {
@@ -644,11 +653,10 @@ function shareModal(
   };
   const currentWebUrl = (): string => {
     const target = currentTarget();
-    const base = `${location.origin}${viewerUrl(bucket.slug, target.path === "/" ? "" : target.path, target.isDir)}`;
     if (existing?.access?.public && existing.token) {
-      return `${base}?share=${encodeURIComponent(existing.token)}`;
+      return shareCapabilityUrl(existing, target.path, target.isDir);
     }
-    return base;
+    return `${location.origin}${viewerUrl(bucket.slug, target.path === "/" ? "" : target.path, target.isDir)}`;
   };
   const copyInput = el("input", { class: "input mono", readonly: "readonly", value: currentWebUrl() }) as HTMLInputElement;
   const copyBtn = el("button", { class: "btn", type: "button", onClick: () => copyText(currentWebUrl()) }, "Copy");
@@ -1855,16 +1863,25 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
   function openGitCloneModal(info: GitRepoInfo) {
     const cloneUrl = info.cloneUrl || "";
     const cloneCmd = `git clone ${cloneUrl}`;
+    const repoPath = normalizeFsPath(info.repoPath || "/");
+    const pubShare = coveringSharesFor(sharesCache, repoPath).find((s) => s.access?.public && s.token && !s.file) || null;
+    let publicCloneCmd = "";
+    if (pubShare && pubShare.token) {
+      const relIn = relWithinShare(pubShare.path, repoPath);
+      const enc = encodeFsPath(relIn);
+      const pubUrl = `${location.origin}/share/${encodeURIComponent(pubShare.token)}${enc ? "/" + enc : ""}.git`;
+      publicCloneCmd = `git clone ${pubUrl}`;
+    }
     const backdrop = el("div", { class: "modal-backdrop" });
     const close = () => backdrop.remove();
     const modal = el(
       "div",
-      { class: "modal", style: "max-width:520px" },
+      { class: "modal", style: "max-width:540px" },
       el("h3", {}, "Clone Git repository"),
-      el("p", { class: "muted", style: "margin:0 0 12px;font-size:13px" }, `HTTPS clone URL for ${info.repoPath || "/"}:`),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:13px" }, `Authenticated clone & push (${info.repoPath || "/"}):`),
       el(
         "div",
-        { class: "row", style: "gap:8px;margin-bottom:12px" },
+        { class: "row", style: "gap:8px;margin-bottom:10px" },
         el(
           "code",
           {
@@ -1877,12 +1894,32 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       ),
       el(
         "p",
-        { class: "muted", style: "margin:0 0 16px;font-size:12.5px;line-height:1.5" },
+        { class: "muted", style: "margin:0 0 14px;font-size:12.5px;line-height:1.5" },
         "When prompted for credentials, enter any username (e.g. ",
         el("code", { class: "mono" }, "x-token"),
         ") and a Stache personal token as the password. ",
         el("a", { href: "/settings/tokens", style: "color:var(--accent)" }, "Manage tokens →"),
       ),
+      publicCloneCmd
+        ? el(
+            "div",
+            { style: "padding-top:12px;border-top:1px solid var(--line);margin-bottom:14px" },
+            el("p", { class: "muted", style: "margin:0 0 8px;font-size:13px" }, "Public share link (anonymous read-only clone):"),
+            el(
+              "div",
+              { class: "row", style: "gap:8px" },
+              el(
+                "code",
+                {
+                  class: "mono",
+                  style: "flex:1;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:6px;font-size:12.5px;overflow-x:auto;white-space:nowrap",
+                },
+                publicCloneCmd,
+              ),
+              el("button", { class: "btn sm", onClick: () => copyText(publicCloneCmd) }, "Copy"),
+            ),
+          )
+        : null,
       el("div", { class: "modal-foot" }, el("button", { class: "btn sm", onClick: close }, "Close")),
     );
     backdrop.addEventListener("click", (e) => {
@@ -4034,6 +4071,55 @@ async function renderSharesPage(root: HTMLElement, user: User | null) {
 
 // ── Boot ─────────────────────────────────────────────────────────────────
 
+function renderPublicShareFrame(root: HTMLElement) {
+  let currentPathname = location.pathname;
+  let currentSearch = location.search;
+
+  const shell = el("div", { class: "frame-shell" });
+  const stage = el("div", { class: "canvas-body" });
+  const iframe = el("iframe", { class: "canvas-iframe", title: "Shared content" }) as HTMLIFrameElement;
+  stage.append(iframe);
+  shell.append(stage);
+  root.replaceChildren(shell);
+
+  const load = () => {
+    const next = currentPathname + currentSearch;
+    iframe.src = `/api/open?next=${encodeURIComponent(next)}`;
+  };
+
+  window.addEventListener("message", (ev: MessageEvent) => {
+    if (ev.source !== iframe.contentWindow) return;
+    const payload = ev.data;
+    if (!payload || typeof payload.path !== "string") return;
+    if (!payload.path.startsWith("/share/") || payload.path.startsWith("//")) return;
+    const search = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
+    if (payload.type === "stache:navigate") {
+      currentPathname = payload.path;
+      currentSearch = search;
+      const full = currentPathname + currentSearch;
+      if (location.pathname + location.search !== full) {
+        history.pushState(null, "", full);
+      }
+      load();
+    } else if (payload.type === "stache:location") {
+      currentPathname = payload.path;
+      currentSearch = search;
+      const full = currentPathname + currentSearch;
+      if (location.pathname + location.search !== full) {
+        history.replaceState(null, "", full);
+      }
+    }
+  });
+
+  window.addEventListener("popstate", () => {
+    currentPathname = location.pathname;
+    currentSearch = location.search;
+    load();
+  });
+
+  load();
+}
+
 async function boot() {
   const root = document.getElementById("app")!;
   let user: User | null = null;
@@ -4054,6 +4140,8 @@ async function boot() {
     await renderSharesPage(root, user);
   } else if (p.startsWith("/activate")) {
     await renderActivate(root, user);
+  } else if (p.startsWith("/share/")) {
+    renderPublicShareFrame(root);
   } else if (p.startsWith("/s/")) {
     await renderShareFrame(root, user);
   } else {

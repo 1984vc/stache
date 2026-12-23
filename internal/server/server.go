@@ -121,6 +121,7 @@ func (s *Server) registerRoutes() {
 	s.shellMux.HandleFunc("GET /activate", ui.ServeShellHTML)
 	if s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /s/", s.handleShellShare)
+		s.shellMux.HandleFunc("/share/", s.handleShellPublicShare)
 	}
 	// Clean workspace URLs: /<bucket> and /<bucket>/<path>
 	s.shellMux.HandleFunc("/", s.handleWorkspaceShell)
@@ -201,6 +202,7 @@ func (s *Server) registerRoutes() {
 	// Content host routes (viewer + path-scoped data APIs for HTML artifacts)
 	s.contentMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
 	s.contentMux.HandleFunc("/s/", s.handleServeShare)
+	s.contentMux.HandleFunc("/share/", s.handlePublicShare)
 	s.contentMux.HandleFunc("GET /api/access", s.handlePathAccess)
 	s.contentMux.HandleFunc("GET /api/fs/list", s.handleFSList)
 	s.contentMux.HandleFunc("GET /api/fs/stat", s.handleFSStat)
@@ -227,6 +229,7 @@ func (s *Server) registerRoutes() {
 	if !s.cfg.SeparateContentHost() {
 		s.shellMux.HandleFunc("GET /_assets/location.js", s.handleLocationJS)
 		s.shellMux.HandleFunc("/s/", s.handleServeShare)
+		s.shellMux.HandleFunc("/share/", s.handlePublicShare)
 	}
 }
 
@@ -486,6 +489,29 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid next", http.StatusBadRequest)
 		return
 	}
+	if strings.HasPrefix(next, "/share/") {
+		u, err := url.Parse(next)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		code, _, ok := parsePublicSharePath(u.Path)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		b, sh := s.buckets.FindShareByToken(code)
+		if b == nil || sh == nil || !sh.Access.Public {
+			s.writeWebGate(w, r, nil, nil, "", http.StatusNotFound, "Link not found", "This share link is invalid or has been revoked.")
+			return
+		}
+		if !s.cfg.SeparateContentHost() {
+			http.Redirect(w, r, next, http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, strings.TrimRight(s.cfg.ContentOrigin, "/")+next, http.StatusFound)
+		return
+	}
 	b, cleanSub, ok := s.parseViewerNext(next)
 	if !ok {
 		http.NotFound(w, r)
@@ -574,12 +600,12 @@ func (s *Server) handleOpenContent(w http.ResponseWriter, r *http.Request) {
 }
 
 func validContentViewerNext(raw string) bool {
-	if raw == "" || !strings.HasPrefix(raw, "/s/") || strings.HasPrefix(raw, "//") ||
+	if raw == "" || (!strings.HasPrefix(raw, "/s/") && !strings.HasPrefix(raw, "/share/")) || strings.HasPrefix(raw, "//") ||
 		strings.HasPrefix(raw, "/\\") || strings.ContainsAny(raw, "\\\r\n") {
 		return false
 	}
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "" && u.Host == "" && strings.HasPrefix(u.Path, "/s/")
+	return err == nil && u.Scheme == "" && u.Host == "" && (strings.HasPrefix(u.Path, "/s/") || strings.HasPrefix(u.Path, "/share/"))
 }
 
 func (s *Server) parseViewerNext(raw string) (*buckets.Bucket, string, bool) {

@@ -140,17 +140,51 @@ func publicFilePathURL(bucketSlug, rel string) string {
 	return out
 }
 
+// relWithinShare strips shareRoot from fullRel, returning the path relative to
+// the share root (without leading or trailing slashes).
+func relWithinShare(shareRoot, fullRel string) string {
+	shareRoot = strings.Trim(shareRoot, "/")
+	fullRel = strings.Trim(fullRel, "/")
+	if shareRoot == "" {
+		return fullRel
+	}
+	if fullRel == shareRoot {
+		return ""
+	}
+	if strings.HasPrefix(fullRel, shareRoot+"/") {
+		return strings.TrimPrefix(fullRel, shareRoot+"/")
+	}
+	return fullRel
+}
+
+// publicSharePathURL builds a capability URL under /share/<code>/... rooted at
+// the shared folder (or file).
+func publicSharePathURL(code, relWithin string, isDir bool) string {
+	out := "/share/" + url.PathEscape(strings.TrimSpace(code))
+	relWithin = strings.Trim(relWithin, "/")
+	if relWithin == "" {
+		if isDir {
+			return out + "/"
+		}
+		return out
+	}
+	out += "/" + encodePathSegments(relWithin)
+	if isDir {
+		out += "/"
+	}
+	return out
+}
+
 func publicShareURL(bucketSlug string, sh store.Share) string {
-	var href string
-	if sh.IsFile() {
-		href = publicFilePathURL(bucketSlug, sh.Path)
-	} else {
-		href = publicPathURL(bucketSlug, sh.Path)
-	}
 	if sh.Access.Public {
-		href = appendShareQuery(href, sh.TokenValue())
+		if code := strings.TrimSpace(sh.TokenValue()); code != "" {
+			return publicSharePathURL(code, "", !sh.IsFile())
+		}
 	}
-	return href
+	if sh.IsFile() {
+		return publicFilePathURL(bucketSlug, sh.Path)
+	}
+	return publicPathURL(bucketSlug, sh.Path)
 }
 
 func (s *Server) slugForShare(b *buckets.Bucket, cleanPath string, forceNew bool) string {

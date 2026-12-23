@@ -5,6 +5,7 @@ package buckets
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -458,6 +459,27 @@ func (m *Manager) FindShare(slug string) (*Bucket, *store.Share) {
 	for _, b := range m.List() {
 		if sh := b.Store.ResolveShare(slug); sh != nil {
 			return b, sh
+		}
+	}
+	return nil, nil
+}
+
+// FindShareByToken resolves a public share by its unguessable URL token across
+// all buckets. Only shares with Access.Public == true are returned.
+func (m *Manager) FindShareByToken(token string) (*Bucket, *store.Share) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, nil
+	}
+	for _, b := range m.List() {
+		for _, sh := range b.Store.Shares() {
+			if sh == nil || !sh.Access.Public {
+				continue
+			}
+			cand := strings.TrimSpace(sh.TokenValue())
+			if cand != "" && subtle.ConstantTimeCompare([]byte(token), []byte(cand)) == 1 {
+				return b, sh
+			}
 		}
 	}
 	return nil, nil

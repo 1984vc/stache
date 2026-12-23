@@ -221,11 +221,17 @@ func sharePathURL(bucketSlug, rel string, isDir bool) string {
 }
 
 func (s *Server) canonicalShareURL(b *buckets.Bucket, sh *store.Share, rel string, isDir bool) string {
-	href := strings.TrimRight(s.cfg.PublicOrigin, "/") + sharePathURL(b.Slug, strings.Trim(rel, "/"), isDir)
+	origin := strings.TrimRight(s.cfg.PublicOrigin, "/")
+	cleanRel := strings.Trim(rel, "/")
 	if sh != nil && sh.Access.Public {
-		href = appendShareQuery(href, sh.TokenValue())
+		if code := strings.TrimSpace(sh.TokenValue()); code != "" {
+			if sh.IsFile() {
+				return origin + publicSharePathURL(code, "", false)
+			}
+			return origin + publicSharePathURL(code, relWithinShare(sh.Path, cleanRel), isDir)
+		}
 	}
-	return href
+	return origin + sharePathURL(b.Slug, cleanRel, isDir)
 }
 
 func shareCoversPath(sh *store.Share, rel string) bool {
@@ -265,11 +271,15 @@ func (s *Server) resolvePreviewImageURL(b *buckets.Bucket, sh *store.Share, base
 	if origin == "" {
 		origin = strings.TrimRight(s.cfg.PublicOrigin, "/")
 	}
-	href := origin + sharePathURL(b.Slug, clean, false)
 	if sh != nil && sh.Access.Public {
-		href = appendShareQuery(href, sh.TokenValue())
+		if code := strings.TrimSpace(sh.TokenValue()); code != "" {
+			if sh.IsFile() {
+				return origin + publicSharePathURL(code, "", false)
+			}
+			return origin + publicSharePathURL(code, relWithinShare(sh.Path, clean), false)
+		}
 	}
-	return href
+	return origin + sharePathURL(b.Slug, clean, false)
 }
 
 func previewVersion(preview sharePreview, sh *store.Share, rel string) string {

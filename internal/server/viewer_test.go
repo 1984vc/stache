@@ -527,7 +527,7 @@ func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {
 	}
 	body := rec.Body.String()
 	fileToken := shareTokenFromResponse(t, body)
-	fileShareURL := "/s/main/private/report.md?share=" + fileToken
+	fileShareURL := "/share/" + fileToken
 	for _, want := range []string{`"file":"report.md"`, `"path":"/private/report.md"`, `"token":"` + fileToken + `"`, `"url":"` + fileShareURL + `"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("file share response missing %s: %s", want, body)
@@ -649,7 +649,7 @@ func TestShareFileByDirectPath(t *testing.T) {
 		t.Fatalf("share direct file path: %d %s", rec.Code, rec.Body.String())
 	}
 	directToken := shareTokenFromResponse(t, rec.Body.String())
-	if !strings.Contains(rec.Body.String(), `"url":"/s/main/other/single.txt?share=`+directToken+`"`) {
+	if !strings.Contains(rec.Body.String(), `"url":"/share/`+directToken+`"`) {
 		t.Fatalf("direct file share url missing token: %s", rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/other/single.txt", directToken), nil, nil)

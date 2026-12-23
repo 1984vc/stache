@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"github.com/1984vc/1984-stache/internal/buckets"
+	"github.com/1984vc/1984-stache/internal/gitrepo"
 	"github.com/1984vc/1984-stache/internal/store"
 )
 
-const locationJS = `(function(){var l=false;try{var s=document.getElementsByTagName("script");for(var i=0;i<s.length;i++){if(/[?&]listing=1(&|$)/.test(s[i].src||"")){l=true;break;}}}catch(e){}function send(){try{parent.postMessage({type:"stache:location",path:location.pathname,search:location.search,listing:l},"*");}catch(e){}}function end(){if(!l)return;try{parent.postMessage({type:"stache:listing-end"},"*");}catch(e){}}function markExt(a){if(!a||a.hasAttribute("download"))return;if(a.target&&a.target!=="_self")return;try{var u=new URL(a.href,location.href);if(u.origin!==location.origin&&(u.protocol==="http:"||u.protocol==="https:")){a.target="_blank";var rel=(a.getAttribute("rel")||"").toLowerCase();if(rel.indexOf("noopener")===-1)rel=(rel+" noopener").trim();if(rel.indexOf("noreferrer")===-1)rel=(rel+" noreferrer").trim();a.setAttribute("rel",rel);}}catch(err){}}function scanExt(){if(window===window.top)return;try{var links=document.querySelectorAll("a[href]");for(var i=0;i<links.length;i++)markExt(links[i]);}catch(e){}}function ready(){send();scanExt();}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",ready);}else{ready();}window.addEventListener("pageshow",send);window.addEventListener("pagehide",end);window.addEventListener("message",function(e){if(e.data&&e.data.type==="stache:request-location")send();});if(window!==window.top){document.addEventListener("click",function(e){if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;if(a.hasAttribute("download"))return;markExt(a);if(a.target&&a.target!=="_self")return;try{var u=new URL(a.href,location.href);if(u.origin===location.origin&&u.pathname===location.pathname&&u.search===location.search&&u.hash)return;if(u.origin===location.origin&&u.pathname.indexOf("/s/")===0){e.preventDefault();parent.postMessage({type:"stache:navigate",path:u.pathname,search:u.search},"*");}}catch(err){}});}})();`
+const locationJS = `(function(){var l=false;try{var s=document.getElementsByTagName("script");for(var i=0;i<s.length;i++){if(/[?&]listing=1(&|$)/.test(s[i].src||"")){l=true;break;}}}catch(e){}function send(){try{parent.postMessage({type:"stache:location",path:location.pathname,search:location.search,listing:l},"*");}catch(e){}}function end(){if(!l)return;try{parent.postMessage({type:"stache:listing-end"},"*");}catch(e){}}function markExt(a){if(!a||a.hasAttribute("download"))return;if(a.target&&a.target!=="_self")return;try{var u=new URL(a.href,location.href);if(u.origin!==location.origin&&(u.protocol==="http:"||u.protocol==="https:")){a.target="_blank";var rel=(a.getAttribute("rel")||"").toLowerCase();if(rel.indexOf("noopener")===-1)rel=(rel+" noopener").trim();if(rel.indexOf("noreferrer")===-1)rel=(rel+" noreferrer").trim();a.setAttribute("rel",rel);}}catch(err){}}function scanExt(){if(window===window.top)return;try{var links=document.querySelectorAll("a[href]");for(var i=0;i<links.length;i++)markExt(links[i]);}catch(e){}}function ready(){send();scanExt();}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",ready);}else{ready();}window.addEventListener("pageshow",send);window.addEventListener("pagehide",end);window.addEventListener("message",function(e){if(e.data&&e.data.type==="stache:request-location")send();});if(window!==window.top){document.addEventListener("click",function(e){if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;if(a.hasAttribute("download"))return;markExt(a);if(a.target&&a.target!=="_self")return;try{var u=new URL(a.href,location.href);if(u.origin===location.origin&&u.pathname===location.pathname&&u.search===location.search&&u.hash)return;if(u.origin===location.origin&&(u.pathname.indexOf("/s/")===0||u.pathname.indexOf("/share/")===0)){e.preventDefault();parent.postMessage({type:"stache:navigate",path:u.pathname,search:u.search},"*");}}catch(err){}});}})();`
 
 type listingRow struct {
 	Name    string
@@ -73,6 +74,9 @@ main{max-width:920px;margin:18px auto 64px;padding:0 24px}
 .up .icon{color:var(--muted)}
 .empty{padding:48px 24px;text-align:center;color:var(--muted)}
 .empty strong{display:block;color:var(--text);font-size:15px;margin-bottom:4px}
+.git-clone{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;font-size:12.5px}
+.git-clone code{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--text);overflow-x:auto;white-space:nowrap}
+.git-clone span{font:11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-transform:uppercase;letter-spacing:.04em;color:var(--accent);border:1px solid var(--line);border-radius:999px;padding:3px 8px;background:var(--panel2)}
 @media(max-width:640px){main{padding:0 14px}.top{padding:14px 14px 0}.row{grid-template-columns:28px minmax(0,1fr) auto;padding:10px 12px}.row .ext{display:none}.row .meta small{display:none}}
 </style>
 </head>
@@ -89,6 +93,12 @@ main{max-width:920px;margin:18px auto 64px;padding:0 24px}
     </div>
     {{if .AccessLabel}}<span class="badge">{{.AccessLabel}}</span>{{end}}
   </div>
+  {{if .GitCloneCmd}}
+  <div class="git-clone">
+    <code>{{.GitCloneCmd}}</code>
+    <span>git · read-only</span>
+  </div>
+  {{end}}
   <div class="list" role="list">
     {{if .ParentHref}}
     <a class="row up" href="{{.ParentHref}}" role="listitem">
@@ -341,12 +351,71 @@ func joinRel(dir, name string) string {
 	if dir == "" {
 		return name
 	}
+	if name == "" {
+		return dir
+	}
 	return dir + "/" + name
 }
 
 func escapeHTML(v string) string { return stdhtml.EscapeString(v) }
 
-func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool, token string) string {
+// viewerCtx controls how viewer links and breadcrumbs are rendered.
+// When ShareCode is non-empty, all links are rooted at /share/<code>/... with
+// no ?share= query parameter and no internal bucket/parent-folder leakage.
+type viewerCtx struct {
+	ShareCode string
+	ShareRoot string
+	LoggedIn  bool
+}
+
+func (c viewerCtx) isCapability() bool {
+	return strings.TrimSpace(c.ShareCode) != ""
+}
+
+func (s *Server) viewerCrumbs(b *buckets.Bucket, sh *store.Share, rel string, isFile bool, token string, vctx viewerCtx) string {
+	if vctx.isCapability() {
+		relIn := relWithinShare(vctx.ShareRoot, rel)
+		rootLabel := ""
+		if sh != nil {
+			rootLabel = strings.TrimSpace(sh.Title)
+		}
+		if rootLabel == "" {
+			if vctx.ShareRoot != "" {
+				rootLabel = path.Base(vctx.ShareRoot)
+			} else if b.Title != "" {
+				rootLabel = b.Title
+			} else {
+				rootLabel = "Shared"
+			}
+		}
+		var sb strings.Builder
+		if sh != nil && sh.IsFile() {
+			sb.WriteString(`<span class="here">` + escapeHTML(rootLabel) + `</span>`)
+			return sb.String()
+		}
+		var parts []string
+		if relIn != "" {
+			parts = strings.Split(relIn, "/")
+		}
+		rootHref := publicSharePathURL(vctx.ShareCode, "", true)
+		if len(parts) == 0 {
+			sb.WriteString(`<span class="here">` + escapeHTML(rootLabel) + `</span>`)
+			return sb.String()
+		}
+		sb.WriteString(`<a href="` + escapeHTML(rootHref) + `">` + escapeHTML(rootLabel) + `</a>`)
+		acc := ""
+		for i, part := range parts {
+			acc = joinRel(acc, part)
+			sb.WriteString(`<span class="sep">/</span>`)
+			if i == len(parts)-1 {
+				sb.WriteString(`<span class="here">` + escapeHTML(part) + `</span>`)
+			} else {
+				sb.WriteString(`<a href="` + escapeHTML(publicSharePathURL(vctx.ShareCode, acc, true)) + `">` + escapeHTML(part) + `</a>`)
+			}
+		}
+		return sb.String()
+	}
+
 	var parts []string
 	if rel != "" {
 		parts = strings.Split(rel, "/")
@@ -376,8 +445,35 @@ func (s *Server) viewerCrumbs(b *buckets.Bucket, rel string, isFile bool, token 
 	return sb.String()
 }
 
-func (s *Server) viewerActions(b *buckets.Bucket, sh *store.Share, rel string, isFile bool, token string) string {
+func (s *Server) viewerActions(b *buckets.Bucket, sh *store.Share, rel string, isFile bool, token string, vctx viewerCtx) string {
 	var sb strings.Builder
+	if vctx.isCapability() {
+		relIn := relWithinShare(vctx.ShareRoot, rel)
+		if isFile {
+			if sh == nil || !sh.IsFile() {
+				parentIn := parentOf(relIn)
+				sb.WriteString(`<a href="` + escapeHTML(publicSharePathURL(vctx.ShareCode, parentIn, true)+"?view=files") + `">Folder</a>`)
+			}
+			var rawHref string
+			if sh != nil && sh.IsFile() {
+				rawHref = publicSharePathURL(vctx.ShareCode, "", false) + "?raw=1"
+			} else {
+				rawHref = publicSharePathURL(vctx.ShareCode, relIn, false) + "?raw=1"
+			}
+			sb.WriteString(`<a href="` + escapeHTML(rawHref) + `">Raw</a>`)
+		} else {
+			sb.WriteString(`<a href="` + escapeHTML(publicSharePathURL(vctx.ShareCode, relIn, true)+"?view=files") + `">Files</a>`)
+		}
+		if vctx.LoggedIn && b != nil {
+			wsHref := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/" + url.PathEscape(b.Slug)
+			if enc := encodePathSegments(rel); enc != "" {
+				wsHref += "/" + enc
+			}
+			sb.WriteString(`<a href="` + escapeHTML(wsHref) + `">Workspace</a>`)
+		}
+		return sb.String()
+	}
+
 	if isFile {
 		if sh == nil || !sh.IsFile() {
 			parent := parentOf(rel)
@@ -410,6 +506,10 @@ func serveShareLabel(sh *store.Share) string {
 }
 
 func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
+	s.serveViewerFileWithCtx(w, r, b, sh, rel, viewerCtx{})
+}
+
+func (s *Server) serveViewerFileWithCtx(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string, vctx viewerCtx) {
 	// Render markdown on the fly unless ?raw=1 is requested.
 	if store.IsMarkdown(rel) && r.URL.Query().Get("raw") != "1" {
 		data, err := b.Store.ReadFile(rel)
@@ -423,8 +523,8 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 			FallbackTitle: filepath.Base(rel),
 			TitleOverride: preview.Title,
 			Source:        string(data),
-			NavHTML:       s.viewerCrumbs(b, rel, true, token),
-			ActionsHTML:   s.viewerActions(b, sh, rel, true, token),
+			NavHTML:       s.viewerCrumbs(b, sh, rel, true, token, vctx),
+			ActionsHTML:   s.viewerActions(b, sh, rel, true, token, vctx),
 			HeadHTML:      s.sharePreviewMetaHTML(b, sh, rel, false),
 		})
 		if err != nil {
@@ -474,17 +574,29 @@ func (s *Server) serveViewerFile(w http.ResponseWriter, r *http.Request, b *buck
 }
 
 func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string) {
+	s.serveDirectoryListingWithCtx(w, r, b, sh, rel, viewerCtx{})
+}
+
+func (s *Server) serveDirectoryListingWithCtx(w http.ResponseWriter, r *http.Request, b *buckets.Bucket, sh *store.Share, rel string, vctx viewerCtx) {
 	entries, err := b.Store.List(rel)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	base := publicPathURL(b.Slug, rel)
 	token := publicShareToken(sh)
 	filesSuffix := ""
 	if r.URL.Query().Get("view") == "files" {
 		filesSuffix = "?view=files"
 	}
+
+	var base string
+	if vctx.isCapability() {
+		relIn := relWithinShare(vctx.ShareRoot, rel)
+		base = publicSharePathURL(vctx.ShareCode, relIn, true)
+	} else {
+		base = publicPathURL(b.Slug, rel)
+	}
+
 	rows := make([]listingRow, 0, len(entries))
 	for _, e := range entries {
 		href := base + url.PathEscape(e.Name)
@@ -495,10 +607,18 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 			ModTime: formatViewerTime(e.ModTime),
 		}
 		if e.Type == "dir" {
-			row.Href = appendShareQuery(href+"/"+filesSuffix, token)
+			if vctx.isCapability() {
+				row.Href = href + "/" + filesSuffix
+			} else {
+				row.Href = appendShareQuery(href+"/"+filesSuffix, token)
+			}
 			row.Meta = "Folder"
 		} else {
-			row.Href = appendShareQuery(href, token)
+			if vctx.isCapability() {
+				row.Href = href
+			} else {
+				row.Href = appendShareQuery(href, token)
+			}
 			row.Meta = formatSize(e.Size)
 			row.Ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(e.Name)), ".")
 			if len(row.Ext) > 5 {
@@ -509,18 +629,56 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 	}
 
 	var parentHref string
-	if rel != "" {
+	if vctx.isCapability() {
+		relIn := relWithinShare(vctx.ShareRoot, rel)
+		if relIn != "" {
+			parentIn := parentOf(relIn)
+			parentHref = publicSharePathURL(vctx.ShareCode, parentIn, true) + filesSuffix
+		}
+	} else if rel != "" {
 		parent := parentOf(rel)
 		parentHref = appendShareQuery(publicPathURL(b.Slug, parent)+filesSuffix, token)
 	}
 
-	title := b.Title
-	if title == "" {
-		title = b.Slug
+	heading := b.Title
+	if heading == "" {
+		heading = b.Slug
 	}
-	if rel != "" {
+	subpathDisplay := apiPath(rel)
+	title := heading
+	if vctx.isCapability() {
+		relIn := relWithinShare(vctx.ShareRoot, rel)
+		if sh != nil && strings.TrimSpace(sh.Title) != "" {
+			heading = strings.TrimSpace(sh.Title)
+		} else if vctx.ShareRoot != "" {
+			heading = path.Base(vctx.ShareRoot)
+		}
+		title = heading
+		if relIn != "" {
+			title = path.Base(relIn) + " · " + heading
+		}
+		subpathDisplay = apiPath(relIn)
+	} else if rel != "" {
 		title = path.Base(rel) + " · " + title
 	}
+
+	var gitCloneCmd string
+	if vctx.isCapability() && gitrepo.Available() {
+		dirFS := b.Path
+		if rel != "" {
+			dirFS = filepath.Join(b.Path, filepath.FromSlash(rel))
+		}
+		if gitrepo.IsRepoDir(dirFS) {
+			relIn := relWithinShare(vctx.ShareRoot, rel)
+			cloneURL := strings.TrimRight(s.cfg.PublicOrigin, "/") + "/share/" + url.PathEscape(vctx.ShareCode)
+			if relIn != "" {
+				cloneURL += "/" + encodePathSegments(relIn)
+			}
+			cloneURL += ".git"
+			gitCloneCmd = "git clone " + cloneURL
+		}
+	}
+
 	var buf bytes.Buffer
 	_ = listingTmpl.Execute(&buf, struct {
 		Title       string
@@ -532,16 +690,18 @@ func (s *Server) serveDirectoryListing(w http.ResponseWriter, r *http.Request, b
 		ParentHref  string
 		Entries     []listingRow
 		AccessLabel string
+		GitCloneCmd string
 	}{
 		Title:       title,
 		Head:        template.HTML(s.sharePreviewMetaHTML(b, sh, rel, true)), //nolint:gosec // escaped by helper
-		BucketTitle: b.Title,
-		Subpath:     apiPath(rel),
-		Nav:         template.HTML(s.viewerCrumbs(b, rel, false, token)),      //nolint:gosec // escaped
-		Actions:     template.HTML(s.viewerActions(b, sh, rel, false, token)), //nolint:gosec // escaped
+		BucketTitle: heading,
+		Subpath:     subpathDisplay,
+		Nav:         template.HTML(s.viewerCrumbs(b, sh, rel, false, token, vctx)),  //nolint:gosec // escaped
+		Actions:     template.HTML(s.viewerActions(b, sh, rel, false, token, vctx)), //nolint:gosec // escaped
 		ParentHref:  parentHref,
 		Entries:     rows,
 		AccessLabel: serveShareLabel(sh),
+		GitCloneCmd: gitCloneCmd,
 	})
 
 	s.setDocHeaders(w, sh, "text/html; charset=utf-8")
@@ -605,9 +765,12 @@ func (s *Server) writeWebGate(w http.ResponseWriter, r *http.Request, id *Identi
 	if homeHref == "/" {
 		homeHref = "/"
 	}
-	exposed := "/s/" + b.Slug + "/"
-	if rel != "" {
-		exposed += rel
+	exposed := r.URL.Path
+	if b != nil {
+		exposed = "/s/" + b.Slug + "/"
+		if rel != "" {
+			exposed += rel
+		}
 	}
 	var buf bytes.Buffer
 	_ = gateTmpl.Execute(&buf, map[string]any{
