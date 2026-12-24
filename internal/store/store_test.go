@@ -249,6 +249,24 @@ func TestRenderMarkdownHTML(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownHeadingAnchors(t *testing.T) {
+	src := "# Getting Started\n\n## Details\n\n## Details\n\n### See [Docs](https://example.com)\n"
+	html, err := RenderMarkdownHTML("guide.md", src)
+	if err != nil {
+		t.Fatalf("RenderMarkdownHTML: %v", err)
+	}
+	for _, want := range []string{
+		`<h1 id="getting-started"><a class="heading-link" href="#getting-started"><span class="heading-hash" aria-hidden="true">#</span>Getting Started</a></h1>`,
+		`<h2 id="details"><a class="heading-link" href="#details"><span class="heading-hash" aria-hidden="true">#</span>Details</a></h2>`,
+		`<h2 id="details-1"><a class="heading-link" href="#details-1"><span class="heading-hash" aria-hidden="true">#</span>Details</a></h2>`,
+		`<h3 id="see-docshttpsexamplecom"><a class="heading-anchor" href="#see-docshttpsexamplecom" aria-label="Link to this section">#</a>See <a href="https://example.com" target="_blank" rel="noopener noreferrer">Docs</a></h3>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected heading anchor %q in html:\n%s", want, html)
+		}
+	}
+}
+
 func TestAdminMetadataAccess(t *testing.T) {
 	s, err := New(t.TempDir())
 	if err != nil {

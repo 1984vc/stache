@@ -9,6 +9,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 )
 
@@ -99,10 +100,44 @@ func IsMarkdown(path string) bool {
 	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".markdown")
 }
 
-var mdRenderer = goldmark.New(goldmark.WithExtensions(extension.GFM))
+var mdRenderer = goldmark.New(
+	goldmark.WithExtensions(extension.GFM),
+	goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+)
 
 var externalAnchorRe = regexp.MustCompile(`<a\s+href="https?://[^"]*"[^>]*>`)
 var markdownTableRe = regexp.MustCompile(`(?s)<table>(.*?)</table>`)
+var headingTagRes = [6]*regexp.Regexp{
+	regexp.MustCompile(`(?s)<h1\s+id="([^"]+)">(.*?)</h1>`),
+	regexp.MustCompile(`(?s)<h2\s+id="([^"]+)">(.*?)</h2>`),
+	regexp.MustCompile(`(?s)<h3\s+id="([^"]+)">(.*?)</h3>`),
+	regexp.MustCompile(`(?s)<h4\s+id="([^"]+)">(.*?)</h4>`),
+	regexp.MustCompile(`(?s)<h5\s+id="([^"]+)">(.*?)</h5>`),
+	regexp.MustCompile(`(?s)<h6\s+id="([^"]+)">(.*?)</h6>`),
+}
+
+// addHeadingAnchors makes every auto-ID'd Markdown heading clickable with a
+// GitHub-style hover "#" anchor link so readers can jump to and copy section
+// URLs. Headings that already contain an inline link get a leading "#" anchor
+// instead of nesting <a> elements.
+func addHeadingAnchors(rendered string) string {
+	out := rendered
+	for i, re := range headingTagRes {
+		tag := string(rune('1' + i))
+		out = re.ReplaceAllStringFunc(out, func(match string) string {
+			sub := re.FindStringSubmatch(match)
+			if len(sub) != 3 {
+				return match
+			}
+			id, inner := sub[1], sub[2]
+			if strings.Contains(strings.ToLower(inner), "<a ") {
+				return `<h` + tag + ` id="` + id + `"><a class="heading-anchor" href="#` + id + `" aria-label="Link to this section">#</a>` + inner + `</h` + tag + `>`
+			}
+			return `<h` + tag + ` id="` + id + `"><a class="heading-link" href="#` + id + `"><span class="heading-hash" aria-hidden="true">#</span>` + inner + `</a></h` + tag + `>`
+		})
+	}
+	return out
+}
 
 // addExternalLinkTargets ensures external http(s) links rendered by goldmark
 // (including GFM autolinks) open in a new tab rather than navigating the
@@ -153,10 +188,15 @@ main{max-width:860px;margin:18px auto 64px;padding:0 24px}
 article{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:40px 44px;box-shadow:0 1px 2px rgba(0,0,0,.03),0 12px 32px rgba(20,20,50,.05);font-size:16.5px;line-height:1.72;overflow-wrap:anywhere}
 article>:first-child{margin-top:0}
 article>:last-child{margin-bottom:0}
-h1,h2,h3,h4,h5,h6{line-height:1.25;letter-spacing:-.015em;margin:1.7em 0 .55em;font-weight:650}
+h1,h2,h3,h4,h5,h6{position:relative;scroll-margin-top:20px;line-height:1.25;letter-spacing:-.015em;margin:1.7em 0 .55em;font-weight:650}
 h1{font-size:2.05em;margin-top:0;letter-spacing:-.025em}
 h2{font-size:1.45em;padding-bottom:.28em;border-bottom:1px solid var(--line)}
 h3{font-size:1.18em}
+.heading-link{color:inherit;text-decoration:none}
+.heading-link:hover{text-decoration:none}
+.heading-hash,.heading-anchor{position:absolute;left:-1.1em;width:1.1em;padding-right:.22em;text-align:right;color:var(--muted);opacity:0;font-weight:500;text-decoration:none;transition:opacity .12s ease,color .12s ease;user-select:none}
+h1:hover .heading-hash,h2:hover .heading-hash,h3:hover .heading-hash,h4:hover .heading-hash,h5:hover .heading-hash,h6:hover .heading-hash,.heading-link:focus-visible .heading-hash,h1:hover .heading-anchor,h2:hover .heading-anchor,h3:hover .heading-anchor,h4:hover .heading-anchor,h5:hover .heading-anchor,h6:hover .heading-anchor,.heading-anchor:focus-visible{opacity:1}
+.heading-link:hover .heading-hash,.heading-anchor:hover{color:var(--accent);text-decoration:none}
 p{margin:0 0 1.05em}
 a{color:var(--accent);text-decoration:none;text-underline-offset:2px}
 a:hover{text-decoration:underline}
@@ -178,7 +218,7 @@ tbody tr:last-child td{border-bottom:0}
 th{background:var(--quote);font-weight:600}
 tr:nth-child(even) td{background:color-mix(in srgb,var(--quote) 55%,transparent)}
 input[type=checkbox]{margin-right:.4em}
-@media (max-width:720px){main{padding:0 14px}.top{padding:14px 14px 0}article{padding:24px 20px;border-radius:12px;font-size:16px}h1{font-size:1.7em}}
+@media (max-width:720px){main{padding:0 14px}.top{padding:14px 14px 0}article{padding:24px 20px;border-radius:12px;font-size:16px}h1{font-size:1.7em}.heading-hash,.heading-anchor{position:static;display:inline;width:auto;padding-right:.32em;opacity:.45}}
 @media (max-width:480px){article{padding:20px 14px}}
 </style>
 </head>
@@ -379,10 +419,10 @@ func RenderMarkdownHTMLWithOptions(opts MarkdownRenderOptions) (string, error) {
 	var out bytes.Buffer
 	err := markdownPage.Execute(&out, map[string]any{
 		"Title":   title,
-		"Head":    template.HTML(opts.HeadHTML),                                                 //nolint:gosec // escaped by caller
-		"Body":    template.HTML(wrapMarkdownTables(addExternalLinkTargets(htmlBody.String()))), //nolint:gosec // goldmark sanitized rendering
-		"Nav":     template.HTML(opts.NavHTML),                                                  //nolint:gosec // escaped by caller
-		"Actions": template.HTML(opts.ActionsHTML),                                              //nolint:gosec // escaped by caller
+		"Head":    template.HTML(opts.HeadHTML),                                                                    //nolint:gosec // escaped by caller
+		"Body":    template.HTML(wrapMarkdownTables(addHeadingAnchors(addExternalLinkTargets(htmlBody.String())))), //nolint:gosec // goldmark sanitized rendering
+		"Nav":     template.HTML(opts.NavHTML),                                                                     //nolint:gosec // escaped by caller
+		"Actions": template.HTML(opts.ActionsHTML),                                                                 //nolint:gosec // escaped by caller
 	})
 	return out.String(), err
 }

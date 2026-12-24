@@ -2102,7 +2102,10 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     const right = el("div", { class: "bar-right" });
     const desktopActions = el("div", { class: "bar-actions desktop-actions" });
     const mobileActions = el("div", { class: "bar-actions mobile-actions" });
-    const publicLink = shareLinkFor(bucket.slug, activePath, activeIsDir, sharesCache);
+    const publicLink = () => {
+      const base = shareLinkFor(bucket.slug, activePath, activeIsDir, sharesCache);
+      return !activeIsDir && location.hash ? base + location.hash : base;
+    };
 
     if (activeIsDir) {
       const doNewFile = async () => {
@@ -2169,7 +2172,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       }
       desktopActions.append(
         el("button", { class: "btn sm", onClick: doShare }, shareLabel),
-        el("button", { class: "btn sm", onClick: () => copyText(publicLink) }, "Copy link"),
+        el("button", { class: "btn sm", onClick: () => copyText(publicLink()) }, "Copy link"),
       );
       if (canInitGit || activeGitInfo?.isRepo) {
         const desktopDirMore = el("button", {
@@ -2219,7 +2222,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
         } else if (canInitGit) {
           items.push({ label: "Initialize Git repo", onClick: doInitGit });
         }
-        items.push({ label: "Copy link", onClick: () => copyText(publicLink) });
+        items.push({ label: "Copy link", onClick: () => copyText(publicLink()) });
         openActionMenu(moreBtn, items);
       });
       mobileActions.append(el("button", { class: "btn sm", onClick: doShare }, shareLabel), moreBtn);
@@ -2280,7 +2283,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
 
       const shareLabel = coveringShares.length > 0 ? "Share settings" : "Share";
       const doShare = openSharing;
-      const doCopy = () => copyText(publicLink);
+      const doCopy = () => copyText(publicLink());
       const doDelete = () => deleteEntry(bucket, activePath, false);
 
       if (isMd || isText || isSqlite) desktopActions.append(makeModeSeg());
@@ -2292,7 +2295,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       desktopActions.append(
         el("button", { class: "btn sm", onClick: doShare }, shareLabel),
         el("button", { class: "btn sm", onClick: doCopy }, "Copy link"),
-        el("a", { class: "btn sm", href: publicLink, target: "_blank", rel: "noopener" }, "Open ↗"),
+        el("a", { class: "btn sm", href: publicLink(), target: "_blank", rel: "noopener" }, "Open ↗"),
       );
       const desktopMore = el("button", {
         class: "btn ghost icon-only",
@@ -2313,7 +2316,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       if (isMd && ttsEnabled) mobileMenuItems.push({ label: "Listen", onClick: doListen });
       mobileMenuItems.push(
         { label: "Copy link", onClick: doCopy },
-        { label: "Open ↗", href: publicLink },
+        { label: "Open ↗", href: publicLink() },
         { label: "-" },
         { label: "Delete", danger: true, onClick: doDelete },
       );
@@ -2779,7 +2782,7 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
     const nextUrl = `${viewerUrl(bucket.slug, activePath, false)}?_t=${Date.now()}`;
     const iframe = el("iframe", {
       class: "canvas-iframe",
-      src: `/api/open?next=${encodeURIComponent(nextUrl)}`,
+      src: `/api/open?next=${encodeURIComponent(nextUrl)}${location.hash || ""}`,
       title: activePath,
     });
     bodyEl.replaceChildren(iframe);
@@ -2846,9 +2849,17 @@ async function renderWorkspace(root: HTMLElement, user: User | null) {
       if (p) {
         const b = buckets.find((x) => x.slug.toLowerCase() === p.bucket.toLowerCase());
         if (b) {
-          void navigate(b.slug, p.rel, undefined, true);
+          const hash = typeof payload.hash === "string" && payload.hash.startsWith("#") ? payload.hash : "";
+          void navigate(b.slug, p.rel, undefined, true).then(() => {
+            if (hash) history.replaceState(null, "", location.pathname + location.search + hash);
+          });
           return;
         }
+      }
+    } else if (payload.type === "stache:location" && activeMode === "preview") {
+      const hash = typeof payload.hash === "string" && payload.hash.startsWith("#") ? payload.hash : "";
+      if (hash !== location.hash) {
+        history.replaceState(null, "", location.pathname + location.search + hash);
       }
     }
   });
@@ -2916,6 +2927,7 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
 
   let currentPathname = location.pathname;
   let currentSearch = location.search;
+  let currentHash = location.hash;
   let editing = false;
   let activeEditor: EditorHandle | null = null;
   let activeCodeSave: (() => Promise<void>) | null = null;
@@ -3330,18 +3342,19 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     if (bust) {
       next += (next.includes("?") ? "&" : "?") + "_t=" + Date.now();
     }
-    iframe.src = `/api/open?next=${encodeURIComponent(next)}`;
+    iframe.src = `/api/open?next=${encodeURIComponent(next)}${currentHash || ""}`;
     stage.replaceChildren(iframe);
   }
 
-  async function goTo(pathname: string, search: string, push: boolean) {
+  async function goTo(pathname: string, search: string, push: boolean, hash = "") {
     ttsHandle?.close();
     ttsHandle = null;
     await stopEditing();
     currentPathname = pathname;
     currentSearch = preserveShareSearch(search || "");
-    const full = currentPathname + currentSearch;
-    if (push && location.pathname + location.search !== full) {
+    currentHash = hash && hash.startsWith("#") ? hash : "";
+    const full = currentPathname + currentSearch + currentHash;
+    if (push && location.pathname + location.search + location.hash !== full) {
       history.pushState(null, "", full);
     }
     await refreshAccess();
@@ -3354,25 +3367,28 @@ async function renderShareFrame(root: HTMLElement, user: User | null) {
     const payload = ev.data;
     if (!payload || typeof payload.path !== "string") return;
     if (!payload.path.startsWith("/s/") || payload.path.startsWith("//") || !parseViewerPathname(payload.path)) return;
+    const nextHash = typeof payload.hash === "string" && payload.hash.startsWith("#") ? payload.hash : "";
     if (payload.type === "stache:navigate") {
       const search = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
-      void goTo(payload.path, search, true);
+      void goTo(payload.path, search, true, nextHash);
       return;
     }
     if (payload.type === "stache:location" && !editing) {
       const rawSearch = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
       const nextSearch = preserveShareSearch(rawSearch);
-      if (payload.path !== currentPathname || nextSearch !== currentSearch) {
+      const pathChanged = payload.path !== currentPathname || nextSearch !== currentSearch;
+      if (pathChanged || nextHash !== currentHash) {
         currentPathname = payload.path;
         currentSearch = nextSearch;
-        history.replaceState(null, "", currentPathname + currentSearch);
-        void refreshAccess().then(() => renderBar());
+        currentHash = nextHash;
+        history.replaceState(null, "", currentPathname + currentSearch + currentHash);
+        if (pathChanged) void refreshAccess().then(() => renderBar());
       }
     }
   });
 
   window.addEventListener("popstate", () => {
-    void goTo(location.pathname, location.search, false);
+    void goTo(location.pathname, location.search, false, location.hash);
   });
 
   await refreshAccess();
@@ -4079,6 +4095,7 @@ async function renderSharesPage(root: HTMLElement, user: User | null) {
 function renderPublicShareFrame(root: HTMLElement) {
   let currentPathname = location.pathname;
   let currentSearch = location.search;
+  let currentHash = location.hash;
 
   const shell = el("div", { class: "frame-shell" });
   const stage = el("div", { class: "canvas-body" });
@@ -4089,7 +4106,7 @@ function renderPublicShareFrame(root: HTMLElement) {
 
   const load = () => {
     const next = currentPathname + currentSearch;
-    iframe.src = `/api/open?next=${encodeURIComponent(next)}`;
+    iframe.src = `/api/open?next=${encodeURIComponent(next)}${currentHash || ""}`;
   };
 
   window.addEventListener("message", (ev: MessageEvent) => {
@@ -4098,19 +4115,22 @@ function renderPublicShareFrame(root: HTMLElement) {
     if (!payload || typeof payload.path !== "string") return;
     if (!payload.path.startsWith("/share/") || payload.path.startsWith("//")) return;
     const search = typeof payload.search === "string" && payload.search.startsWith("?") ? payload.search : "";
+    const hash = typeof payload.hash === "string" && payload.hash.startsWith("#") ? payload.hash : "";
     if (payload.type === "stache:navigate") {
       currentPathname = payload.path;
       currentSearch = search;
-      const full = currentPathname + currentSearch;
-      if (location.pathname + location.search !== full) {
+      currentHash = hash;
+      const full = currentPathname + currentSearch + currentHash;
+      if (location.pathname + location.search + location.hash !== full) {
         history.pushState(null, "", full);
       }
       load();
     } else if (payload.type === "stache:location") {
       currentPathname = payload.path;
       currentSearch = search;
-      const full = currentPathname + currentSearch;
-      if (location.pathname + location.search !== full) {
+      currentHash = hash;
+      const full = currentPathname + currentSearch + currentHash;
+      if (location.pathname + location.search + location.hash !== full) {
         history.replaceState(null, "", full);
       }
     }
@@ -4119,6 +4139,7 @@ function renderPublicShareFrame(root: HTMLElement) {
   window.addEventListener("popstate", () => {
     currentPathname = location.pathname;
     currentSearch = location.search;
+    currentHash = location.hash;
     load();
   });
 

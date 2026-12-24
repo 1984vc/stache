@@ -33,7 +33,7 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 		t.Fatalf("directory listing: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/readme.md", nil, admin)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<article>") || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") || strings.Contains(rec.Body.String(), "**bold**") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<article>") || !strings.Contains(rec.Body.String(), `<h1 id="hello-viewer">`) || !strings.Contains(rec.Body.String(), "Hello Viewer</a></h1>") || strings.Contains(rec.Body.String(), "**bold**") {
 		t.Fatalf("markdown rendered view failed: %d %s", rec.Code, rec.Body.String())
 	}
 	// /api/fs/file remains the raw view.
@@ -73,7 +73,7 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 	if rec := doReq(srv, "GET", "staches.example.com", "/s/main/notes/readme.md", nil, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("public share without token should be 404: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/notes/readme.md", notesToken), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") {
+	if rec := doReq(srv, "GET", "staches.example.com", withShareToken("/s/main/notes/readme.md", notesToken), nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), `<h1 id="hello-viewer">`) || !strings.Contains(rec.Body.String(), "Hello Viewer</a></h1>") {
 		t.Fatalf("public markdown after update: %d %s", rec.Code, rec.Body.String())
 	}
 	// Directory with index.md renders index instead of a listing.
@@ -81,7 +81,7 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 		t.Fatalf("put index: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "staches.example.com", "/s/main/docs/", nil, admin)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Docs Home</h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<h1 id="docs-home">`) || !strings.Contains(rec.Body.String(), "Docs Home</a></h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
 		t.Fatalf("index.md should render: %d %s", rec.Code, rec.Body.String())
 	}
 	// A share with an explicit entry renders that entry at the share root, with ?view=files still listing.
@@ -91,7 +91,7 @@ func TestPathBasedViewerRenderingAndSluglessShareAPI(t *testing.T) {
 		t.Fatalf("set share entry: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/", nil, admin)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Hello Viewer</h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<h1 id="hello-viewer">`) || !strings.Contains(rec.Body.String(), "Hello Viewer</a></h1>") || strings.Contains(rec.Body.String(), "role=\"list\"") {
 		t.Fatalf("entry markdown should render at share root: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doReq(srv, "GET", "staches.example.com", "/s/main/notes/?view=files", nil, admin)
@@ -543,7 +543,7 @@ func TestSingleFileShareViewerAPIAndWriteScope(t *testing.T) {
 
 	// Public viewer renders only that file; raw download works; Folder action is hidden.
 	rec = doReq(srv, "GET", "staches.example.com", fileShareURL, nil, nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<h1>Secret Report</h1>") || !strings.Contains(rec.Body.String(), "Raw") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `<h1 id="secret-report">`) || !strings.Contains(rec.Body.String(), "Secret Report</a></h1>") || !strings.Contains(rec.Body.String(), "Raw") {
 		t.Fatalf("render shared file: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "sibling secret") || strings.Contains(rec.Body.String(), ">Folder<") {
